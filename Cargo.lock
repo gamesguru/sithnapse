@@ -1028,7 +1028,7 @@ dependencies = [
 [[package]]
 name = "mtxdb"
 version = "0.1.0-beta.3"
-source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#f7333c2f381f2826040a0a686f0ee75f04ef8901"
+source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#19d176a78ad130036fe71cd9df215f75ac2c19d4"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
