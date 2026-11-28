@@ -123,6 +123,12 @@ BACKFILL_BATCH_MAX_EVENTS = 100
 # How long a recent remote lookup result is remembered.
 _FAILED_LOOKUP_TTL_MS = 60 * 1000
 
+# Events we fetch ourselves (to fill a gap, for example) are only sent to push
+# rules if they are at most this old. Filling an old gap can otherwise turn
+# weeks of history into a burst of notifications. This changes nothing else: the
+# events are still soft-fail checked, update room state and reach `/sync`.
+PULLED_EVENT_PUSH_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
 
 class IncompleteStateError(Exception):
     """Raised when the state before an event could not be fully fetched.
@@ -1787,7 +1793,9 @@ class FederationEventHandler:
         push_action_events = [
             (event, context)
             for event, context in event_and_contexts
-            if not context.rejected and (min_depth is None or min_depth <= event.depth)
+            if not context.rejected
+            and (min_depth is None or min_depth <= event.depth)
+            and not self._is_too_old_to_push(event)
         ]
         if push_action_events:
             await self._bulk_push_rule_evaluator.action_for_events_by_user(
@@ -2068,6 +2076,7 @@ class FederationEventHandler:
                     event,
                     context,
                     backfilled=backfilled,
+                    pulled=True,
                 )
             except PartialStateConflictError:
                 # The room was un-partial stated while we were processing the event.
@@ -2092,6 +2101,7 @@ class FederationEventHandler:
                     event,
                     context,
                     backfilled=backfilled,
+                    pulled=True,
                 )
         except FederationPullAttemptBackoffError as exc:
             # Log a warning about why we failed to process the event (the error message
@@ -2678,6 +2688,7 @@ class FederationEventHandler:
         event: EventBase,
         context: EventContext,
         backfilled: bool = False,
+        pulled: bool = False,
     ) -> None:
         """Called when we have a new non-outlier event.
 
@@ -2703,6 +2714,8 @@ class FederationEventHandler:
             backfilled: True if this is part of a historical batch of events (inhibits
                 notification to clients, and validation of device keys.)
 
+            pulled: True if we fetched the event rather than being sent it.
+
         PartialStateConflictError: if the room was un-partial stated in between
             computing the state at the event and persisting it. The caller should
             recompute `context` and retry exactly once when this happens.
@@ -2723,7 +2736,9 @@ class FederationEventHandler:
             # "soft-fail" the event.
             await self._check_for_soft_fail(event, context=context, origin=origin)
 
-        await self._run_push_actions_and_persist_event(event, context, backfilled)
+        await self._run_push_actions_and_persist_event(
+            event, context, backfilled, pulled
+        )
 
         if backfilled or context.rejected:
             return
@@ -3990,9 +4005,18 @@ class FederationEventHandler:
 
         await self._auth_and_persist_outliers(room_id, remote_auth_events)
 
+    def _is_too_old_to_push(self, event: EventBase) -> bool:
+        """Whether an event we fetched ourselves is too old to notify about."""
+        age_ms = self._clock.time_msec() - event.origin_server_ts
+        return age_ms > PULLED_EVENT_PUSH_MAX_AGE_MS
+
     @trace
     async def _run_push_actions_and_persist_event(
-        self, event: EventBase, context: EventContext, backfilled: bool = False
+        self,
+        event: EventBase,
+        context: EventContext,
+        backfilled: bool = False,
+        pulled: bool = False,
     ) -> None:
         """Run the push actions for a received event, and persist it.
 
@@ -4000,6 +4024,7 @@ class FederationEventHandler:
             event: The event itself.
             context: The event context.
             backfilled: True if the event was backfilled.
+            pulled: True if we fetched the event rather than being sent it.
 
         PartialStateConflictError: if attempting to persist a partial state event in
             a room that has been un-partial stated.
@@ -4022,6 +4047,11 @@ class FederationEventHandler:
                     "Skipping push actions for old event with depth %s < %s",
                     event.depth,
                     min_depth,
+                )
+            elif pulled and self._is_too_old_to_push(event):
+                logger.info(
+                    "Skipping push actions for old fetched event %s",
+                    event.event_id,
                 )
             else:
                 push_started = time.monotonic()

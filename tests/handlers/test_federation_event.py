@@ -294,12 +294,14 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
     ) -> tuple[bool, mock.AsyncMock]:
         """Run a two-event pulled batch with one unaccounted gap parent."""
         room_id = "!room:test"
-        first_event = mock.Mock(room_id=room_id, event_id="$first")
+        first_event = mock.Mock(room_id=room_id, event_id="$first", origin_server_ts=0)
         first_event.is_state.return_value = False
         first_event.prev_event_ids.return_value = ("$first-prev",)
         first_event.internal_metadata.is_outlier.return_value = False
 
-        second_event = mock.Mock(room_id=room_id, event_id="$second")
+        second_event = mock.Mock(
+            room_id=room_id, event_id="$second", origin_server_ts=0
+        )
         second_event.is_state.return_value = False
         second_event.prev_event_ids.return_value = ("$first", "$gap")
         second_event.internal_metadata.is_outlier.return_value = False
@@ -843,6 +845,94 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
         """
         mark_stale = self._update_state_for_flipped_membership({}, "1")
         mark_stale.assert_awaited_once_with(("@elsie:remote",))
+
+    def test_old_pulled_events_do_not_notify(self) -> None:
+        """History we fetch to fill a gap must not send a burst of notifications.
+
+        Only events we pulled ourselves, and which are over a day old, are
+        quietened. They are still persisted as new events.
+        """
+        main_store = self.hs.get_datastores().main
+        handler = self.hs.get_federation_event_handler()
+        other_user = f"@user:{self.OTHER_SERVER_NAME}"
+
+        user_id = self.register_user("kermit", "test")
+        tok = self.login("kermit", "test")
+        room_id = self.helper.create_room_as(room_creator=user_id, tok=tok)
+        room_version = self.get_success(main_store.get_room_version(room_id))
+        member_event = self.get_success(
+            event_injection.inject_member_event(self.hs, room_id, other_user, "join")
+        )
+        state = self.get_success(main_store.get_partial_current_state_ids(room_id))
+        # This room version names its create event implicitly.
+        auth_event_ids = [state[("m.room.power_levels", "")], member_event.event_id]
+
+        self.reactor.advance(48 * 60 * 60)
+        now = self.clock.time_msec()
+        two_days_ago = now - 47 * 60 * 60 * 1000
+
+        def message(body: str, prev: str, depth: int, ts: int) -> EventBase:
+            return make_test_event(
+                self.add_hashes_and_signatures_from_other_server(
+                    {
+                        "type": EventTypes.Message,
+                        "room_id": room_id,
+                        "sender": other_user,
+                        "prev_events": [prev],
+                        "auth_events": auth_event_ids,
+                        "origin_server_ts": ts,
+                        "depth": depth,
+                        "content": {"msgtype": "m.text", "body": body},
+                    }
+                ),
+                room_version,
+            )
+
+        def assert_notifies(event: EventBase, expected: bool) -> None:
+            persisted = self.get_success(main_store.get_event(event.event_id))
+            self.assertFalse(persisted.internal_metadata.is_outlier())
+            stream_ordering = persisted.internal_metadata.stream_ordering
+            assert stream_ordering is not None
+            self.assertGreater(stream_ordering, 0)
+            rows = self.get_success(
+                main_store.db_pool.simple_select_onecol(
+                    table="event_push_actions",
+                    keyvalues={"event_id": event.event_id, "user_id": user_id},
+                    retcol="event_id",
+                )
+            )
+            self.assertEqual(bool(rows), expected, event.content["body"])
+
+        def pull(*events: EventBase) -> None:
+            with LoggingContext(name="test", server_name=self.hs.hostname):
+                self.get_success(
+                    handler._process_pulled_events(
+                        self.OTHER_SERVER_NAME, list(events), backfilled=False
+                    )
+                )
+
+        old = message("old pulled", member_event.event_id, 100, two_days_ago)
+        pull(old)
+        assert_notifies(old, False)
+
+        recent = message("recent pulled", old.event_id, 101, now - 60_000)
+        pull(recent)
+        assert_notifies(recent, True)
+
+        # A linear run takes the batched path, which stages push actions itself.
+        first = message("old batch 1", recent.event_id, 102, two_days_ago)
+        second = message("old batch 2", first.event_id, 103, two_days_ago)
+        third = message("recent in batch", second.event_id, 104, now - 60_000)
+        pull(first, second, third)
+        assert_notifies(first, False)
+        assert_notifies(second, False)
+        assert_notifies(third, True)
+
+        # A server pushing an old event to us is unchanged.
+        pushed = message("old pushed", third.event_id, 105, two_days_ago)
+        with LoggingContext(name="test", server_name=self.hs.hostname):
+            self.get_success(handler.on_receive_pdu(self.OTHER_SERVER_NAME, pushed))
+        assert_notifies(pushed, True)
 
     def test_process_pulled_event_with_missing_state(self) -> None:
         """Ensure that we correctly handle pulled events with lots of missing state
