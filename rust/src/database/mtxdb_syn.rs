@@ -12,7 +12,7 @@ use mtxdb::storage::{DigestAlgorithm, StorageError};
 use mtxdb::{
     derive_collection_id, derive_group_full_id, derive_member_collection_id_from_group,
     CollectionMetadata, DatabaseLayout, FrameIdPolicy, GroupCommitConfig, NodeData, NodeId,
-    PackfileStorage, PayloadPolicy, RecordIdentityRule, ShardType, StorageEngine,
+    PackfileStorage, PayloadPolicy, ReadPlanPolicy, RecordIdentityRule, ShardType, StorageEngine,
     MEMBER_NAMESPACE_INTL,
 };
 use mtxdb::{Database, DatabaseTransaction};
@@ -1062,7 +1062,8 @@ fn follow_root_pointers(
         .map_err(map_read_storage_error)?;
 
     let mut resolved: Vec<Option<[u8; 32]>> = Vec::with_capacity(state_groups.len());
-    let mut wanted: Vec<[u8; 32]> = Vec::new();
+    let mut wanted: Vec<[u8; 32]> = Vec::with_capacity(state_groups.len());
+    let mut wanted_set: HashSet<[u8; 32]> = HashSet::with_capacity(state_groups.len());
     for pointer in pointers {
         let state_group_id = pointer
             .as_ref()
@@ -1076,7 +1077,7 @@ fn follow_root_pointers(
             })
             .transpose()?;
         if let Some(id) = state_group_id {
-            if !wanted.contains(&id) {
+            if wanted_set.insert(id) {
                 wanted.push(id);
             }
         }
@@ -2156,6 +2157,25 @@ fn snapshot_workers_enabled() -> bool {
     )
 }
 
+/// Optional read policy for batched event/state reads. Both policies are
+/// opt-in because advice on the shared mapping may carry over to later
+/// repack/compaction reads.
+fn read_plan_policy_from_env() -> PyResult<Option<ReadPlanPolicy>> {
+    let setting = std::env::var("SYNAPSE_MTXDB_READ_PLAN").unwrap_or_default();
+    let mut policy = match setting.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "disabled" => return Ok(None),
+        "random" => ReadPlanPolicy::random_advice(),
+        "hdd-prefetch" => ReadPlanPolicy::prefetch(),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "invalid SYNAPSE_MTXDB_READ_PLAN={other:?}; expected off, random, or hdd-prefetch"
+        )))?,
+    };
+    // set_read_plan_policy replaces the whole policy. Keep Synapse's existing
+    // separate MADV_RANDOM mapping for point reads when opting into batches.
+    policy.point_random_mmap = true;
+    Ok(Some(policy))
+}
+
 /// Pure form of [`wal_enabled`] over an already-read value, so the parsing is
 /// unit-testable without mutating the process environment.
 ///
@@ -2215,6 +2235,7 @@ pub fn open_client(py: Python<'_>, path: String) -> PyResult<()> {
         if check_already_open(&path)? {
             return Ok(());
         }
+        let read_plan_policy = read_plan_policy_from_env()?;
         // State pool holds HAMT nodes, roots, and state-group sidecars --
         // dense structural hashes, not text. zstd never shrinks them (see
         // mtxdb's own compression bench), so every write there was still
@@ -2260,6 +2281,19 @@ pub fn open_client(py: Python<'_>, path: String) -> PyResult<()> {
         for store in [&state, &event_dag, &server_info] {
             store.set_refresh_on_miss(false);
             store.set_point_random_mmap(true);
+        }
+        if let Some(policy) = read_plan_policy {
+            for store in [&state, &event_dag] {
+                store.set_read_plan_policy(policy);
+            }
+            log::info!(
+                "mtxdb batch read plan enabled: {}",
+                if policy.random_advice {
+                    "random"
+                } else {
+                    "hdd-prefetch"
+                }
+            );
         }
         // The journal is the read-committed overlay's source of truth for
         // read-only workers: a committed group is visible to a worker's
@@ -2330,6 +2364,7 @@ pub fn open_client_read_only(py: Python<'_>, path: String) -> PyResult<()> {
         if check_already_open(&path)? {
             return Ok(());
         }
+        let read_plan_policy = read_plan_policy_from_env()?;
         let layout = DatabaseLayout::open(std::path::PathBuf::from(&path)).map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("failed to open mtxdb layout: {e}"))
         })?;
@@ -2398,6 +2433,15 @@ pub fn open_client_read_only(py: Python<'_>, path: String) -> PyResult<()> {
         // rotational media; batch and scan paths keep the normal mapping.
         for store in [&state, &event_dag, &server_info] {
             store.set_point_random_mmap(true);
+        }
+        if let Some(policy) = read_plan_policy {
+            for store in [&state, &event_dag] {
+                store.set_read_plan_policy(policy);
+            }
+            log::info!(
+                "mtxdb read-only batch read plan enabled: {}",
+                if policy.random_advice { "random" } else { "hdd-prefetch" }
+            );
         }
         // Deployment proof for the SQL-read-removal gate: every read-only
         // process role must log `true` here before SQL fallback reads can be
