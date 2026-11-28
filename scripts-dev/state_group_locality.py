@@ -77,6 +77,7 @@ def room_depth_first(events: dict[str, Event]) -> list[str]:
 
 LAYOUTS: dict[str, Callable[[dict[str, Event]], list[str]]] = {
     "hash": sorted_by(lambda e: ()),
+    "sg": sorted_by(lambda e: (e["sg"],)),
     "room,sg": sorted_by(lambda e: (e["room"], e["sg"])),
     "room,depth,sg": sorted_by(lambda e: (e["room"], e["depth"], e["sg"])),
     "room,dfs-kahn": room_depth_first,
@@ -92,8 +93,10 @@ def load(paths: Iterable[str]) -> tuple[dict[str, Event], list[dict[str, Any]]]:
                 record = json.loads(line)
                 if record["t"] == "event":
                     events[record["id"]] = record
-                else:
+                elif record["t"] == "lookup":
                     lookups.append(record)
+                # Other record types (a future repoint, for example) do not
+                # describe a lookup batch, so they are not counted here.
     lookups.sort(key=lambda record: record["at"])
     return events, lookups
 
