@@ -46,7 +46,7 @@ from synapse.util.duration import Duration
 
 from tests import unittest
 from tests.server import FakeTransport, ThreadedMemoryReactorClock
-from tests.utils import USE_POSTGRES_FOR_TESTS
+from tests.utils import USE_POSTGRES_FOR_TESTS, without_embedded_db_root_creation
 
 hiredis: Any = None
 try:
@@ -122,7 +122,11 @@ class BaseStreamTestCase(unittest.HomeserverTestCase):
         return d
 
     def _get_worker_hs_config(self) -> dict:
-        config = self.default_config()
+        # Worker configs have their `embedded_db` setting stripped during
+        # parsing. Suppress the default-config copy too, since that unused
+        # per-homeserver root would never be opened.
+        with without_embedded_db_root_creation():
+            config = self.default_config()
         config["worker_app"] = "synapse.app.generic_worker"
         config["instance_map"] = {"main": {"host": "testserv", "port": 8765}}
         if hasattr(self, "hs") and getattr(
@@ -492,7 +496,11 @@ class BaseMultiWorkerStreamTestCase(unittest.HomeserverTestCase):
         return worker_hs
 
     def _get_worker_hs_config(self) -> dict:
-        config = self.default_config()
+        # Worker configs have their `embedded_db` setting stripped during
+        # parsing. Suppress the default-config copy too, since that unused
+        # per-homeserver root would never be opened.
+        with without_embedded_db_root_creation():
+            config = self.default_config()
         if hasattr(self, "hs") and getattr(
             self.hs.config.database, "embedded_db_engine", None
         ):

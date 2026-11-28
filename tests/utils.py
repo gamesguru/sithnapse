@@ -27,8 +27,11 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from types import FrameType, TracebackType
 from typing import (
+    Generator,
     Literal,
     TypeVar,
     overload,
@@ -260,18 +263,58 @@ if _embedded_db_path_is_tmp and not os.environ.get(
 # explicitly-configured `SYNAPSE_TEST_EMBEDDED_DB_PATH` is never removed as a
 # whole, so without this a long-lived worker would accumulate one root per
 # homeserver forever.
-_EMBEDDED_DB_PER_HOMESERVER_ROOTS: list[str] = []
-if EMBEDDED_DB_ENGINE:
+_EMBEDDED_DB_PER_HOMESERVER_ROOTS: set[str] = set()
+
+
+def _keep_embedded_db_roots() -> bool:
+    """Whether per-homeserver roots should be left on disk for debugging."""
+    return bool(
+        os.environ.get("SYNAPSE_TEST_KEEP_EMBEDDED_DB_PATH")
+        or os.environ.get("SYNAPSE_TEST_MTXDB_KEEP_ROOTS")
+    )
+
+
+def release_embedded_homeserver_root(path: str | None) -> None:
+    """Forget and (unless asked to keep it) remove a per-homeserver root.
+
+    Only roots this process created and handed to a homeserver are removed, so
+    an explicitly-configured `SYNAPSE_TEST_EMBEDDED_DB_PATH` is never touched.
+    Safe to call more than once: callers can release a root both from the
+    cleanup that closes its client and from the atexit fallback.
+    """
+    if not path or path not in _EMBEDDED_DB_PER_HOMESERVER_ROOTS:
+        return
+    _EMBEDDED_DB_PER_HOMESERVER_ROOTS.discard(path)
+    if _keep_embedded_db_roots():
+        return
     import shutil
 
+    shutil.rmtree(path, ignore_errors=True)
+
+
+if EMBEDDED_DB_ENGINE:
+
     def _cleanup_per_homeserver_roots() -> None:
-        for root in _EMBEDDED_DB_PER_HOMESERVER_ROOTS:
-            shutil.rmtree(root, ignore_errors=True)
+        for root in list(_EMBEDDED_DB_PER_HOMESERVER_ROOTS):
+            release_embedded_homeserver_root(root)
 
     atexit.register(_cleanup_per_homeserver_roots)
 
 _EMBEDDED_DB_TEMPLATE: str | None = None
 _EMBEDDED_DB_TEMPLATE_FAILED = False
+_SKIP_EMBEDDED_DB_ROOT_CREATION: ContextVar[bool] = ContextVar(
+    "skip_embedded_db_root_creation", default=False
+)
+
+
+@contextmanager
+def without_embedded_db_root_creation() -> Generator[None, None, None]:
+    """Build a worker config without copying an unused writer database root."""
+    token = _SKIP_EMBEDDED_DB_ROOT_CREATION.set(True)
+    try:
+        yield
+    finally:
+        _SKIP_EMBEDDED_DB_ROOT_CREATION.reset(token)
 
 
 def _embedded_db_template(parent: str) -> str | None:
@@ -402,6 +445,7 @@ def _drain_template_background_updates_postgres() -> None:
         from synapse.synapse_rust import mtxdb_engine
 
         mtxdb_engine.close_client(durable=False)
+        release_embedded_homeserver_root(config.database.embedded_db_path)
 
 
 def setupdb() -> None:
@@ -629,14 +673,18 @@ def default_config(
         "listeners": [{"port": 0, "type": "http"}],
     }
 
-    if EMBEDDED_DB_ENGINE and EMBEDDED_DB_PATH:
+    if (
+        EMBEDDED_DB_ENGINE
+        and EMBEDDED_DB_PATH
+        and not _SKIP_EMBEDDED_DB_ROOT_CREATION.get()
+    ):
         # Each test homeserver has its own fresh SQL database, so its
         # state_group sequence restarts at 1. Give each one its own mtxdb
         # root so those ids cannot collide now that keys are unsalted.
         # `HomeserverTestCase.tearDown` closes the global client after every
         # test, so the next homeserver actually opens this path.
         homeserver_root = _new_embedded_homeserver_root(EMBEDDED_DB_PATH)
-        _EMBEDDED_DB_PER_HOMESERVER_ROOTS.append(homeserver_root)
+        _EMBEDDED_DB_PER_HOMESERVER_ROOTS.add(homeserver_root)
         config_dict["embedded_db"] = {
             "engine": EMBEDDED_DB_ENGINE,
             "path": homeserver_root,

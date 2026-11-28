@@ -98,7 +98,12 @@ from tests.server import (
 )
 from tests.test_utils import event_injection, setup_awaitable_errors
 from tests.test_utils.logging_setup import setup_logging
-from tests.utils import checked_cast, default_config, setupdb
+from tests.utils import (
+    checked_cast,
+    default_config,
+    release_embedded_homeserver_root,
+    setupdb,
+)
 
 if TYPE_CHECKING:
     from prometheus_client.registry import Collector
@@ -589,6 +594,11 @@ class HomeserverTestCase(TestCase):
         # homeserver's open fail (or silently reuse this root).
         from synapse.synapse_rust import mtxdb_engine
 
+        # Cleanups run LIFO, so register the root removal first: the close
+        # below then runs before it, and the root is only deleted once no
+        # client can still have it open. The path is looked up at cleanup time
+        # because the homeserver (and therefore its root) does not exist yet.
+        self.addCleanup(self._release_embedded_db_root)
         self.addCleanup(mtxdb_engine.close_client, durable=False)
 
         # We need to share the reactor between the homeserver and all of our test utils.
@@ -690,6 +700,19 @@ class HomeserverTestCase(TestCase):
         # root is already open, so close it here or the next homeserver would
         # silently keep using this one's directory instead of its own.
         mtxdb_engine.close_client(durable=False)
+
+    def _release_embedded_db_root(self) -> None:
+        """Remove this test's homeserver root once its client has been closed.
+
+        Registered before the `close_client` cleanup so it runs after it. Tests
+        that build several non-worker homeservers release each root from
+        `setup_test_homeserver`'s own cleanup instead; this covers the main
+        homeserver of a plain `HomeserverTestCase`.
+        """
+        hs = getattr(self, "hs", None)
+        if hs is None:
+            return
+        release_embedded_homeserver_root(hs.config.database.embedded_db_path)
 
     def wait_for_background_updates(self) -> None:
         """Block until all background database updates have completed."""

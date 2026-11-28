@@ -124,6 +124,7 @@ from tests.utils import (
     USE_POSTGRES_FOR_TESTS,
     default_config,
     get_postgres_clone_strategy,
+    release_embedded_homeserver_root,
 )
 
 logger = logging.getLogger(__name__)
@@ -2426,6 +2427,11 @@ def setup_test_homeserver(
 
     def _close_embedded_client() -> None:
         mtxdb_engine.close_client(durable=False)
+        # The homeserver is shut down and its client closed by now, so this
+        # root is no longer in use. Releasing it here (rather than leaving it
+        # for the process-wide atexit sweep) bounds a long-lived trial worker's
+        # roots to the homeservers that are actually live at any one time.
+        release_embedded_homeserver_root(config.database.embedded_db_path)
 
     # A worker homeserver shares the process-global client its test opened for
     # the main homeserver; closing it here would leave the worker re-opening
