@@ -11,18 +11,29 @@ import os
 import threading
 import time
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, TextIO
 
 _PATH = os.environ.get("SYNAPSE_STATE_GROUP_TRACE")
 _lock = threading.Lock()
+_handles: dict[int, TextIO] = {}
 
 enabled = bool(_PATH)
 
 
 def _write(records: Iterable[dict[str, Any]]) -> None:
     text = "".join(json.dumps(record) + "\n" for record in records)
-    with _lock, open(f"{_PATH}.{os.getpid()}", "a", encoding="utf-8") as out:
+    if not text:
+        return
+    pid = os.getpid()
+    with _lock:
+        out = _handles.get(pid)
+        if out is None:
+            out = open(f"{_PATH}.{pid}", "a", encoding="utf-8")
+            _handles[pid] = out
         out.write(text)
+        # A container can be killed between writes; flush each line so the
+        # trace does not lose its tail.
+        out.flush()
 
 
 def trace_events(rows: Iterable[tuple[str, str, int, list[str], int]]) -> None:
@@ -38,6 +49,11 @@ def trace_events(rows: Iterable[tuple[str, str, int, list[str], int]]) -> None:
         }
         for event_id, room_id, depth, prev, state_group in rows
     )
+
+
+def trace_repoint(event_id: str, state_group: int) -> None:
+    """An existing event's mapping was rewritten to a new state group."""
+    _write([{"t": "repoint", "id": event_id, "sg": state_group}])
 
 
 def trace_lookup(purpose: str, event_ids: list[str]) -> None:

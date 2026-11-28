@@ -133,6 +133,8 @@ def repoint_event_state_group(
         get_embedded_engine(engine_name).repoint_event_state_group(
             event_id, state_group
         )
+    if state_group_trace.enabled:
+        state_group_trace.trace_repoint(event_id, state_group)
 
 
 def get_state_group_for_events_batch(

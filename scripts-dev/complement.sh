@@ -525,6 +525,16 @@ main() {
     fi
 
     export PASS_SYNAPSE_EMBEDDED_DB_PATH="$SYNAPSE_EMBEDDED_DB_PATH"
+
+    # Opt-in locality trace. It must live on the host mount so the trace
+    # survives the container; the analyzer reads the host files afterwards.
+    if [[ -n "${SYNAPSE_STATE_GROUP_TRACE:-}" ]]; then
+      if [[ -z "${COMPLEMENT_MTXDB_HOST_DIR:-}" ]]; then
+        echo "SYNAPSE_STATE_GROUP_TRACE needs COMPLEMENT_MTXDB_HOST_DIR set" >&2
+        exit 1
+      fi
+      export PASS_SYNAPSE_STATE_GROUP_TRACE="/mtxdb-host/state-group-trace"
+    fi
   fi
 
   # Test-only durability escape hatch, matching the engine/path controls

@@ -87,16 +87,22 @@ LAYOUTS: dict[str, Callable[[dict[str, Event]], list[str]]] = {
 def load(paths: Iterable[str]) -> tuple[dict[str, Event], list[dict[str, Any]]]:
     events: dict[str, Event] = {}
     lookups: list[dict[str, Any]] = []
+    repoints: list[tuple[str, int]] = []
     for path in paths:
         with open(path, encoding="utf-8") as source:
             for line in source:
                 record = json.loads(line)
                 if record["t"] == "event":
                     events[record["id"]] = record
+                elif record["t"] == "repoint":
+                    repoints.append((record["id"], record["sg"]))
                 elif record["t"] == "lookup":
                     lookups.append(record)
-                # Other record types (a future repoint, for example) do not
-                # describe a lookup batch, so they are not counted here.
+                # Other record types do not describe a lookup batch.
+    # A repoint may be logged before the event record in a different file.
+    for event_id, state_group in repoints:
+        if event_id in events:
+            events[event_id]["sg"] = state_group
     lookups.sort(key=lambda record: record["at"])
     return events, lookups
 
@@ -131,8 +137,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("traces", nargs="+")
     parser.add_argument("--per-block", type=int, default=120)
-    parser.add_argument("--cache-blocks", type=int, default=256)
+    parser.add_argument(
+        "--cache-blocks",
+        default="0,16,64,256",
+        help="comma-separated block caches to compare; 0 is pure cold",
+    )
     args = parser.parse_args()
+    cache_sizes = [
+        int(value) for value in args.cache_blocks.split(",") if value.strip()
+    ]
     events, lookups = load(args.traces)
     if not events or not lookups:
         raise SystemExit("the trace needs both event and lookup records")
@@ -144,15 +157,20 @@ def main() -> None:
     print(
         f"{len(events)} events in {len(rooms)} rooms (largest {max(rooms.values())}); "
         f"{len(lookups)} batches, {len(found)} ids with a traced event; "
-        f"{args.per_block} per block, {args.cache_blocks}-block cache"
+        f"{args.per_block} per block, caches {cache_sizes}"
     )
     if max(rooms.values()) < 10 * args.per_block:
         print("WARNING: no room spans 10 blocks; this trace cannot separate layouts")
-    print(f"{'layout':<15} {'purpose':<28} {'touched':>10} {'reads':>10}")
+    print(f"{'layout':<15} {'cache':>5} {'purpose':<28} {'touched':>10} {'reads':>10}")
     for name, order_of in LAYOUTS.items():
-        totals = measure(order_of(events), lookups, args.per_block, args.cache_blocks)
-        for purpose, (touched, reads) in sorted(totals.items()):
-            print(f"{name:<15} {purpose:<28} {touched:>10} {reads:>10}")
+        order = order_of(events)
+        for cache_blocks in cache_sizes:
+            totals = measure(order, lookups, args.per_block, cache_blocks)
+            for purpose, (touched, reads) in sorted(totals.items()):
+                print(
+                    f"{name:<15} {cache_blocks:>5} {purpose:<28} "
+                    f"{touched:>10} {reads:>10}"
+                )
 
 
 if __name__ == "__main__":
