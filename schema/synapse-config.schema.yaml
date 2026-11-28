@@ -2117,9 +2117,19 @@ properties:
       Environment variables override these options: `SYNAPSE_EMBEDDED_DB_ENGINE`,
       `SYNAPSE_EMBEDDED_DB_PATH`, `SYNAPSE_MTXDB_SYNC`, `SYNAPSE_MTXDB_NO_SYNC`
       (a false value does not override `no_sync: true` in YAML; only a truthy
-      value is applied) and `SYNAPSE_MTXDB_FLUSH_DELAY_SECS`. Setting `SYNAPSE_MTXDB=1` together
-      with `SYNAPSE_MTXDB_PATH` (or `embedded_db.path`) is a shortcut that selects
+      value is applied), `SYNAPSE_MTXDB_FLUSH_DELAY_SECS`, and
+      `SYNAPSE_MTXDB_READ_PLAN`. Setting `SYNAPSE_MTXDB=1` together with
+      `SYNAPSE_MTXDB_PATH` (or `embedded_db.path`) is a shortcut that selects
       the `mtxdb` engine.
+
+
+      `SYNAPSE_MTXDB_READ_PLAN=random` opts in to `MADV_RANDOM` for batched
+      state and event-DAG reads. `SYNAPSE_MTXDB_READ_PLAN=hdd-prefetch` opts in
+      to mtxdb's HDD-oriented nearby-read merging policy. Both can reduce cold
+      scattered reads; compare them on the target drive. The advice is
+      persistent on the shared mapping and may also affect later repack or
+      compaction reads, so compare the full read and maintenance workload before
+      enabling either in production. The default is disabled.
     properties:
       engine:
         type: string
