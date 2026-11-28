@@ -55,6 +55,7 @@ import struct
 import time
 
 from synapse.storage.databases.embedded_engine import get_embedded_engine
+from synapse.storage.databases.main import state_group_trace
 from synapse.storage.databases.main.embedded_common import (
     ffi_batch_size,
     ffi_count,
@@ -142,6 +143,8 @@ def get_state_group_for_events_batch(
     """Returns `event_id -> state_group` for every id found in the embedded
     engine; a missing id is simply absent from the result.
     """
+    if state_group_trace.enabled:
+        state_group_trace.trace_lookup(purpose, event_ids)
     batch_started = time.monotonic()
     with mirror_timing("get_event_to_state_group"):
         ffi_count("event_to_state_group_event_ids_requested", len(event_ids))

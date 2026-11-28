@@ -66,6 +66,7 @@ from synapse.storage.database import (
     LoggingTransaction,
     make_tuple_in_list_sql_clause,
 )
+from synapse.storage.databases.main import state_group_trace
 from synapse.storage.databases.main.embedded_common import (
     Pool,
     SyncTier,
@@ -4151,6 +4152,18 @@ class PersistEventsStore:
                 self._embedded_db_engine,
                 list(non_null_state_groups.items()),
             )
+            if state_group_trace.enabled:
+                state_group_trace.trace_events(
+                    (
+                        event.event_id,
+                        event.room_id,
+                        event.depth,
+                        list(event.prev_event_ids()),
+                        non_null_state_groups[event.event_id],
+                    )
+                    for event, _ in events_and_contexts
+                    if event.event_id in non_null_state_groups
+                )
             increment_state_group_refcounts_batch(
                 self._embedded_db_engine,
                 [
