@@ -226,7 +226,9 @@ async def resolve_events_with_store(
                         new_to_fetch.add(aid)
         to_fetch = new_to_fetch
 
-    logger.debug(
+    # INFO, not DEBUG: this is the per-resolution split the workers + interval
+    # stall investigation needs, and CI logs at INFO.
+    logger.info(
         "[gg-state-timing] state_v2_auth_prefetch "
         "conflicted=%d auth_diff_ms=%.1f rounds=%d requested=%d loaded=%d "
         "prefetch_ms=%.1f",
@@ -514,7 +516,7 @@ async def _resolve_conflicted_set_with_rust(
                 room_version=room_version.identifier,
                 state_res_version=room_version.state_res,
             )
-            logger.debug(
+            logger.info(
                 "[gg-state-timing] state_v2_rust_resolve "
                 "conflicted=%d event_map=%d elapsed_ms=%.1f",
                 len(full_conflicted_set),

@@ -22,6 +22,7 @@
 import collections
 import itertools
 import logging
+import time
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -3722,8 +3723,17 @@ class FederationEventHandler:
         auth_types = auth_types_for_event(room_version_obj, event)
 
         # Calculate the "current state".
+        #
+        # `[gg-soft-fail-timing]` stays at INFO (not DEBUG): this is the path a
+        # new event takes immediately before its persist RPC, and the workers +
+        # interval stall sits in it. One line per soft-fail check, tagged with
+        # the event id so it can be lined up against the receiver log.
+        soft_fail_started = time.monotonic()
         seen_event_ids = await self._store.have_events_in_timeline(prev_event_ids)
+        have_events_ms = (time.monotonic() - soft_fail_started) * 1000
         has_missing_prevs = bool(prev_event_ids - seen_event_ids)
+        state_groups_ms = 0.0
+        resolve_ms = 0.0
         if has_missing_prevs:
             # We don't have all the prev_events of this event, which means we have a
             # gap in the graph, and the new event is going to become a new backwards
@@ -3739,12 +3749,15 @@ class FederationEventHandler:
             # given state at the event. This should correctly handle cases
             # like bans, especially with state res v2.
 
+            state_groups_started = time.monotonic()
             state_sets_d = await self._state_storage_controller.get_state_groups_ids(
                 event.room_id, extrem_ids
             )
+            state_groups_ms = (time.monotonic() - state_groups_started) * 1000
             state_sets: list[StateMap[str]] = list(state_sets_d.values())
             state_ids = await context.get_prev_state_ids()
             state_sets.append(state_ids)
+            resolve_started = time.monotonic()
             current_state_ids = (
                 await self._state_resolution_handler.resolve_events_with_store(
                     event.room_id,
@@ -3756,12 +3769,23 @@ class FederationEventHandler:
                     ),
                 )
             )
+            resolve_ms = (time.monotonic() - resolve_started) * 1000
         else:
             current_state_ids = (
                 await self._state_storage_controller.get_current_state_ids(
                     event.room_id, StateFilter.from_types(auth_types)
                 )
             )
+
+        logger.info(
+            "[gg-soft-fail-timing] event=%s missing_prevs=%s have_events_ms=%.1f"
+            " state_groups_ms=%.1f resolve_ms=%.1f",
+            event.event_id,
+            has_missing_prevs,
+            have_events_ms,
+            state_groups_ms,
+            resolve_ms,
+        )
 
         logger.debug(
             "Doing soft-fail check for %s: state %s",
@@ -4000,10 +4024,17 @@ class FederationEventHandler:
                     min_depth,
                 )
             else:
+                push_started = time.monotonic()
                 await self._bulk_push_rule_evaluator.action_for_events_by_user(
                     [(event, context)]
                 )
+                logger.info(
+                    "[gg-persist-timing] event=%s stage=push_rules push_ms=%.1f",
+                    event.event_id,
+                    (time.monotonic() - push_started) * 1000,
+                )
 
+        send_started = time.monotonic()
         try:
             await self.persist_events_and_notify(
                 event.room_id, [(event, context)], backfilled=backfilled
@@ -4011,6 +4042,12 @@ class FederationEventHandler:
         except Exception:
             await self._store.remove_push_actions_from_staging(event.event_id)
             raise
+        finally:
+            logger.info(
+                "[gg-persist-timing] event=%s stage=persist_send send_ms=%.1f",
+                event.event_id,
+                (time.monotonic() - send_started) * 1000,
+            )
 
     async def persist_events_and_notify(
         self,
