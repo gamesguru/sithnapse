@@ -863,21 +863,6 @@ def command_export(
             "4db1a920f build"
         )
 
-    baseline: dict[str, Any] | None = None
-    if args.auth_check:
-        if not args.old_mtxdb:
-            raise MigrationError("--auth-check on export needs --old-mtxdb")
-        baseline = _capture_auth_counts(
-            old_python,
-            old_config,
-            store,
-            args.old_mtxdb,
-            env=env,
-            run=run,
-            run_dir=run_dir,
-            prefix="auth-baseline",
-        )
-
     state_path = run_dir / STATE_FILE
     if state_path.exists():
         state = _load_json(state_path)
@@ -894,27 +879,16 @@ def command_export(
             raise MigrationError(
                 f"{state_path} is already {state.get('phase')}; refusing to export"
             )
-        state.update(
-            {
-                "old_config": str(old_config),
-                "new_config": str(new_config),
-                "working_dir": str(working_dir),
-                "old_python": old_python,
-                "old_build": old_build.__dict__,
-                "edge_backend": old.get("edge_backend"),
-                "sql_identity": old.get("sql_identity"),
-                "rehearsal": _rehearsal_record(args, live),
-                "backups": backups,
-                "auth_baseline": baseline,
-            }
-        )
     else:
         if run_dir.exists() and any(run_dir.iterdir()):
             raise MigrationError(
                 f"{run_dir} is not empty but has no {STATE_FILE}; refusing to "
                 "reuse a directory this tool did not create"
             )
-        run_dir.mkdir(parents=True, exist_ok=True)
+        # A dry run must leave the filesystem alone; apply creates the run
+        # directory here, before any auth probe writes its output into it.
+        if args.apply:
+            run_dir.mkdir(parents=True, exist_ok=True)
         state = _new_state(
             store=store,
             old_config=old_config,
@@ -927,8 +901,41 @@ def command_export(
             sql_identity=old.get("sql_identity"),
             rehearsal=_rehearsal_record(args, live),
         )
-        if baseline is not None:
-            state["auth_baseline"] = baseline
+
+    baseline: dict[str, Any] | None = None
+    if args.auth_check:
+        if not args.old_mtxdb:
+            raise MigrationError("--auth-check on export needs --old-mtxdb")
+        # The probes write stdout/stderr files, so only apply captures them; a
+        # dry run must not create files in the run directory it just rejected
+        # as non-empty or left missing.
+        if args.apply:
+            baseline = _capture_auth_counts(
+                old_python,
+                old_config,
+                store,
+                args.old_mtxdb,
+                env=env,
+                run=run,
+                run_dir=run_dir,
+                prefix="auth-baseline",
+            )
+
+    state.update(
+        {
+            "old_config": str(old_config),
+            "new_config": str(new_config),
+            "working_dir": str(working_dir),
+            "old_python": old_python,
+            "old_build": old_build.__dict__,
+            "edge_backend": old.get("edge_backend"),
+            "sql_identity": old.get("sql_identity"),
+            "rehearsal": _rehearsal_record(args, live),
+            "backups": backups,
+        }
+    )
+    if baseline is not None:
+        state["auth_baseline"] = baseline
 
     dump_path = run_dir / EXPORT_FILE
     argv = (
@@ -958,7 +965,12 @@ def command_export(
                 f"old build: {old_build.synapse_version} ({old_build.synapse_file})",
                 f"edge backend: {old.get('edge_backend')!r}",
                 "rehearsal: " + ("yes" if live else "no"),
-                f"auth baseline: {'yes' if baseline else 'no'}",
+                "auth baseline: "
+                + (
+                    "captured"
+                    if baseline
+                    else ("would capture with --apply" if args.auth_check else "off")
+                ),
                 f"export: {dump_path}",
             ],
         )
@@ -1709,6 +1721,21 @@ def _self_test() -> int:
             pass
         else:
             raise AssertionError("a room still needing a rebuild must fail")
+        try:
+            _check_edges_preflight(
+                step,
+                result(
+                    {
+                        "rooms_not_rebuilt": 1,
+                        "events_without_body": 0,
+                        "events_needing_rebuild": 0,
+                    }
+                ),
+            )
+        except MigrationError:
+            pass
+        else:
+            raise AssertionError("a room that could not be rebuilt must fail")
 
         # Export/apply ledger.
         config = root / "homeserver.yaml"
@@ -1762,6 +1789,54 @@ def _self_test() -> int:
 
         def fake_detect(*_args: Any, **_kwargs: Any) -> BuildInfo:
             return BuildInfo("old", "test", "/test/old")
+
+        # A realistic runner opens the output paths it is given. The auth
+        # probes must only run after the run directory exists, and never
+        # during a dry run.
+        def writing_run(
+            argv: Sequence[str],
+            *,
+            stdout_path: Path,
+            stderr_path: Path,
+            **kwargs: Any,
+        ) -> StepResult:
+            payload = fake_run(argv, **kwargs)
+            stdout_path.write_text(payload.stdout, encoding="utf-8")
+            stderr_path.write_text(payload.stderr, encoding="utf-8")
+            return payload
+
+        missing_dir = root / "missing-run"
+        dry_args = argparse.Namespace(
+            **{**vars(export_args), "run_dir": str(missing_dir), "apply": False}
+        )
+        command_export(
+            dry_args,
+            resolve=fake_resolve,
+            detect=fake_detect,
+            stopped=lambda _store: None,
+            processes=lambda _configs: None,
+            sql_clients=lambda _resolved: None,
+            run=writing_run,
+        )
+        assert not missing_dir.exists(), "a dry run must not create the run dir"
+
+        empty_dir = root / "empty-run"
+        empty_dir.mkdir()
+        empty_args = argparse.Namespace(
+            **{**vars(export_args), "run_dir": str(empty_dir)}
+        )
+        command_export(
+            empty_args,
+            resolve=fake_resolve,
+            detect=fake_detect,
+            stopped=lambda _store: None,
+            processes=lambda _configs: None,
+            sql_clients=lambda _resolved: None,
+            run=writing_run,
+        )
+        empty_state = _load_json(empty_dir / STATE_FILE)
+        assert empty_state["phase"] == "exported", empty_state
+        assert empty_state["auth_baseline"]["rooms"]["!r:x"]["short ids"] == 7
 
         command_export(
             export_args,
@@ -1967,6 +2042,77 @@ def _self_test() -> int:
             assert "SQL database" in str(error), error
         else:
             raise AssertionError("a changed SQL identity must be refused")
+
+        # A store that moves after export is refused.
+        try:
+            command_apply(
+                apply_args,
+                detect=new_detect,
+                resolve=lambda *_a, **_k: {
+                    "store": str(root / "moved-store"),
+                    "sql_identity": {"engine": "sqlite3", "database": "test"},
+                },
+                run=step_run,
+                stopped=lambda _store: None,
+                processes=lambda _configs: None,
+                sql_clients=lambda _resolved: None,
+            )
+        except MigrationError as error:
+            assert "not the exported" in str(error), error
+        else:
+            raise AssertionError("a moved store must be refused")
+
+        # A step that succeeds but whose ledger write fails reruns on resume.
+        saved = _load_json(run_dir / STATE_FILE)
+        saved["phase"] = "applying"
+        saved["steps"].pop("edges-write", None)
+        saved["steps"].pop("edges-verify", None)
+        _save_state(run_dir / STATE_FILE, saved)
+        calls.clear()
+        original_save = _save_state
+
+        def failing_save(path: Path, state: dict[str, Any]) -> None:
+            record = state.get("steps", {}).get("edges-write")
+            if isinstance(record, dict) and record.get("done"):
+                raise OSError("injected ledger failure")
+            original_save(path, state)
+
+        globals()["_save_state"] = failing_save
+        try:
+            command_apply(
+                apply_args,
+                detect=new_detect,
+                resolve=fake_resolve,
+                run=step_run,
+                stopped=lambda _store: None,
+                processes=lambda _configs: None,
+                sql_clients=lambda _resolved: None,
+            )
+        except OSError as error:
+            assert "injected ledger failure" in str(error), error
+        else:
+            raise AssertionError("a failed ledger write must surface")
+        finally:
+            globals()["_save_state"] = original_save
+
+        on_disk = _load_json(run_dir / STATE_FILE)
+        assert "edges-write" not in on_disk["steps"], on_disk["steps"]
+
+        # The step reruns because it was never recorded as done.
+        calls.clear()
+        command_apply(
+            apply_args,
+            detect=new_detect,
+            resolve=fake_resolve,
+            run=step_run,
+            stopped=lambda _store: None,
+            processes=lambda _configs: None,
+            sql_clients=lambda _resolved: None,
+        )
+        assert "edges-write" in calls, calls
+        finished = _load_json(run_dir / STATE_FILE)
+        assert finished["phase"] == "done"
+        assert finished["steps"]["edges-write"]["done"]
 
     print("self-test: ok")
     return 0
