@@ -874,9 +874,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "itertools"
@@ -1028,7 +1028,7 @@ dependencies = [
 [[package]]
 name = "mtxdb"
 version = "0.1.0-beta.3"
-source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#b1130fdbee07e665fe3a5301ded294fab4dea8a2"
+source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#02ce594a1be6d9901d3562c8a9c00f07e73ab18c"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
