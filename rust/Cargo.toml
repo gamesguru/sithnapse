@@ -122,6 +122,11 @@ name = "state_hamt"
 path = "benches/state_hamt.rs"
 harness = false
 
+[[bench]]
+name = "hamt_lookup_cache"
+path = "benches/hamt_lookup_cache.rs"
+harness = false
+
 [package.metadata.cargo-machete]
 ignored = ["icu_provider", "icu_locale_core", "getrandom"]
 

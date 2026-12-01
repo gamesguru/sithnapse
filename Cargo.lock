@@ -84,9 +84,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.8"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -121,9 +121,9 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -600,9 +600,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -1028,7 +1028,7 @@ dependencies = [
 [[package]]
 name = "mtxdb"
 version = "0.1.0-beta.3"
-source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#02ce594a1be6d9901d3562c8a9c00f07e73ab18c"
+source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#264d2df1e6812f8030a03c847245d9ba12b9b286"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1457,7 +1457,7 @@ dependencies = [
 [[package]]
 name = "rezzy"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#ae6175e60dcd419401a0386474fead2f32a20719"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1471,7 +1471,7 @@ dependencies = [
 [[package]]
 name = "rezzy-json"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#ae6175e60dcd419401a0386474fead2f32a20719"
 dependencies = [
  "ryu",
 ]
@@ -1479,7 +1479,7 @@ dependencies = [
 [[package]]
 name = "rezzy-log"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#ae6175e60dcd419401a0386474fead2f32a20719"
 dependencies = [
  "tracing",
 ]
@@ -1487,7 +1487,7 @@ dependencies = [
 [[package]]
 name = "rezzy-recon"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#ae6175e60dcd419401a0386474fead2f32a20719"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1708,9 +1708,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",

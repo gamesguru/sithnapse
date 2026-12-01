@@ -1921,6 +1921,59 @@ impl NodeStore for MtxdbStore {
             }
         }
     }
+
+    fn get_many_raw(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, String> {
+        // One `get_read_committed` call per collection: group the requested
+        // keys by the room collection each one belongs to, then restore the
+        // caller's order. A cold BFS chunk therefore costs one storage read
+        // per collection instead of one read per node.
+        let mut groups: HashMap<[u8; 16], Vec<(usize, [u8; 16])>> = HashMap::new();
+        for (index, key) in keys.iter().enumerate() {
+            if let Some((room_prefix, structural_hash)) = parse_node_key(key) {
+                let mut node_id = [0u8; 16];
+                node_id.copy_from_slice(&structural_hash[..16]);
+                groups
+                    .entry(room_id_from_prefix(&room_prefix))
+                    .or_default()
+                    .push((index, node_id));
+            } else {
+                groups
+                    .entry(kv_room_id())
+                    .or_default()
+                    .push((index, kv_node_id(key)));
+            }
+        }
+
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        for (room_id, entries) in groups {
+            let node_ids = entries
+                .iter()
+                .map(|(_, node_id)| *node_id)
+                .collect::<Vec<_>>();
+            let fetched = self
+                .engine
+                .get_read_committed(&room_id, &node_ids)
+                .map_err(storage_error_to_hamt_string)?;
+            if fetched.len() != entries.len() {
+                return Err(format!(
+                    "storage returned {} records for {} HAMT keys",
+                    fetched.len(),
+                    entries.len()
+                ));
+            }
+            for ((index, _), record) in entries.into_iter().zip(fetched) {
+                // Treat empty-byte tombstones (from batch_delete) as absent.
+                results[index] = record.and_then(|data| {
+                    if data.bytes.is_empty() {
+                        None
+                    } else {
+                        Some(data.bytes.to_vec())
+                    }
+                });
+            }
+        }
+        Ok(results)
+    }
 }
 
 // -----------------------------------------------------------------------------

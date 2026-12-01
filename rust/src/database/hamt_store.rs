@@ -24,6 +24,16 @@ use crate::state_hamt::{
 /// since those aren't used by the generic BFS walk below.
 pub trait NodeStore {
     fn get_raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String>;
+
+    /// Fetch many node records in one backend round-trip.
+    ///
+    /// Returns one result per input key, in the same order. Backends that
+    /// cannot batch inherit this point-read fallback; batching backends
+    /// override it so a cold BFS chunk costs one storage read instead of one
+    /// per cache miss.
+    fn get_many_raw(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, String> {
+        keys.iter().map(|key| self.get_raw(key)).collect()
+    }
 }
 
 /// Fixed width of the room-scoped key prefix -- a locality hint, not an
@@ -187,10 +197,24 @@ pub fn materialize_state_hamt(
                 }
             }
 
-            for (key, expected_hash) in still_missing {
-                let node_bytes = store
-                    .get_raw(&key)?
-                    .ok_or_else(|| "Missing HAMT node".to_owned())?;
+            if still_missing.is_empty() {
+                continue;
+            }
+            let missing_keys = still_missing
+                .iter()
+                .map(|(key, _)| key.as_slice())
+                .collect::<Vec<_>>();
+            let fetched = store.get_many_raw(&missing_keys)?;
+            if fetched.len() != still_missing.len() {
+                return Err(format!(
+                    "HAMT node batch returned {} results for {} keys",
+                    fetched.len(),
+                    still_missing.len()
+                ));
+            }
+
+            for ((key, expected_hash), node_bytes) in still_missing.into_iter().zip(fetched) {
+                let node_bytes = node_bytes.ok_or_else(|| "Missing HAMT node".to_owned())?;
                 let node =
                     decode_persisted_node_verified(&node_bytes, structural_key, expected_hash)?;
 
@@ -261,10 +285,26 @@ pub fn materialize_state_hamts(
                 }
             }
 
-            for (key, room_prefix, structural_key, expected_hash) in still_missing {
-                let node_bytes = store
-                    .get_raw(&key)?
-                    .ok_or_else(|| "Missing HAMT node".to_owned())?;
+            if still_missing.is_empty() {
+                continue;
+            }
+            let missing_keys = still_missing
+                .iter()
+                .map(|(key, _, _, _)| key.as_slice())
+                .collect::<Vec<_>>();
+            let fetched = store.get_many_raw(&missing_keys)?;
+            if fetched.len() != still_missing.len() {
+                return Err(format!(
+                    "HAMT node batch returned {} results for {} keys",
+                    fetched.len(),
+                    still_missing.len()
+                ));
+            }
+
+            for ((key, room_prefix, structural_key, expected_hash), node_bytes) in
+                still_missing.into_iter().zip(fetched)
+            {
+                let node_bytes = node_bytes.ok_or_else(|| "Missing HAMT node".to_owned())?;
                 let node =
                     decode_persisted_node_verified(&node_bytes, &structural_key, expected_hash)?;
 
@@ -365,10 +405,26 @@ pub fn lookup_state_hamts(
                 }
             }
 
-            for (key, room_prefix, structural_key, expected_hash) in still_missing {
-                let node_bytes = store
-                    .get_raw(&key)?
-                    .ok_or_else(|| "Missing HAMT node".to_owned())?;
+            if still_missing.is_empty() {
+                continue;
+            }
+            let missing_keys = still_missing
+                .iter()
+                .map(|(key, _, _, _)| key.as_slice())
+                .collect::<Vec<_>>();
+            let fetched = store.get_many_raw(&missing_keys)?;
+            if fetched.len() != still_missing.len() {
+                return Err(format!(
+                    "HAMT node batch returned {} results for {} keys",
+                    fetched.len(),
+                    still_missing.len()
+                ));
+            }
+
+            for ((key, room_prefix, structural_key, expected_hash), node_bytes) in
+                still_missing.into_iter().zip(fetched)
+            {
+                let node_bytes = node_bytes.ok_or_else(|| "Missing HAMT node".to_owned())?;
                 let node =
                     decode_persisted_node_verified(&node_bytes, &structural_key, expected_hash)?;
 
@@ -438,6 +494,95 @@ mod tests {
         fn get_raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
             Ok(self.0.get(key).cloned())
         }
+    }
+
+    struct BatchingStore {
+        inner: MemoryStore,
+        batches: std::cell::Cell<usize>,
+    }
+
+    impl NodeStore for BatchingStore {
+        fn get_raw(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            panic!("BFS must fetch cache misses through get_many_raw");
+        }
+
+        fn get_many_raw(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, String> {
+            self.batches.set(self.batches.get() + 1);
+            Ok(keys
+                .iter()
+                .map(|key| self.inner.0.get(*key).cloned())
+                .collect())
+        }
+    }
+
+    #[test]
+    fn lookup_fetches_cache_misses_in_backend_batches() {
+        let room_id = "!batch:test.example";
+        let entries = (0..1_000)
+            .map(|index| {
+                (
+                    "m.room.member".to_owned(),
+                    format!("@user-{index}:test.example"),
+                    format!("${index}"),
+                )
+            })
+            .collect();
+        let ((root_hash, _), nodes) =
+            build_root_handle_and_nodes(room_id, entries).expect("HAMT root should build");
+        let room_prefix = room_hamt_prefix_raw(room_id, false).expect("valid room prefix");
+        let structural_key = room_structural_key_raw(room_id);
+        let store = BatchingStore {
+            inner: MemoryStore(
+                nodes
+                    .into_iter()
+                    .map(|(hash, bytes)| (node_key(&room_prefix, &hash), bytes))
+                    .collect(),
+            ),
+            batches: std::cell::Cell::new(0),
+        };
+
+        let result = lookup_state_hamts(
+            &store,
+            &new_node_cache(),
+            vec![(
+                room_prefix,
+                root_hash,
+                structural_key,
+                vec![(
+                    "m.room.member".to_owned(),
+                    "@user-42:test.example".to_owned(),
+                )],
+            )],
+        )
+        .expect("lookup should resolve through batch fetches");
+
+        assert_eq!(
+            result,
+            vec![vec![(
+                "m.room.member".to_owned(),
+                "@user-42:test.example".to_owned(),
+                "$42".to_owned(),
+            )]]
+        );
+        assert!(
+            store.batches.get() > 1,
+            "lookup should need several BFS rounds, each a batch fetch"
+        );
+    }
+
+    #[test]
+    fn batch_fetch_preserves_key_order() {
+        let store = MemoryStore(HashMap::from([
+            (b"k-0".to_vec(), b"v-0".to_vec()),
+            (b"k-1".to_vec(), b"v-1".to_vec()),
+        ]));
+        let keys: Vec<&[u8]> = vec![b"k-1", b"missing", b"k-0"];
+        let fetched = store.get_many_raw(&keys).expect("batch fetch");
+
+        assert_eq!(
+            fetched,
+            vec![Some(b"v-1".to_vec()), None, Some(b"v-0".to_vec())]
+        );
     }
 
     #[test]

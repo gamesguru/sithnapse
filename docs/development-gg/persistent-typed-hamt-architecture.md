@@ -486,6 +486,42 @@ resolution supplies a changed set relative to a known root. Full O(S)
 construction only when resolution supplies just a materialized map with no
 usable base root — again, an input lower bound, not an engine defect.
 
+### Flat-HAMT node cache and batched misses
+
+`database::hamt_store` keeps a process-wide 100,000-entry `NodeCache` of decoded
+`Arc<HamtNode<String, String>>` keyed by the room-prefixed node key, and
+re-checks the requested structural hash on every hit. The BFS walk already
+groups frontiers into 100-hash chunks, but `NodeStore` only exposed `get_raw`,
+so each cold chunk was still one point lookup per node.
+`NodeStore::get_many_raw` now has a point-read fallback and a one-call override
+in the mtxdb driver; the three BFS walks (`materialize_state_hamt`,
+`materialize_state_hamts`, `lookup_state_hamts`) fetch each chunk once and skip
+the call entirely when every node in the chunk is cached.
+
+`benches/hamt_lookup_cache.rs` measures the structural effect over a 4,096-entry
+room (1,229 stored nodes; a 32-key selective lookup touches 55 nodes). The store
+is an in-memory map, so elapsed time is cache lookup plus decode, not packfile
+I/O:
+
+| workload           | cache hit | point calls | `get_many` calls |
+| ------------------ | --------: | ----------: | ---------------: |
+| full read          |        0% |       1,229 |               17 |
+| full read          |       50% |         615 |               12 |
+| full read          |       90% |         123 |               11 |
+| full read          |      100% |           0 |                0 |
+| selective, 32 keys |        0% |          55 |                5 |
+| selective, 32 keys |       50% |          28 |                3 |
+| selective, 32 keys |       90% |           6 |                2 |
+| selective, 32 keys |      100% |           0 |                0 |
+
+Batching turns a cold full read into 17 backend round-trips instead of 1,229,
+and a cold selective read into 5 instead of 55, while the decoded-node cache
+still absorbs repeated work. The warm floor is 1.4 ms of the 2.8 ms cold full
+read; the difference is decode plus map lookups. The call counters, not the
+in-memory elapsed column, are what to multiply by a measured per-call backend
+cost. A cache-aware selective lookup and the Python state-group caches sit above
+this layer, so realistic hit rates are higher than the cold rows here.
+
 ## Compatibility and migration
 
 - Keep flat-root (`0x01`) decoding indefinitely during rollout.
