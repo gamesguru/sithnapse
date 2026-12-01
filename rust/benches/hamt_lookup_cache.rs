@@ -114,9 +114,14 @@ fn cache_entries(cache: &NodeCache) -> CacheEntries {
 fn seed_cache(entries: &CacheEntries, percent: usize) -> NodeCache {
     let cache = new_node_cache();
     let wanted = entries.len().saturating_mul(percent) / 100;
+    // `LruCache::iter` yields MRU to LRU, and the warm BFS inserted the root
+    // first and the deepest leaves last. Iterating in reverse therefore seeds
+    // top-down (root, then interior levels), which is what real room traffic
+    // keeps hot; taking the MRU end would cache only the leaves and leave the
+    // root and depth-1 nodes cold.
     {
         let mut cache = cache.lock().expect("node cache lock");
-        for (key, node) in entries.iter().take(wanted) {
+        for (key, node) in entries.iter().rev().take(wanted) {
             cache.put(key.clone(), Arc::clone(node));
         }
     }

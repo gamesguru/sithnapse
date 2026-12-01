@@ -506,21 +506,33 @@ I/O:
 | workload           | cache hit | point calls | `get_many` calls |
 | ------------------ | --------: | ----------: | ---------------: |
 | full read          |        0% |       1,229 |               17 |
-| full read          |       50% |         615 |               12 |
-| full read          |       90% |         123 |               11 |
+| full read          |       50% |         615 |               15 |
+| full read          |       90% |         123 |                5 |
 | full read          |      100% |           0 |                0 |
 | selective, 32 keys |        0% |          55 |                5 |
 | selective, 32 keys |       50% |          28 |                3 |
-| selective, 32 keys |       90% |           6 |                2 |
+| selective, 32 keys |       90% |           6 |                3 |
 | selective, 32 keys |      100% |           0 |                0 |
 
-Batching turns a cold full read into 17 backend round-trips instead of 1,229,
-and a cold selective read into 5 instead of 55, while the decoded-node cache
-still absorbs repeated work. The warm floor is 1.4 ms of the 2.8 ms cold full
-read; the difference is decode plus map lookups. The call counters, not the
-in-memory elapsed column, are what to multiply by a measured per-call backend
-cost. A cache-aware selective lookup and the Python state-group caches sit above
-this layer, so realistic hit rates are higher than the cold rows here.
+The cache is seeded top-down (root, then interior levels), which is what real
+room traffic keeps hot. That matters for reading the warm rows: at 50% the
+missing set is mostly leaves, so the full-read call count barely moves, while
+at 90% the interior is hot and a full read needs only 5 calls. Batching turns a
+cold full read into 17 backend round-trips instead of 1,229, and a cold
+selective read into 5 instead of 55, while the decoded-node cache absorbs
+repeated work. The warm floor is about 1.5 ms of the 2.9 ms cold full read; the
+difference is decode plus map lookups. The call counters, not the in-memory
+elapsed column, are what to multiply by a measured per-call backend cost. A
+cache-aware selective lookup and the Python state-group caches sit above this
+layer, so realistic hit rates are higher than the cold rows here.
+
+These walks still use `HamtNode::search`/`visit_entries`, whose checked descent
+performs shape and depth checks but supplies no-op leaf and collision route
+validators. A node rehashed into the wrong slot therefore misses silently
+instead of raising a corruption error, unlike
+`PersistedHamtReader::get_many_batched`. That parity gap is a hardening item and
+was deliberately left out of the batching change. The cache itself is still
+populated only from `decode_persisted_node_verified`.
 
 ## Compatibility and migration
 

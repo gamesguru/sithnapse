@@ -6221,3 +6221,75 @@ pub(crate) mod auth_chain_closure_tests {
         assert_eq!(read(state_group_refcount_key(new_group)), 2);
     }
 }
+
+#[cfg(test)]
+mod hamt_node_batch_tests {
+    use super::auth_chain_closure_tests::ensure_open;
+    use super::*;
+    use crate::database::hamt_store::node_key;
+    use crate::state_hamt::room_hamt_prefix_raw;
+
+    #[test]
+    fn get_many_raw_groups_rooms_reorders_and_drops_tombstones() {
+        ensure_open();
+        let room_a = "!batch-a:example.org";
+        let room_b = "!batch-b:example.org";
+        let prefix_a = room_hamt_prefix_raw(room_a, false).expect("prefix a");
+        let prefix_b = room_hamt_prefix_raw(room_b, false).expect("prefix b");
+
+        let a1 = [0xA1_u8; 32];
+        let a2 = [0xA2_u8; 32];
+        let a_tombstone = [0xA3_u8; 32];
+        let b1 = [0xB1_u8; 32];
+        let b2 = [0xB2_u8; 32];
+        let missing = [0xFF_u8; 32];
+
+        pyo3::Python::attach(|py| {
+            put_state_hamt_nodes(
+                py,
+                prefix_a.to_vec(),
+                vec![
+                    (a1.to_vec(), b"node-a1".to_vec()),
+                    (a2.to_vec(), b"node-a2".to_vec()),
+                    (a_tombstone.to_vec(), Vec::new()),
+                ],
+            )
+            .expect("write room a nodes");
+            put_state_hamt_nodes(
+                py,
+                prefix_b.to_vec(),
+                vec![
+                    (b1.to_vec(), b"node-b1".to_vec()),
+                    (b2.to_vec(), b"node-b2".to_vec()),
+                ],
+            )
+            .expect("write room b nodes");
+        });
+
+        let store = MtxdbStore {
+            engine: state_db().expect("state pool"),
+        };
+        let keys = vec![
+            node_key(&prefix_a, &a1),
+            node_key(&prefix_b, &b1),
+            node_key(&prefix_a, &missing),
+            node_key(&prefix_a, &a_tombstone),
+            node_key(&prefix_b, &b2),
+            node_key(&prefix_a, &a2),
+        ];
+        let key_refs = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let fetched = store.get_many_raw(&key_refs).expect("batch read");
+
+        assert_eq!(
+            fetched,
+            vec![
+                Some(b"node-a1".to_vec()),
+                Some(b"node-b1".to_vec()),
+                None,
+                None,
+                Some(b"node-b2".to_vec()),
+                Some(b"node-a2".to_vec()),
+            ]
+        );
+    }
+}
