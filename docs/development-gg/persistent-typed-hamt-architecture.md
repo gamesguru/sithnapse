@@ -516,8 +516,8 @@ I/O:
 
 The cache is seeded top-down (root, then interior levels), which is what real
 room traffic keeps hot. That matters for reading the warm rows: at 50% the
-missing set is mostly leaves, so the full-read call count barely moves, while
-at 90% the interior is hot and a full read needs only 5 calls. Batching turns a
+missing set is mostly leaves, so the full-read call count barely moves, while at
+90% the interior is hot and a full read needs only 5 calls. Batching turns a
 cold full read into 17 backend round-trips instead of 1,229, and a cold
 selective read into 5 instead of 55, while the decoded-node cache absorbs
 repeated work. The warm floor is about 1.5 ms of the 2.9 ms cold full read; the
