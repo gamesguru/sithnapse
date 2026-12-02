@@ -486,6 +486,54 @@ resolution supplies a changed set relative to a known root. Full O(S)
 construction only when resolution supplies just a materialized map with no
 usable base root — again, an input lower bound, not an engine defect.
 
+### Flat-HAMT node cache and batched misses
+
+`database::hamt_store` keeps a process-wide 100,000-entry `NodeCache` of decoded
+`Arc<HamtNode<String, String>>` keyed by the room-prefixed node key, and
+re-checks the requested structural hash on every hit. The BFS walk already
+groups frontiers into 100-hash chunks, but `NodeStore` only exposed `get_raw`,
+so each cold chunk was still one point lookup per node.
+`NodeStore::get_many_raw` now has a point-read fallback and a one-call override
+in the mtxdb driver; the three BFS walks (`materialize_state_hamt`,
+`materialize_state_hamts`, `lookup_state_hamts`) fetch each chunk once and skip
+the call entirely when every node in the chunk is cached.
+
+`benches/hamt_lookup_cache.rs` measures the structural effect over a 4,096-entry
+room (1,229 stored nodes; a 32-key selective lookup touches 55 nodes). The store
+is an in-memory map, so elapsed time is cache lookup plus decode, not packfile
+I/O:
+
+| workload           | cache hit | point calls | `get_many` calls |
+| ------------------ | --------: | ----------: | ---------------: |
+| full read          |        0% |       1,229 |               17 |
+| full read          |       50% |         615 |               15 |
+| full read          |       90% |         123 |                5 |
+| full read          |      100% |           0 |                0 |
+| selective, 32 keys |        0% |          55 |                5 |
+| selective, 32 keys |       50% |          28 |                3 |
+| selective, 32 keys |       90% |           6 |                3 |
+| selective, 32 keys |      100% |           0 |                0 |
+
+The cache is seeded top-down (root, then interior levels), which is what real
+room traffic keeps hot. That matters for reading the warm rows: at 50% the
+missing set is mostly leaves, so the full-read call count barely moves, while at
+90% the interior is hot and a full read needs only 5 calls. Batching turns a
+cold full read into 17 backend round-trips instead of 1,229, and a cold
+selective read into 5 instead of 55, while the decoded-node cache absorbs
+repeated work. The warm floor is about 1.5 ms of the 2.9 ms cold full read; the
+difference is decode plus map lookups. The call counters, not the in-memory
+elapsed column, are what to multiply by a measured per-call backend cost. A
+cache-aware selective lookup and the Python state-group caches sit above this
+layer, so realistic hit rates are higher than the cold rows here.
+
+These walks still use `HamtNode::search`/`visit_entries`, whose checked descent
+performs shape and depth checks but supplies no-op leaf and collision route
+validators. A node rehashed into the wrong slot therefore misses silently
+instead of raising a corruption error, unlike
+`PersistedHamtReader::get_many_batched`. That parity gap is a hardening item and
+was deliberately left out of the batching change. The cache itself is still
+populated only from `decode_persisted_node_verified`.
+
 ## Compatibility and migration
 
 - Keep flat-root (`0x01`) decoding indefinitely during rollout.

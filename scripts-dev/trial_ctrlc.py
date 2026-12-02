@@ -953,7 +953,24 @@ def _print_mtxdb_engine_stats(timings_dir: str) -> None:
         "max_commit_records": 0,
         "staged_publish_refused": 0,
     }
+    # Process-global CSR read-path counters (one set per process, not per pool).
+    csr_read: dict[str, float] = {
+        "read_lock_waits": 0,
+        "read_lock_wait_nanos": 0,
+        "tail_reads": 0,
+        "tail_full_decodes": 0,
+        "tail_decoded_bytes": 0,
+        "tail_decode_nanos": 0,
+        "segment_listings": 0,
+        "segment_listing_nanos": 0,
+    }
     processes = 0
+    # Which process paid for index rebuilds / journal refreshes. Summed totals
+    # cannot tell a writer's rebuild from a read-only worker's refresh, or
+    # attribute either to a worker role; keep the per-file breakdown.
+    per_process_suspects: list[
+        tuple[str, dict[str, tuple[Any, Any, Any, Any, Any]]]
+    ] = []
     for fname in sorted(os.listdir(timings_dir)):
         if not (fname.startswith("mtxdb_") and fname.endswith(".json")):
             continue
@@ -964,6 +981,41 @@ def _print_mtxdb_engine_stats(timings_dir: str) -> None:
             print(f"Warning: failed to read {fname}: {e}", file=sys.stderr)
             continue
         processes += 1
+        suspects: dict[str, tuple[Any, Any, Any, Any, Any]] = {}
+        for pool_name in ("state", "event_dag"):
+            ps = data.get(pool_name)
+            if not isinstance(ps, dict):
+                continue
+            rebuilds = ps.get("index_rebuild_count", 0) or 0
+            refreshes = ps.get("read_refreshes", 0) or 0
+            miss_refreshes = ps.get("miss_refreshes", 0) or 0
+            miss_refresh_skips = ps.get("miss_refresh_skips", 0) or 0
+            miss_refresh_recovered = ps.get("miss_refresh_recovered", 0) or 0
+            # `read_refreshes` is the normal journal-tail scan every read-only
+            # worker does; flagging it makes every healthy worker a "suspect".
+            # Only surface a process that rebuilt an index or whose miss path
+            # had to refresh/skip/recover.
+            if (
+                rebuilds
+                or miss_refreshes
+                or miss_refresh_skips
+                or miss_refresh_recovered
+            ):
+                suspects[pool_name] = (
+                    rebuilds,
+                    refreshes,
+                    miss_refreshes,
+                    miss_refresh_skips,
+                    miss_refresh_recovered,
+                )
+        if suspects:
+            per_process_suspects.append((fname, suspects))
+        csr = data.get("csr_read")
+        if isinstance(csr, dict):
+            for key in csr_read:
+                value = csr.get(key, 0)
+                if isinstance(value, (int, float)):
+                    csr_read[key] += value
         # RuntimeStats exposes the same JournalCoordinator through each pool
         # when the pools share a WAL. Use one representative pool per process;
         # summing all three would triple-count every journal-wide counter.
@@ -1024,6 +1076,15 @@ def _print_mtxdb_engine_stats(timings_dir: str) -> None:
                 "index_clone_time_us",
                 "index_grow_count",
                 "index_rebuild_count",
+                "read_refreshes",
+                "read_refresh_bytes",
+                "read_refresh_sleeps",
+                "read_refresh_sleep_micros",
+                "miss_refreshes",
+                "miss_refresh_skips",
+                "miss_refresh_recovered",
+                "miss_refresh_retry_ids",
+                "miss_refresh_fp_errors",
             ):
                 acc[key] += ps.get(key, 0) or 0
             for key, value in (ps.get("sync_totals") or {}).items():
@@ -1043,12 +1104,13 @@ def _print_mtxdb_engine_stats(timings_dir: str) -> None:
     print(
         f"\n=== mtxdb runtime stats (summed over {processes} process(es)) ===", file=err
     )
-    for pool in ("state", "event_dag", "auth_chain", "server_info"):
+    for pool in ("state", "event_dag", "server_info"):
         pool_totals = totals.get(pool)
         if not pool_totals:
             continue
-        # The stats keys keep their older names; the report says `event`/`edges`.
-        label = {"event_dag": "event", "auth_chain": "edges"}.get(pool, pool)
+        # The stats keys keep their older names; the report says `event`.
+        # Auth-chain and previous-event edges share the state pool.
+        label = {"event_dag": "event"}.get(pool, pool)
         print(f"\n  [{label}]", file=err)
         print(
             f"    get: {pool_totals['get_calls']:,.0f} calls, {pool_totals['get_misses']:,.0f} misses"
@@ -1057,17 +1119,17 @@ def _print_mtxdb_engine_stats(timings_dir: str) -> None:
         )
         # Write-path tail suspects: the first put_many after an open copies a
         # memory-mapped index, a full index grows, and a failed grow rebuilds.
-        if pool_totals.get("put_many_fast_path_calls") or pool_totals.get(
-            "put_many_clone_path_calls"
-        ):
-            print(
-                f"    put_many path: fast={pool_totals['put_many_fast_path_calls']:,.0f}"
-                f" clone={pool_totals['put_many_clone_path_calls']:,.0f}"
-                f" index_clone={fmt(pool_totals['index_clone_time_us'])}"
-                f" | index grows={pool_totals['index_grow_count']:,.0f}"
-                f" rebuilds={pool_totals['index_rebuild_count']:,.0f}",
-                file=err,
-            )
+        # Print unconditionally: a read-only worker with no put_many still has
+        # to report `rebuilds=0` rather than silently omitting the counter, so
+        # "no rebuilds" and "counter never printed" cannot be confused.
+        print(
+            f"    put_many path: fast={pool_totals['put_many_fast_path_calls']:,.0f}"
+            f" clone={pool_totals['put_many_clone_path_calls']:,.0f}"
+            f" index_clone={fmt(pool_totals['index_clone_time_us'])}"
+            f" | index grows={pool_totals['index_grow_count']:,.0f}"
+            f" rebuilds={pool_totals['index_rebuild_count']:,.0f}",
+            file=err,
+        )
         # The pools share one journal, so a physical commit is counted once, by
         # whichever call performed it; the rest found their target already
         # committed ("coalesced"). Real commits = calls that reached the journal
@@ -1118,6 +1180,67 @@ def _print_mtxdb_engine_stats(timings_dir: str) -> None:
                 f" checkpoint={fmt(pool_totals.get('sync_checkpoint_us', 0))}",
                 file=err,
             )
+        refreshes = pool_totals.get("read_refreshes", 0)
+        refresh_sleeps = pool_totals.get("read_refresh_sleeps", 0)
+        miss_refreshes = pool_totals.get("miss_refreshes", 0)
+        miss_refresh_skips = pool_totals.get("miss_refresh_skips", 0)
+        miss_refresh_recovered = pool_totals.get("miss_refresh_recovered", 0)
+        if refreshes or refresh_sleeps or miss_refreshes or miss_refresh_skips:
+            print(
+                f"    reads: journal refreshes={refreshes:,.0f}"
+                f" scanned={pool_totals.get('read_refresh_bytes', 0):,.0f}B"
+                f" | refresh retry sleeps={refresh_sleeps:,.0f}"
+                f" total={fmt(pool_totals.get('read_refresh_sleep_micros', 0))}"
+                f" | miss refreshes={miss_refreshes:,.0f}"
+                f" skips={miss_refresh_skips:,.0f}"
+                f" recovered={miss_refresh_recovered:,.0f}"
+                f" retry_ids={pool_totals.get('miss_refresh_retry_ids', 0):,.0f}"
+                f" fp_errors={pool_totals.get('miss_refresh_fp_errors', 0):,.0f}",
+                file=err,
+            )
+    if per_process_suspects:
+        print(
+            f"\n  [per-process rebuild/refresh suspects;"
+            f" {len(per_process_suspects)} of {processes} process(es)]",
+            file=err,
+        )
+        for fname, suspects in per_process_suspects:
+            parts = [
+                f"{pool}: rebuilds={rebuilds:,.0f} journal_refreshes={refreshes:,.0f}"
+                f" miss_refreshes={miss_refreshes:,.0f}"
+                f" skips={miss_refresh_skips:,.0f}"
+                f" recovered={miss_refresh_recovered:,.0f}"
+                for pool, (
+                    rebuilds,
+                    refreshes,
+                    miss_refreshes,
+                    miss_refresh_skips,
+                    miss_refresh_recovered,
+                ) in suspects.items()
+            ]
+            print(f"    {fname}: " + " | ".join(parts), file=err)
+    if csr_read["tail_reads"] or csr_read["read_lock_waits"]:
+        print(
+            f"\n  [csr reads; process-wide, summed over {processes} process(es)]",
+            file=err,
+        )
+        print(
+            f"    store lock: {csr_read['read_lock_waits']:,.0f} acquisitions"
+            f" wait total={fmt(csr_read['read_lock_wait_nanos'] / 1000)}",
+            file=err,
+        )
+        print(
+            f"    tail: {csr_read['tail_reads']:,.0f} reads,"
+            f" {csr_read['tail_full_decodes']:,.0f} full decodes (byte 0),"
+            f" decoded={csr_read['tail_decoded_bytes']:,}B"
+            f" total={fmt(csr_read['tail_decode_nanos'] / 1000)}",
+            file=err,
+        )
+        print(
+            f"    segment listings: {csr_read['segment_listings']:,.0f}"
+            f" total={fmt(csr_read['segment_listing_nanos'] / 1000)}",
+            file=err,
+        )
     if (
         any(durability[key] for key in durability if key != "durable_wait")
         or durability["durable_wait"]["calls"]

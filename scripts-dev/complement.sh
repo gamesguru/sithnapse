@@ -408,6 +408,10 @@ main() {
   complement_runtime_homeserver="${COMPLEMENT_RUNTIME_HOMESERVER:-sithnapse}"
   if [ -n "${COMPLEMENT_NO_BLACKLIST:-}" ]; then
     complement_runtime_homeserver=""
+  else
+    # Complement's runtime identity and runtime.SkipIf exclusions are
+    # initialised by this homeserver-specific build tag.
+    test_tags="${complement_runtime_homeserver}_blacklist"
   fi
 
   # It takes longer than 10m to run the whole suite.
@@ -483,7 +487,10 @@ main() {
   SYNAPSE_EMBEDDED_DB_ENGINE="${SYNAPSE_TEST_EMBEDDED_DB_ENGINE:-}"
   SYNAPSE_EMBEDDED_DB_PATH="${SYNAPSE_TEST_EMBEDDED_DB_PATH:-}"
 
-  if [[ -n "${SYNAPSE_MTXDB:-}" && -z "$SYNAPSE_EMBEDDED_DB_ENGINE" ]]; then
+  # Synapse refuses to start without an embedded store (event adjacency, event
+  # JSON and state groups live there; the SQL fallbacks were removed), so every
+  # run uses mtxdb. SQLite/Postgres only choose the relational database.
+  if [[ -z "$SYNAPSE_EMBEDDED_DB_ENGINE" ]]; then
     SYNAPSE_EMBEDDED_DB_ENGINE="mtxdb"
   fi
 
@@ -518,6 +525,16 @@ main() {
     fi
 
     export PASS_SYNAPSE_EMBEDDED_DB_PATH="$SYNAPSE_EMBEDDED_DB_PATH"
+
+    # Opt-in locality trace. It must live on the host mount so the trace
+    # survives the container; the analyzer reads the host files afterwards.
+    if [[ -n "${SYNAPSE_STATE_GROUP_TRACE:-}" ]]; then
+      if [[ -z "${COMPLEMENT_MTXDB_HOST_DIR:-}" ]]; then
+        echo "SYNAPSE_STATE_GROUP_TRACE needs COMPLEMENT_MTXDB_HOST_DIR set" >&2
+        exit 1
+      fi
+      export PASS_SYNAPSE_STATE_GROUP_TRACE="/mtxdb-host/state-group-trace"
+    fi
   fi
 
   # Test-only durability escape hatch, matching the engine/path controls
@@ -613,6 +630,12 @@ main() {
     export PASS_SYNAPSE_MTXDB_STATS=1
   fi
 
+  # Opt in to a batch read policy for HDD measurements. Advice can carry over
+  # to later repack/compaction reads on the same mapping, so this is explicit.
+  if [[ -n "${SYNAPSE_MTXDB_READ_PLAN:-}" ]]; then
+    export PASS_SYNAPSE_MTXDB_READ_PLAN="$SYNAPSE_MTXDB_READ_PLAN"
+  fi
+
   # Record the exact checkout that produced the image alongside the effective
   # test configuration. `--dirty` makes a locally modified build explicit,
   # which is essential when comparing Complement timings or failures later.
@@ -626,7 +649,7 @@ main() {
       mtxdb_location+=" (host: ${COMPLEMENT_MTXDB_HOST_DIR%/}/<container-hostname>)"
     fi
   fi
-  echo "Database: ${PASS_SYNAPSE_COMPLEMENT_DATABASE} (workers: ${PASS_SYNAPSE_COMPLEMENT_USE_WORKERS:-false}) | Embedded DB engine: ${PASS_SYNAPSE_EMBEDDED_DB_ENGINE:-<none>}${mtxdb_location}${PASS_SYNAPSE_MTXDB_NO_SYNC:+ (no_sync)}${PASS_SYNAPSE_MTXDB_SYNC:+ (sync=$PASS_SYNAPSE_MTXDB_SYNC)}${PASS_SYNAPSE_MTXDB_WAL:+ (wal)}${PASS_SYNAPSE_MTXDB_STATS:+ (stats)}${PASS_SYNAPSE_MTXDB_FORCE_SYNC_EVENT_JSON:+ (force-sync-event-json)}" >&2
+  echo "Database: ${PASS_SYNAPSE_COMPLEMENT_DATABASE} (workers: ${PASS_SYNAPSE_COMPLEMENT_USE_WORKERS:-false}) | Embedded DB engine: ${PASS_SYNAPSE_EMBEDDED_DB_ENGINE:-<none>}${mtxdb_location}${PASS_SYNAPSE_MTXDB_NO_SYNC:+ (no_sync)}${PASS_SYNAPSE_MTXDB_SYNC:+ (sync=$PASS_SYNAPSE_MTXDB_SYNC)}${PASS_SYNAPSE_MTXDB_WAL:+ (wal)}${PASS_SYNAPSE_MTXDB_STATS:+ (stats)}${PASS_SYNAPSE_MTXDB_READ_PLAN:+ (read-plan=$PASS_SYNAPSE_MTXDB_READ_PLAN)}${PASS_SYNAPSE_MTXDB_FORCE_SYNC_EVENT_JSON:+ (force-sync-event-json)}" >&2
 
   # Complement's Destroy() force-removes every homeserver container
   # unconditionally, pass or fail -- there is no "keep failed containers"
@@ -1087,10 +1110,18 @@ run_one_pattern() {
   if [ "${#_batch_names[@]}" -gt 0 ] && [ -z "$use_in_repo_tests" ]; then
     local _base_dir="$COMPLEMENT_DIR"
     if command -v rg &>/dev/null; then
+      # Join with `|` only *between* names. The old `printf '|%s'
+      # "${_batch_names[@]:1}"` form emitted a trailing `|` when there was a
+      # single name, producing `(TestFoo|)` -- an empty alternative that
+      # matched every `func ` in the tree. Keep IFS scoped to the subshell so
+      # it cannot leak into later commands. No `\b`: these are prefix
+      # selectors (`TestMSC4297` must match `TestMSC4297StateResolution...`).
+      local _alt
+      _alt=$(IFS='|'; echo "${_batch_names[*]}")
       local -a matched_pkgs=()
       mapfile -t matched_pkgs < <(
         cd "$_base_dir" \
-          && rg -l --glob '*_test.go' "^func[[:space:]]+(${_batch_names[0]}$(printf '|%s' "${_batch_names[@]:1}"))\\b" tests 2>/dev/null \
+          && rg -l --glob '*_test.go' "^func[[:space:]]+(${_alt})" tests 2>/dev/null \
           | xargs -r -n1 dirname | sed 's#^#./#' | sort -u || true
       )
       # Drop packages excluded as unsupported above so a name filter cannot
@@ -1180,7 +1211,15 @@ run_one_pattern() {
         eval "exec ${COMPLEMENT_RUN_LOCK_FD}>&-"
       fi
       set -m
-      "$_rt" events --filter 'event=start' --format '{{.ID}}' 2>/dev/null >"${_pg_timing_dir}/.events_stream" &
+      # Docker's events.Message exposes the container id as .Actor.ID; the old
+      # `{{.ID}}` template fails with "can't evaluate field ID", and because
+      # stderr is discarded the watcher died silently and captured no logs.
+      # Podman's event type has no .Actor, so it keeps `{{.ID}}`.
+      _event_id_template='{{.Actor.ID}}'
+      if [ "${CONTAINER_RUNTIME:-docker}" = "podman" ]; then
+        _event_id_template='{{.ID}}'
+      fi
+      "$_rt" events --filter 'event=start' --format "$_event_id_template" 2>/dev/null >"${_pg_timing_dir}/.events_stream" &
       declare -A _seen
       { "$_rt" ps -q 2>/dev/null; tail -n +1 -f "${_pg_timing_dir}/.events_stream" 2>/dev/null; } \
         | while IFS= read -r _cid; do

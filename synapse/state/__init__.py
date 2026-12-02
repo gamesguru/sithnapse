@@ -365,11 +365,22 @@ class StateHandler:
                 # outliers (e.g. an out-of-band remote invite in a room the
                 # server is already participating in). Filter them out for state
                 # resolution so long as at least one state-bearing event remains.
-                non_outlier_prev_events = set()
-                for prev_id in prev_event_ids:
-                    sg = await self.store._get_state_group_for_event(prev_id)
-                    if sg is not None:
-                        non_outlier_prev_events.add(prev_id)
+                # In embedded mode, batch the point lookups: each scalar read
+                # crosses the FFI boundary, so per-event reads become expensive
+                # for large prev sets. Keep the SQL scalar-cache path unchanged.
+                if getattr(self.store, "_embedded_event_json_enabled", False):
+                    state_groups_by_event = (
+                        await self.store._get_state_group_for_events(
+                            prev_event_ids, raise_on_missing=False
+                        )
+                    )
+                    non_outlier_prev_events = set(state_groups_by_event)
+                else:
+                    non_outlier_prev_events = set()
+                    for prev_id in prev_event_ids:
+                        sg = await self.store._get_state_group_for_event(prev_id)
+                        if sg is not None:
+                            non_outlier_prev_events.add(prev_id)
                 if non_outlier_prev_events:
                     state_prev_event_ids = frozenset(non_outlier_prev_events)
 
