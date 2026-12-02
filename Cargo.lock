@@ -1028,6 +1028,7 @@ dependencies = [
 [[package]]
 name = "mtxdb"
 version = "0.1.0-beta.3"
+source = "git+https://gitlab.com/wombat-foundation/mtxdb.git?branch=alpha#59d352b69cf9628ea6c08c7a1534decb559dfa19"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1124,9 +1125,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -1456,6 +1457,7 @@ dependencies = [
 [[package]]
 name = "rezzy"
 version = "0.6.0-rc.1"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#56ba6f48c6751c4bcf28b202c5f4da84e3926ff7"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1469,6 +1471,7 @@ dependencies = [
 [[package]]
 name = "rezzy-json"
 version = "0.6.0-rc.1"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#56ba6f48c6751c4bcf28b202c5f4da84e3926ff7"
 dependencies = [
  "ryu",
 ]
@@ -1476,6 +1479,7 @@ dependencies = [
 [[package]]
 name = "rezzy-log"
 version = "0.6.0-rc.1"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#56ba6f48c6751c4bcf28b202c5f4da84e3926ff7"
 dependencies = [
  "tracing",
 ]
@@ -1483,6 +1487,7 @@ dependencies = [
 [[package]]
 name = "rezzy-recon"
 version = "0.6.0-rc.1"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#56ba6f48c6751c4bcf28b202c5f4da84e3926ff7"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1534,9 +1539,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
 dependencies = [
  "once_cell",
  "ring",
