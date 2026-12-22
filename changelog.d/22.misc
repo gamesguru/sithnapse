@@ -1,1 +1,1 @@
-Make the event-edge store single-backend: the configured backend (SQL or mtxdb) is authoritative and the other may keep a stale copy. Add `synapse_event_edges_migrate` for manual migration between them, refuse startup when the configured backend does not match the migrated data, and stage mtxdb edge writes in the persist transaction.
+Store event adjacency only in mtxdb's CSR store, require `embedded_db.engine: mtxdb` at startup, and stage edge writes in the persist transaction. Add `scripts-dev/mtxdb/mtxdb_edges_rebuild.py` to rebuild adjacency offline.

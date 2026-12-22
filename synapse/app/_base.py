@@ -681,10 +681,12 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
     # start instead, with the fix in the message.
     if not hs.config.database.embedded_db_engine:
         quit_with_error(
-            "embedded_db.engine must be set to 'mtxdb': event adjacency, "
-            "event JSON and state groups live in the embedded store, and the "
-            "SQL fallbacks were removed. Set embedded_db.engine: mtxdb and "
-            "embedded_db.path to a persistent directory."
+            "embedded_db.engine must be set to 'mtxdb': event adjacency "
+            "lives only in mtxdb's CSR store, and new event bodies and "
+            "event-to-state-group mappings go to the embedded store. SQL "
+            "fallbacks for legacy event JSON and state-group rows remain, "
+            "but event adjacency has no SQL path. Set embedded_db.engine: "
+            "mtxdb and embedded_db.path to a persistent directory."
         )
 
     from synapse.storage.databases.main.embedded_event_auth_chains import (
