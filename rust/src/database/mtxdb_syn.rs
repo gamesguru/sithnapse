@@ -6269,7 +6269,7 @@ mod hamt_node_batch_tests {
         let store = MtxdbStore {
             engine: state_db().expect("state pool"),
         };
-        let keys = vec![
+        let keys = [
             node_key(&prefix_a, &a1),
             node_key(&prefix_b, &b1),
             node_key(&prefix_a, &missing),
