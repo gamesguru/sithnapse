@@ -499,14 +499,14 @@ async def _resolve_conflicted_set_with_rust(
             import synapse.synapse_rust.state_res as rust_res
 
             logger.debug(
-                "Resolving state %s via Rust rezzy lattice fold",
+                "Resolving state %s via Rust rezzy iterative sort",
                 "v2.1"
                 if room_version.state_res == StateResolutionVersions.V2_1
                 else "v2",
             )
 
             _gg_rust_res_start = time.monotonic()
-            resolved_state_rust: StateMap[str] = rust_res.resolve_v2_via_lattice_fold(
+            resolved_state_rust: StateMap[str] = rust_res.resolve_v2_via_iterative_sort(
                 dict(base_state),
                 list(full_conflicted_set),
                 event_map,
@@ -540,7 +540,7 @@ async def _resolve_conflicted_set_with_rust(
             # well established we want a divergence to be loudly visible, not
             # hidden behind a routine-looking fallback.
             logger.exception(
-                "Failed to run Rust state resolution via lattice fold, falling back to python",
+                "Failed to run Rust state resolution via iterative sort, falling back to python",
                 exc_info=e,
             )
 

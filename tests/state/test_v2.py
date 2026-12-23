@@ -644,7 +644,7 @@ class StateTestCase(unittest.TestCase):
 
     @unittest.skip_unless(HAVE_RUST_STATE_RES, "synapse_rust.state_res unavailable")
     def test_rust_used_on_miss_skipped_on_hit(self) -> None:
-        """A v2 conflict-cache miss invokes the Rust lattice fold; subsequent
+        """A v2 conflict-cache miss invokes the Rust iterative sort; subsequent
         hits (including when only unrelated unconflicted state differs) do not,
         while a different base state does."""
         import synapse.synapse_rust.state_res as rust_res
@@ -661,14 +661,14 @@ class StateTestCase(unittest.TestCase):
         # differ.
         under_ipower = [self._state("T1"), self._state("T2")]
 
-        real = rust_res.resolve_v2_via_lattice_fold
+        real = rust_res.resolve_v2_via_iterative_sort
         calls: list[Any] = []
 
         def spy(*args: Any, **kwargs: Any) -> Any:
             calls.append(args)
             return real(*args, **kwargs)
 
-        with mock.patch.object(rust_res, "resolve_v2_via_lattice_fold", spy):
+        with mock.patch.object(rust_res, "resolve_v2_via_iterative_sort", spy):
             self._resolve_with_cache(V2_ROOM, with_zara, conflict_cache)
             self.assertEqual(len(calls), 1, "cache miss should invoke Rust")
 
@@ -705,7 +705,7 @@ class StateTestCase(unittest.TestCase):
             raise RuntimeError("forced fallback for the Rust/Python parity test")
 
         python_cache: dict[bytes, StateMap[str]] = {}
-        with mock.patch.object(rust_res, "resolve_v2_via_lattice_fold", explode):
+        with mock.patch.object(rust_res, "resolve_v2_via_iterative_sort", explode):
             python_result = self._resolve_with_cache(V2_ROOM, state_sets, python_cache)
 
         # The fallback deliberately raises, so trial must not treat the
@@ -736,7 +736,7 @@ class StateTestCase(unittest.TestCase):
         room_version = KNOWN_ROOM_VERSIONS.get(room_version_id, RoomVersions.MSC4242v12)
 
         self.assertEqual(
-            rust_res.resolve_v2_via_lattice_fold(
+            rust_res.resolve_v2_via_iterative_sort(
                 {},
                 [],
                 {},
@@ -753,7 +753,7 @@ class StateTestCase(unittest.TestCase):
         import synapse.synapse_rust.state_res as rust_res
 
         with self.assertRaises(ValueError):
-            rust_res.resolve_v2_via_lattice_fold(
+            rust_res.resolve_v2_via_iterative_sort(
                 {}, [], {}, room_version="not.a.room.version", state_res_version=99
             )
 
@@ -767,7 +767,7 @@ class StateTestCase(unittest.TestCase):
         self._build_cache_scenario()
         state_sets = [self._state("PA", "T1"), self._state("PA", "T2")]
 
-        real = rust_res.resolve_v2_via_lattice_fold
+        real = rust_res.resolve_v2_via_iterative_sort
         results: list[Any] = []
 
         def spy(*args: Any, **kwargs: Any) -> Any:
@@ -776,7 +776,7 @@ class StateTestCase(unittest.TestCase):
             results.append(real(*args, **kwargs))
             return results[-1]
 
-        with mock.patch.object(rust_res, "resolve_v2_via_lattice_fold", spy):
+        with mock.patch.object(rust_res, "resolve_v2_via_iterative_sort", spy):
             self._resolve_with_cache(V21_ROOM, state_sets, {})
 
         self.assertEqual(len(results), 1, "expected exactly one Rust resolution")
@@ -1442,7 +1442,7 @@ class RustAuthChainDifferenceInputTestCase(unittest.TestCase):
         # The event deliberately has no calculated auth-event metadata. The
         # MSC4242 resolver must take its graph edges from prev_state_events.
         self.assertEqual(
-            rust_res.resolve_v2_via_lattice_fold(
+            rust_res.resolve_v2_via_iterative_sort(
                 {},
                 [],
                 {event.event_id: event},

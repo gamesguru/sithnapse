@@ -17,7 +17,7 @@ def get_auth_chain_difference_from_event_graph(
     state_sets: Iterable[Any],
     event_map: dict[str, Any],
 ) -> set[str]: ...
-def resolve_v2_via_lattice_fold(
+def resolve_v2_via_iterative_sort(
     base_state: dict[tuple[str, str], str],
     conflicted_event_ids: Iterable[str],
     event_map: dict[str, Any],

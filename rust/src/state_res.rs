@@ -22,10 +22,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PySet, PyTuple};
 use pythonize::depythonize;
 use rezzy::basespec::event_types::MAX_POWER_LEVEL_JSON;
+use rezzy::unstable::{cygnus::Cygnus, msc3389::Msc3389, room_versions::lookup_any, v2_1_1::cdo};
 use rezzy::{
     auth::roaring::AuthGraph, basespec::event_types::EventType, is_valid_mxid,
-    is_valid_principal_identifier, resolve_semilattice_fold, EventContent, LeanEvent, RoomId,
-    SharedState, StateResVersion,
+    is_valid_principal_identifier, resolve_iterative_sort_rules, EventContent, IterativeInputs,
+    LeanEvent, RoomId, SharedState, StateResVersion,
 };
 use serde_json::Value;
 
@@ -189,10 +190,6 @@ impl EventContent for ResolverContent {
     fn get_membership(&self) -> Option<&str> {
         self.get(rezzy::basespec::event_types::FIELD_MEMBERSHIP)?
             .as_str()
-    }
-
-    fn get_cdo_active_member(&self) -> Option<&str> {
-        self.get("tk.nutra.cdo")?.get("active_member")?.as_str()
     }
 
     fn get_join_rule(&self) -> Option<&str> {
@@ -552,7 +549,7 @@ fn py_to_lean_event(py_ev: &Bound<'_, PyAny>) -> PyResult<LeanEvent<String, Reso
     })
 }
 
-/// Resolve the conflicted set on top of `base_state` using the v2 lattice fold.
+/// Resolve the conflicted set on top of `base_state` using the v2 iterative sort.
 ///
 /// `base_state` is the starting state the conflicted events are applied to (for
 /// v2 this is the restricted `base_state` the Python resolver also uses, not the
@@ -569,7 +566,7 @@ fn py_to_lean_event(py_ev: &Bound<'_, PyAny>) -> PyResult<LeanEvent<String, Reso
         state_res_version = 2,
     )
 )]
-pub fn resolve_v2_via_lattice_fold<'py>(
+pub fn resolve_v2_via_iterative_sort<'py>(
     py: Python<'py>,
     base_state: Bound<'py, PyDict>,
     conflicted_event_ids: Bound<'py, PyAny>,
@@ -612,8 +609,13 @@ fn rezzy_state_res_version(
     room_version: Option<&str>,
     state_res_version: i32,
 ) -> PyResult<StateResVersion> {
-    if let Some(version) = room_version.and_then(StateResVersion::from_room_version) {
-        return Ok(version);
+    if let Some(spec) = room_version.and_then(lookup_any) {
+        if spec.resolver == cdo::VERSION {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "unsupported CDO state resolution version",
+            ));
+        }
+        return Ok(spec.resolver);
     }
     match state_res_version {
         2 => Ok(StateResVersion::V2),
@@ -653,12 +655,21 @@ fn resolve_v2_from_parsed_events<'py>(
     // its identifier to the V2.2 state-DAG algorithm.
     let rezzy_version = rezzy_state_res_version(room_version, state_res_version)?;
     let resolved = py.detach(|| {
-        resolve_semilattice_fold(
+        let mut pl_cache = HashMap::new();
+        let empty_key = String::new();
+        let inputs = IterativeInputs::new(
             &base_state_map,
             &conflicted_events,
             parsed_events,
             rezzy_version,
-        )
+            &mut pl_cache,
+            &empty_key,
+        );
+        match room_version {
+            Some("tk.nutra.cygnus.12") => resolve_iterative_sort_rules(Cygnus, inputs),
+            Some("org.matrix.msc3389.10") => resolve_iterative_sort_rules(Msc3389, inputs),
+            _ => rezzy::with_rules!(rezzy_version, rules => resolve_iterative_sort_rules(rules, inputs)),
+        }
     });
 
     let py_resolved = PyDict::new(py);
@@ -677,7 +688,7 @@ pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
         &child_module
     )?)?;
     child_module.add_function(wrap_pyfunction!(
-        resolve_v2_via_lattice_fold,
+        resolve_v2_via_iterative_sort,
         &child_module
     )?)?;
     m.add_submodule(&child_module)?;
