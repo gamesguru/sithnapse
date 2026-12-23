@@ -1481,8 +1481,8 @@ def main() -> None:
         type=int,
         default=200_000,
         help=(
-            "Refuse --propagate if more than this many local events follow the "
-            "seed (default: 200000)."
+            "Refuse the whole --propagate if more than this many events need "
+            "rewriting (default: 200000)."
         ),
     )
     repair_state_import.add_argument(

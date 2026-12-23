@@ -1084,7 +1084,6 @@ def _print_mtxdb_engine_stats(timings_dir: str) -> None:
                 "miss_refresh_skips",
                 "miss_refresh_recovered",
                 "miss_refresh_retry_ids",
-                "miss_refresh_fp_errors",
             ):
                 acc[key] += ps.get(key, 0) or 0
             for key, value in (ps.get("sync_totals") or {}).items():
@@ -1194,8 +1193,7 @@ def _print_mtxdb_engine_stats(timings_dir: str) -> None:
                 f" | miss refreshes={miss_refreshes:,.0f}"
                 f" skips={miss_refresh_skips:,.0f}"
                 f" recovered={miss_refresh_recovered:,.0f}"
-                f" retry_ids={pool_totals.get('miss_refresh_retry_ids', 0):,.0f}"
-                f" fp_errors={pool_totals.get('miss_refresh_fp_errors', 0):,.0f}",
+                f" retry_ids={pool_totals.get('miss_refresh_retry_ids', 0):,.0f}",
                 file=err,
             )
     if per_process_suspects:

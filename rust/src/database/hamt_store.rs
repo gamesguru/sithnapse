@@ -29,8 +29,8 @@ pub trait NodeStore {
     ///
     /// Returns one result per input key, in the same order. Backends that
     /// cannot batch inherit this point-read fallback; batching backends
-    /// override it so a cold BFS chunk costs one storage read instead of one
-    /// per cache miss.
+    /// override it so a cold BFS chunk costs one storage read per backing
+    /// collection instead of one per cache miss.
     fn get_many_raw(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, String> {
         keys.iter().map(|key| self.get_raw(key)).collect()
     }

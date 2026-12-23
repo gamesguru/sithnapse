@@ -533,7 +533,7 @@ main() {
         echo "SYNAPSE_STATE_GROUP_TRACE needs COMPLEMENT_MTXDB_HOST_DIR set" >&2
         exit 1
       fi
-      export PASS_SYNAPSE_STATE_GROUP_TRACE="/mtxdb-host/state-group-trace"
+      export PASS_SYNAPSE_STATE_GROUP_TRACE="/mtxdb-host/state-group-trace.@HOSTNAME@"
     fi
   fi
 

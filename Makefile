@@ -133,6 +133,12 @@ install/build: ##H Build, pip-install $(INSTALL_SRC) to $(INSTALL_DIR)
 	# set -euo pipefail
 	# if [ -f .env ]; then set -a; . ./.env; set +a; fi
 	@echo "Installing $(INSTALL_SRC)$(INSTALL_EXTRAS) into $(INSTALL_DIR)"
+	# `_build_version.txt` is created after installation and is not tracked by
+	# pip. Out-of-band pip upgrades need the same cleanup.
+	@set -euo pipefail; \
+	install_python="$$(cd "$(INSTALL_DIR)" && pwd)/bin/python"; \
+	pkg="$$($$install_python -I -c 'import importlib.util as u; s = u.find_spec("synapse"); print(s.submodule_search_locations[0] if s else "")')"; \
+	if [ -n "$$pkg" ]; then sudo rm -f "$$pkg/_build_version.txt"; fi
 	sudo "$(INSTALL_DIR)/bin/pip" install "$(INSTALL_SRC)$(INSTALL_EXTRAS)"
 	@# A pip-installed copy has no git checkout, so record the branch and commit
 	@# it was built from; synapse/util/__init__.py reads this for the version.
@@ -173,7 +179,7 @@ LOCAL_MERGED_PATH ?= homeserver.merged.yaml
 
 .PHONY: merge-config
 merge-config: ##H Merge local homeserver.yaml onto the schema (offline) -> homeserver.merged.yaml
-	python3 scripts-dev/merge_yaml.py \
+	uv run --no-sync python scripts-dev/merge_yaml.py \
 		-c "$(LOCAL_CONFIG)" \
 		-s schema/synapse-config.schema.yaml \
 		-o "$(LOCAL_MERGED_PATH)"

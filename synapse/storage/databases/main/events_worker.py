@@ -2986,7 +2986,8 @@ class EventsWorkerStore(SQLBaseStore):
 
         Update SQL rejection data and schedule local event-cache invalidation.
         When embedded event JSON is enabled, the event's mtxdb status is
-        updated before the SQL commit.
+        updated after the SQL commit, so a rollback leaves the locator's
+        rejection bit unchanged.
 
         It is the caller's responsibility to ensure that other workers are
         sent a notification so that they call `_invalidate_local_get_event_cache()`.
@@ -3033,7 +3034,11 @@ class EventsWorkerStore(SQLBaseStore):
         )
 
         if self._embedded_event_json_enabled:
-            patch_event_statuses([event_id], rejected=bool(rejection_reason))
+            txn.call_after(
+                patch_event_statuses,
+                [event_id],
+                rejected=bool(rejection_reason),
+            )
             txn.call_after(mark_dirty, Pool.EVENT_DAG)
 
         self.invalidate_get_event_cache_after_txn(txn, event_id)

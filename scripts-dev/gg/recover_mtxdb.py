@@ -172,7 +172,7 @@ def _pack_frames(
     mtxdb: str, root: Path, pool: str, pack: Path
 ) -> dict[tuple[str, str], tuple[str, bool]]:
     """Map each frame key in one pack to `(value digest, removed marker)`."""
-    pack_id = pack.stem.removeprefix("pack_")
+    _, pack_address = _pack_order_key(pack)
     out = subprocess.run(
         [
             mtxdb,
@@ -183,7 +183,7 @@ def _pack_frames(
             "packs",
             "dump",
             "--pack",
-            f"0x{pack_id}",
+            f"0x{pack_address.hex()}",
         ],
         capture_output=True,
         text=True,
@@ -194,8 +194,8 @@ def _pack_frames(
         for line in out.splitlines():
             try:
                 rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+            except json.JSONDecodeError as error:
+                sys.exit(f"{pack}: unparseable packs dump output: {error}")
             offset = int(rec["offset"])
             # Frame layout: u32 length, then the flags byte.
             pack_file.seek(offset + 4)

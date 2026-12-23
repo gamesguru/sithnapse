@@ -141,6 +141,27 @@ class EmbeddedEventStatusTestCase(HomeserverTestCase):
         )
         self.assertEqual(self._which_are_prevs([self.chain[0]]), [])
 
+    def test_which_are_prevs_ignores_uncommitted_children(self) -> None:
+        """A failed SQL commit can leave a child's edges and locator behind."""
+        self.get_success(
+            self.store.db_pool.simple_delete(
+                "events", {"event_id": self.chain[1]}, "test_orphan_child"
+            )
+        )
+        self.assertIn(self.chain[1], get_event_statuses([self.chain[1]]))
+        self.assertEqual(self._which_are_prevs([self.chain[0]]), [])
+
+    def test_rolled_back_rejection_leaves_the_status_alone(self) -> None:
+        def reject_then_fail(txn: LoggingTransaction) -> None:
+            self.store.mark_event_rejected_txn(txn, self.chain[1], "auth_error")
+            raise RuntimeError("commit failed")
+
+        self.get_failure(
+            self.store.db_pool.runInteraction("reject_then_fail", reject_then_fail),
+            RuntimeError,
+        )
+        self.assertFalse(get_event_statuses([self.chain[1]])[self.chain[1]].rejected)
+
     def test_outlier_and_missing_events_are_not_traversed(self) -> None:
         self._mark_rejected(self.chain[3], "auth_error")
         patch_event_statuses([self.chain[3]], outlier=True)

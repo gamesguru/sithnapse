@@ -179,8 +179,8 @@ journaled manifest deltas over rewriting a manifest proportional to all runs if
 measurement confirms that publish cost. Evaluate trivial moves for monotone
 append ranges before adding merge work. These are alternatives to evaluate, not
 established properties of the pinned library. Reconcile this path with the
-existing `FRAME-DISPOSITION-AND-SORTED-RUNS` design (fences, Bloom filters, and
-footer) before specifying another run format.
+existing sorted-run design (fences, Bloom filters, and footer) before specifying
+another run format.
 
 ## Measurement plan
 

@@ -25,12 +25,12 @@ The following are available today:
   only writes with `--publish --homeserver-is-stopped`.
 - `repair-state import` compares local state with a remote server's
   `/_matrix/federation/v1/state_ids` at the room's forward extremity, reports
-  every differing key, and (when published) imports the missing or newer events
-  and applies those keys. Local-only keys are preserved. With `--at-event` and
-  `--propagate` it seeds at a historical event (such as the local join) and
-  rewrites every descendant state group that still holds the old value, so
-  historical `state-at-event` values are repaired too. Later legitimate changes
-  stop propagation for that key and are reported.
+  every differing key, and (when published) imports the missing or differing
+  events and applies those keys. Local-only keys are preserved. With
+  `--at-event` and `--propagate` it seeds at a historical event (such as the
+  local join) and rewrites every descendant state group that still holds the old
+  value, so historical `state-at-event` values are repaired too. Later
+  legitimate changes stop propagation for that key and are reported.
 - The Synapse manhole provides an SSH/TCP Python shell for low-level
   introspection. It is not a Unix-socket admin command console and should not be
   treated as a repeatable repair interface.

@@ -14,6 +14,10 @@ if [[ "${SYNAPSE_EMBEDDED_DB_PATH:-}" == *@HOSTNAME@* ]]; then
   chown -R --reference=/data "$SYNAPSE_EMBEDDED_DB_PATH"
 fi
 
+if [[ "${SYNAPSE_STATE_GROUP_TRACE:-}" == *@HOSTNAME@* ]]; then
+  export SYNAPSE_STATE_GROUP_TRACE="${SYNAPSE_STATE_GROUP_TRACE//@HOSTNAME@/$(hostname)}"
+fi
+
 # Per-container directory for the periodic timing snapshots (see the
 # SYNAPSE_PG_TIMINGS block in scripts-dev/complement.sh).
 if [[ "${SYNAPSE_TIMINGS_RUN_DIR:-}" == *@HOSTNAME@* ]]; then

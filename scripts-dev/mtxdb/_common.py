@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import struct
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from synapse.config import find_config_files
 from synapse.config._base import read_config_files
@@ -174,8 +176,10 @@ def mark_event_status_locators_complete(sql: Any, sql_name: str) -> None:
     sql.commit()
 
 
-def _main_database_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Resolve the connection that owns Synapse's main data store."""
+def _main_database_config(
+    config: dict[str, Any], data_store: str = "main"
+) -> dict[str, Any]:
+    """Resolve the connection that owns a Synapse data store."""
     database = config.get("database")
     if database is None:
         databases = config.get("databases") or {}
@@ -185,11 +189,11 @@ def _main_database_config(config: dict[str, Any]) -> dict[str, Any]:
             database_config
             for database_config in databases.values()
             if isinstance(database_config, dict)
-            and "main" in database_config.get("data_stores", ["main", "state"])
+            and data_store in database_config.get("data_stores", ["main", "state"])
         ]
         if len(main_databases) != 1:
             raise RuntimeError(
-                "config must identify exactly one database for the 'main' data store"
+                f"config must identify exactly one database for the '{data_store}' data store"
             )
         database = main_databases[0]
     if not isinstance(database, dict):
@@ -197,7 +201,32 @@ def _main_database_config(config: dict[str, Any]) -> dict[str, Any]:
     return database
 
 
-def sql_connection(config_path: str, *, read_only: bool = True) -> tuple[str, Any]:
+@contextmanager
+def store_locked(db_path: Path) -> Iterator[None]:
+    """Hold every existing mtxdb lock file, failing if a server holds one."""
+    lock_files = [db_path / ".mtxdb.wal.lock", *sorted(db_path.rglob(".mtxdb.lock"))]
+    held: list[int] = []
+    try:
+        for lock_file in lock_files:
+            if not lock_file.exists():
+                continue
+            fd = os.open(lock_file, os.O_RDWR)
+            held.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise RuntimeError(
+                    f"{lock_file} is held by a running server; stop Synapse first"
+                ) from e
+        yield
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def sql_connection(
+    config_path: str, *, read_only: bool = True, data_store: str = "main"
+) -> tuple[str, Any]:
     """Open the main SQL database named in the same config.
 
     Reads the authoritative `events` (event_id, room_id) list; node ids are
@@ -207,7 +236,7 @@ def sql_connection(config_path: str, *, read_only: bool = True) -> tuple[str, An
     """
     config_files = find_config_files([config_path])
     config = read_config_files(config_files)
-    database = _main_database_config(config)
+    database = _main_database_config(config, data_store)
     name = database.get("name")
     args = {
         key: value
@@ -223,7 +252,10 @@ def sql_connection(config_path: str, *, read_only: bool = True) -> tuple[str, An
     if name == "psycopg2":
         import psycopg2
 
-        return name, psycopg2.connect(**args)
+        connection = psycopg2.connect(**args)
+        if read_only:
+            connection.set_session(readonly=True)
+        return name, connection
     raise RuntimeError(
         f"unsupported database.name {name!r}; expected sqlite3 or psycopg2"
     )

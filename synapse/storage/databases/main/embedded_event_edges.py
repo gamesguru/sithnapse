@@ -73,6 +73,41 @@ logger = logging.getLogger(__name__)
 EdgeRow = tuple[str, str, str | None]
 
 
+class EventEdgesBackfillIncompleteError(Exception):
+    """Startup found SQL events without a confirmed CSR adjacency rebuild."""
+
+
+async def check_backfill(hs: "HomeServer") -> None:
+    """Refuse startup until an upgraded database has rebuilt its CSR edges."""
+    if hs.config.database.embedded_db_engine != "mtxdb":
+        return
+    store = hs.get_datastores().main
+
+    def _check(txn: Any) -> bool:
+        txn.execute(
+            "SELECT completed FROM event_edges_csr_backfill WHERE lock = ?", ("X",)
+        )
+        row = txn.fetchone()
+        if row is not None and bool(row[0]):
+            return True
+        txn.execute("SELECT 1 FROM events LIMIT 1")
+        if txn.fetchone() is None:
+            txn.execute(
+                "INSERT INTO event_edges_csr_backfill (lock, completed) VALUES (?, ?) "
+                "ON CONFLICT (lock) DO UPDATE SET completed = excluded.completed",
+                ("X", 1),
+            )
+            return True
+        return False
+
+    if not await store.db_pool.runInteraction("check_event_edges_csr_backfill", _check):
+        raise EventEdgesBackfillIncompleteError(
+            "Event adjacency has not been confirmed in the mtxdb CSR store. Stop "
+            "Synapse and run `scripts-dev/mtxdb/mtxdb_edges_rebuild.py --config "
+            "<config> --rekey-complete` before starting this build."
+        )
+
+
 def put_event_edges_batch(
     rows: Iterable[EdgeRow],
     *,

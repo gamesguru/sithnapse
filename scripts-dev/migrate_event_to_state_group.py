@@ -24,6 +24,7 @@ Usage
 
     python3 scripts-dev/migrate_event_to_state_group.py verify \
         --input /var/backups/state-group-2026-11-28.jsonl \
+        --namespace "sith.nutra.tk" \
         --dsn "postgresql://synapse@localhost/synapse"
 
 Run with the service stopped (or at least no event writes): the mapping and
@@ -92,10 +93,14 @@ def _stream_copy(args: argparse.Namespace, sql: str) -> Iterator[str]:
         stderr=subprocess.PIPE,
     )
     assert process.stdout is not None
+    completed = False
     try:
         for line in process.stdout:
             yield line.decode("utf-8")
+        completed = True
     finally:
+        if not completed and process.poll() is None:
+            process.kill()
         stderr = process.stderr.read() if process.stderr is not None else b""
         code = process.wait()
     if code != 0:
@@ -245,7 +250,13 @@ def export(args: argparse.Namespace) -> int:
                 raise SystemExit(f"unexpected refcount row: {row!r}")
             state_group = int(row[0])
             count = int(row[1])
+            if count <= 0:
+                raise SystemExit(f"invalid refcount for {state_group}: {count}")
             old_key, new_key = _refcount_key_hashes(args, state_group)
+            source_digest.update(f"refcount\t{state_group}\t{count}\n".encode("ascii"))
+            target_digest.update(
+                f"{old_key}\t{new_key}\t{state_group}\t{count}\n".encode("ascii")
+            )
             emit(
                 {
                     "type": REFCOUNT,
@@ -289,28 +300,54 @@ def _rows(fh: BinaryIO) -> Iterator[dict[str, Any]]:
 
 def verify(args: argparse.Namespace) -> int:
     path = Path(args.input)
+    explicit_namespace = args.namespace
     source_digest = hashlib.sha256()
     target_digest = hashlib.sha256()
     counts = {MAPPING: 0, REFCOUNT: 0}
     header: dict[str, Any] | None = None
     end: dict[str, Any] | None = None
     previous_event: str | None = None
+    mapping_refcounts: dict[int, int] = {}
+    seen_refcounts: set[int] = set()
+    seen_header = False
+    seen_end = False
 
     with _open_input(path) as fh:
         for row in _rows(fh):
             kind = row.get("type")
             if kind == "header":
+                if seen_header or counts[MAPPING] or counts[REFCOUNT] or seen_end:
+                    raise SystemExit(
+                        f"{path}: header must be the first and only header"
+                    )
+                seen_header = True
                 header = row
+                recorded_namespace = header.get("namespace")
+                if explicit_namespace is None:
+                    args.namespace = recorded_namespace
+                elif recorded_namespace != explicit_namespace:
+                    raise SystemExit(
+                        f"{path}: namespace {recorded_namespace!r} does not match "
+                        f"--namespace {explicit_namespace!r}"
+                    )
                 continue
             if kind == "end":
+                if not seen_header or seen_end:
+                    raise SystemExit(f"{path}: end must be the single terminal record")
+                seen_end = True
                 end = row
                 continue
+            if seen_end or not seen_header:
+                raise SystemExit(f"{path}: records must follow header and precede end")
             if kind == MAPPING:
                 event_id = row["event_id"]
                 if previous_event is not None and event_id <= previous_event:
                     raise SystemExit(f"{path}: mappings are not strictly ordered")
                 previous_event = event_id
                 state_group = int(row["state_group"])
+                mapping_refcounts[state_group] = (
+                    mapping_refcounts.get(state_group, 0) + 1
+                )
                 old_key, new_key = _key_hashes(args, event_id)
                 if row.get("old_key") != old_key or row.get("new_key") != new_key:
                     raise SystemExit(f"{path}: key hash mismatch for {event_id}")
@@ -321,15 +358,29 @@ def verify(args: argparse.Namespace) -> int:
                 counts[MAPPING] += 1
             elif kind == REFCOUNT:
                 state_group = int(row["state_group"])
+                count = int(row["count"])
+                if state_group in seen_refcounts:
+                    raise SystemExit(f"{path}: duplicate refcount for {state_group}")
+                seen_refcounts.add(state_group)
+                if count <= 0 or mapping_refcounts.get(state_group, 0) != count:
+                    raise SystemExit(f"{path}: invalid refcount for {state_group}")
                 old_key, new_key = _refcount_key_hashes(args, state_group)
                 if row.get("old_key") != old_key or row.get("new_key") != new_key:
                     raise SystemExit(f"{path}: refcount key mismatch for {state_group}")
+                source_digest.update(
+                    f"refcount\t{state_group}\t{count}\n".encode("ascii")
+                )
+                target_digest.update(
+                    f"{old_key}\t{new_key}\t{state_group}\t{count}\n".encode("ascii")
+                )
                 counts[REFCOUNT] += 1
             else:
                 raise SystemExit(f"{path}: unknown record type {kind!r}")
 
     if header is None or end is None:
         raise SystemExit(f"{path}: missing header or end (truncated dump)")
+    if args.namespace is None:
+        args.namespace = header.get("namespace")
     if header.get("format") != FORMAT:
         raise SystemExit(f"{path}: unknown format {header.get('format')!r}")
     if counts != end.get("counts"):
@@ -338,10 +389,28 @@ def verify(args: argparse.Namespace) -> int:
         )
     if source_digest.hexdigest() != end.get("source_sha256"):
         raise SystemExit(f"{path}: source (to) hash mismatch")
+    if seen_refcounts != set(mapping_refcounts):
+        raise SystemExit(f"{path}: refcount groups do not match mapping groups")
     if target_digest.hexdigest() != end.get("target_sha256"):
         raise SystemExit(f"{path}: target (fro) hash mismatch")
 
     if args.dsn:
+        database_digest = hashlib.sha256()
+        for database_event_id, database_state_group in _csv_rows(
+            _stream_copy(args, _COPY_MAPPINGS)
+        ):
+            database_digest.update(
+                f"{database_event_id}\t{int(database_state_group)}\n".encode("utf-8")
+            )
+        for database_state_group, database_refcount in _csv_rows(
+            _stream_copy(args, _COPY_REFCOUNTS)
+        ):
+            database_digest.update(
+                f"refcount\t{int(database_state_group)}\t"
+                f"{int(database_refcount)}\n".encode("ascii")
+            )
+        if database_digest.hexdigest() != end.get("source_sha256"):
+            raise SystemExit("database mapping digest differs from dump")
         rows, groups = _count(args)
         if rows != counts[MAPPING] or groups != counts[REFCOUNT]:
             raise SystemExit(

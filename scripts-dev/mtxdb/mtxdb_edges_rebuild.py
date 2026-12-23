@@ -447,6 +447,21 @@ async def rebuild(
             after = event_ids[-1]
         logger.info("rebuilt CSR adjacency for room %s", room_id)
 
+    if (
+        not dry_run
+        and not rooms
+        and stats["events_without_body"] == 0
+        and stats["rooms_not_rebuilt"] == 0
+    ):
+        await store.db_pool.runInteraction(
+            "mtxdb_edges_rebuild_mark_complete",
+            lambda txn: txn.execute(
+                "INSERT INTO event_edges_csr_backfill (lock, completed) VALUES (?, ?) "
+                "ON CONFLICT (lock) DO UPDATE SET completed = excluded.completed",
+                ("X", 1),
+            ),
+        )
+
     return stats
 
 

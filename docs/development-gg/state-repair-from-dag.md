@@ -256,11 +256,12 @@ Descendant groups are found through `state_group_edges`, not by replaying the
 event DAG, so the repair works when the dropped event itself is only a stateless
 outlier. A group whose value for a key was legitimately changed later is left
 alone and reported under `stops`. Groups with no local event are counted but not
-rewritten. `--max-events` bounds the descendants considered (default 200000). An
-interrupted propagation has no durable resume record. If the seed already
-matches on a later invocation, the tool leaves other groups unchanged rather
-than applying the historical snapshot to forward extremities; review and plan a
-new repair explicitly.
+rewritten. `--max-events` caps the events that need rewriting (default 200000);
+if that limit is exceeded, the tool refuses the whole propagation rather than
+limiting its scope. An interrupted propagation has no durable resume record. If
+the seed already matches on a later invocation, the tool leaves other groups
+unchanged rather than applying the historical snapshot to forward extremities;
+review and plan a new repair explicitly.
 
 In the JSON report, `plan` is a list of step objects with group IDs, affected
 event IDs, and `changes`; the tuple-keyed internal delta is omitted. With

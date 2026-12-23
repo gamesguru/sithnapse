@@ -112,6 +112,8 @@ ARG TEST_ONLY_IGNORE_LOCKFILE
 # `compileall` fills `/install/lib` with `.pyc` files so a cold container does
 # not recompile every Synapse module on import: measured
 # `import synapse.app.homeserver` drops from ~3.1s to ~1.1s per container.
+# `-s`/`-p` record the runtime path (/usr/local) rather than the build prefix, so
+# tracebacks name files that exist in the final image.
 RUN \
   --mount=type=cache,target=/root/.cache/uv \
   --mount=type=cache,target=/synapse/target,sharing=locked \
@@ -121,7 +123,7 @@ RUN \
   else \
     RUSTC_BOOTSTRAP=$RUSTC_BOOTSTRAP uv pip install --system --prefix="/install" /synapse[all]; \
   fi && \
-  python -m compileall -q -j 0 /install/lib
+  python -m compileall -q -j 0 -s /install -p /usr/local /install/lib
 
 ###
 ### Stage 2: runtime dependencies download for ARM64 and AMD64

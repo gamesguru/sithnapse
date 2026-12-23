@@ -235,7 +235,7 @@ class AdminHandler:
             while True:
                 (
                     events,
-                    _,
+                    from_key,
                     _,
                 ) = await self._store.paginate_room_events_by_topological_ordering(
                     room_id=room_id,
@@ -246,14 +246,6 @@ class AdminHandler:
                 )
                 if not events:
                     break
-
-                last_event = events[-1]
-                assert last_event.internal_metadata.stream_ordering
-                from_key = RoomStreamToken(
-                    stream=last_event.internal_metadata.stream_ordering,
-                    topological=last_event.depth,
-                    timestamp=last_event.origin_server_ts,
-                )
 
                 filtered_events = await filter_and_transform_events_for_client(
                     self._storage_controllers,

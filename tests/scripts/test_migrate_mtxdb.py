@@ -43,6 +43,8 @@ def _load() -> ModuleType:
 
 class MigrateMtxdbTestCase(TestCase):
     def setUp(self) -> None:
+        if not Path("/proc").is_dir():
+            self.skipTest("procfs is unavailable")
         if not RUNNER.exists():
             self.skipTest("scripts-dev/gg is absent")
         self.runner = _load()

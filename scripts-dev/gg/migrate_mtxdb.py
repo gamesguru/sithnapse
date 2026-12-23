@@ -915,6 +915,8 @@ def command_export(
             sql_identity=old.get("sql_identity"),
             rehearsal=_rehearsal_record(args, live),
         )
+        if args.apply:
+            _save_state(run_dir / STATE_FILE, state)
 
     baseline: dict[str, Any] | None = None
     if args.auth_check:
@@ -928,11 +930,17 @@ def command_export(
                 old_python,
                 old_config,
                 store,
-                args.old_mtxdb,
+                (
+                    # The probes run from the working directory.
+                    str(Path(args.old_mtxdb).resolve())
+                    if Path(args.old_mtxdb).exists()
+                    else args.old_mtxdb
+                ),
                 env=env,
                 run=run,
                 run_dir=run_dir,
                 prefix="auth-baseline",
+                working_dir=working_dir,
             )
 
     state.update(
@@ -1351,14 +1359,15 @@ def _capture_auth_counts(
     run: Callable[..., StepResult],
     run_dir: Path,
     prefix: str,
+    working_dir: Path,
 ) -> dict[str, Any]:
     """Run the per-room auth checker and keep its counts as a baseline."""
-    rooms = _list_rooms(python, config, run=run, env=env)
+    rooms = _list_rooms(python, config, run=run, env=env, working_dir=working_dir)
     per_room: dict[str, dict[str, int]] = {}
     for index, room in enumerate(rooms):
         result = run(
             (mtxdb, "room", "check", "--auth", "--dir", str(store), room),
-            cwd=Path.cwd(),
+            cwd=working_dir,
             env=env,
             stdout_path=run_dir / f"{prefix}-{index}.stdout",
             stderr_path=run_dir / f"{prefix}-{index}.stderr",
@@ -1368,7 +1377,12 @@ def _capture_auth_counts(
                 f"{prefix} failed for {room} with {result.returncode}: "
                 f"{result.stderr[-1000:]}"
             )
-        per_room[room] = _parse_auth_counts(result.stdout)
+        parsed = _parse_auth_counts(result.stdout)
+        if not parsed:
+            raise MigrationError(
+                f"{prefix} returned no parseable auth counts for {room}"
+            )
+        per_room[room] = parsed
     return {"captured_at": _now(), "rooms": per_room}
 
 
@@ -1462,6 +1476,20 @@ def command_apply(
         )
         assert_live_data_untouched(new, live)
     backups = inspect_backups(Path(args.store_backup), Path(args.sql_backup), store)
+    recorded_backups = state.get("backups")
+    if not isinstance(recorded_backups, dict):
+        recorded_backups = {}
+    for name in ("store", "sql"):
+        recorded = recorded_backups.get(name)
+        if not isinstance(recorded, dict):
+            recorded = {}
+        current = backups[name]
+        fields = ("path", "kind", "entries", "bytes", "manifest_sha256")
+        if any(recorded.get(field) != current.get(field) for field in fields):
+            raise MigrationError(
+                f"{name} backup differs from the export evidence in {state_path}; "
+                "refusing migration writes"
+            )
 
     bootstrap = _bootstrap_step(store, args.mtxdb)
     bootstrap_record = state.get("steps", {}).get(BOOTSTRAP_STEP)
@@ -1549,9 +1577,11 @@ def command_apply(
                 run=run,
                 run_dir=run_dir,
                 prefix="auth-after",
+                working_dir=working_dir,
             )
             diff = _compare_auth_counts(state["auth_baseline"], after)
             state["auth_diff"] = diff
+            _save_state(state_path, state)
             if diff["differences"] and not args.accept_auth_diff:
                 raise MigrationError(
                     "auth counts changed; review "
@@ -1608,7 +1638,10 @@ def _list_rooms(
     *,
     run: Callable[..., StepResult],
     env: Mapping[str, str] | None = None,
+    working_dir: Path | None = None,
 ) -> list[str]:
+    if working_dir is None:
+        working_dir = Path.cwd()
     with tempfile.TemporaryDirectory(prefix="migrate-mtxdb-rooms-") as raw:
         root = Path(raw)
         result = run(
@@ -1619,7 +1652,7 @@ def _list_rooms(
                     scripts=str(MTXDB_SCRIPTS), config=str(config)
                 ),
             ),
-            cwd=Path.cwd(),
+            cwd=working_dir,
             env=env,
             stdout_path=root / "stdout",
             stderr_path=root / "stderr",
@@ -1960,6 +1993,28 @@ def _self_test() -> int:
         empty_state = _load_json(empty_dir / STATE_FILE)
         assert empty_state["phase"] == "exported", empty_state
         assert empty_state["auth_baseline"]["rooms"]["!r:x"]["short ids"] == 7
+
+        # A failed auth probe must leave a run directory that can be resumed.
+        def failing_probe(argv: Sequence[str], **kwargs: Any) -> StepResult:
+            if argv[0] == "mtxdb":
+                writing_run(argv, **kwargs)
+                return StepResult(1, "", "probe failed", tuple(argv))
+            return writing_run(argv, **kwargs)
+
+        try:
+            command_export(
+                export_args,
+                resolve=fake_resolve,
+                detect=fake_detect,
+                stopped=lambda _store: None,
+                processes=lambda _configs: None,
+                sql_clients=lambda _resolved: None,
+                run=failing_probe,
+            )
+        except MigrationError as error:
+            assert "auth-baseline failed" in str(error), error
+        else:
+            raise AssertionError("a failed auth probe must stop the export")
 
         command_export(
             export_args,

@@ -217,6 +217,12 @@ Changes in SCHEMA_VERSION = 97
       and track event-backed/retired state for MSC4499 key retention and
       historical notary queries. Track when a body was last listed as active,
       and whether directly, to choose the live key for request authentication.
+    - Add `server_signature_key_candidates.direct_active_until_ms`, the expiry of
+      the last direct listing.
+    - Add `embedded_purge_cleanup`, the queue of purged events and redactions
+      still to be deleted from mtxdb.
+    - Add the `event_edges_csr_backfill` marker, recording that
+      `mtxdb_edges_rebuild.py` has completed for an upgraded database.
 """
 
 

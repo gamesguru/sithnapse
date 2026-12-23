@@ -37,6 +37,7 @@ logger = logging.getLogger("synapse_event_status_migrate")
 
 class MigrateHomeserver(HomeServer):
     DATASTORE_CLASS = DataStore
+    DATABASE_SCHEMA_READ_ONLY = False
 
     def __init__(self, config: HomeServerConfig):
         super().__init__(
@@ -72,6 +73,9 @@ def main() -> None:
 
     config = HomeServerConfig()
     config.parse_config_dict(yaml.safe_load(args.config), "", "")
+    # A dry-run is an inspection command. In particular, do not let startup
+    # apply pending SQL deltas before the report has a chance to run.
+    MigrateHomeserver.DATABASE_SCHEMA_READ_ONLY = args.dry_run
     hs = MigrateHomeserver(config)
     hs.setup()
     hs.get_storage_controllers()

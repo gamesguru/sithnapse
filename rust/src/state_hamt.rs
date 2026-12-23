@@ -224,6 +224,7 @@ fn build_typed_root_nodes_and_lattice(
     room_id: &str,
     entries: Vec<(String, String, String)>,
 ) -> Result<(TypedRoot, LtHash, Vec<PersistedNodeBytes>), String> {
+    ensure_unique_state_keys(&entries)?;
     let room_key = room_typed_key(room_id);
     let mut by_type: std::collections::BTreeMap<String, Vec<(String, String)>> =
         std::collections::BTreeMap::new();
@@ -363,6 +364,22 @@ pub(crate) fn build_root_handle_and_nodes(
     Ok((root_handle_parts(&root_handle), nodes))
 }
 
+/// Reject duplicate `(event_type, state_key)` entries before building a root.
+/// `rezzy::hamt::build_hamt` resolves duplicate keys with "last value wins",
+/// while the `LtHash` lattice folds in every entry, so accepting duplicates
+/// would make `state_group_id` diverge from the materialized tree.
+fn ensure_unique_state_keys(entries: &[(String, String, String)]) -> Result<(), String> {
+    let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(entries.len());
+    for (event_type, state_key, _) in entries {
+        if !seen.insert((event_type, state_key)) {
+            return Err(format!(
+                "duplicate state key in state HAMT entries: ({event_type:?}, {state_key:?})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Same as [`build_root_handle_and_nodes`], but also returns the full,
 /// retained `LtHash` lattice — not just its collapsed `state_group_id`
 /// digest — so a caller can later apply incremental updates against this
@@ -372,6 +389,7 @@ fn build_root_handle_nodes_and_lattice(
     room_id: &str,
     entries: Vec<(String, String, String)>,
 ) -> Result<(RootHandle, LtHash, Vec<PersistedNodeBytes>), String> {
+    ensure_unique_state_keys(&entries)?;
     let structural_key = room_structural_key_raw(room_id);
     let mut lattice = LtHash::default();
     for (event_type, state_key, event_id) in &entries {
@@ -2189,6 +2207,15 @@ mod tests {
             root
         );
         assert_eq!(encoded[0], TYPED_ROOT_FORMAT);
+    }
+
+    #[test]
+    fn duplicate_state_keys_are_rejected() {
+        let entries: Vec<(String, String, String)> = ["$1", "$2"]
+            .map(|id| ("m.room.name".to_owned(), String::new(), id.to_owned()))
+            .into();
+        assert!(build_root_handle_and_nodes("!r:test", entries.clone()).is_err());
+        assert!(build_typed_root_nodes_and_lattice("!r:test", entries).is_err());
     }
 
     #[test]

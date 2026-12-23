@@ -559,11 +559,9 @@ Beyond the single-fixture cross-check already landed
 
 - flat/typed identity equality across randomized states and event orderings
 - empty state, single-entry, replacement, deletion, duplicate-key rejection
-  (confirmed: `rezzy::hamt::build_node` hard-errors on duplicate keys via
-  `HashCollision` rather than silently resolving "last wins" — both
-  `build_root_handle_and_nodes` and `build_typed_root_and_nodes` propagate that
-  error via `?` before any lattice/tree mismatch could surface, so this is
-  verified safe, not merely assumed)
+  (`rezzy::hamt::build_hamt` resolves duplicates as "last value wins", while the
+  lattice folds in every entry, so `ensure_unique_state_keys` rejects them
+  before either is built)
 - different server secrets producing equal `state_group_id` but different
   `structural_hash`
 - encode/decode preserving structural hash, lattice, identity, and directory

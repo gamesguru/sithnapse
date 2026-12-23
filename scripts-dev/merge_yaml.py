@@ -511,7 +511,7 @@ def main() -> None:
         print(
             "Not in sample: " + ", ".join(".".join(p) for p in missing), file=sys.stderr
         )
-    # The merged config holds secrets: write it to a group-readable (0640) temporary file in
+    # The merged config holds secrets: keep it owner-readable only (0600) in
     # the output directory, then replace the output atomically, so a failure
     # leaves any existing output untouched and no partial file behind.
     # Resolve a symlinked output so the link's target is updated, not the link.
@@ -522,7 +522,7 @@ def main() -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.writelines(out)
         try:
-            os.chmod(tmp_path, 0o640)
+            os.chmod(tmp_path, 0o600)
         except OSError:
             pass  # best effort on platforms without POSIX permissions
         os.replace(tmp_path, dest)

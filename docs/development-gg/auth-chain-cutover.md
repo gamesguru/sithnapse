@@ -1,9 +1,9 @@
 # Auth-chain cutover: mtxdb is authoritative
 
 Status: implemented. With `embedded_db.engine` configured, mtxdb owns direct
-auth edges and all runtime auth-chain queries. SQL `event_auth` is kept only as
-the source snapshot for the one-shot offline migration; it is not read or
-written by the runtime after the cutover.
+auth edges and all runtime auth-chain queries. Runtime auth-chain queries do not
+read SQL `event_auth`; room purge still deletes from that table in every backend
+mode.
 
 Related documents:
 

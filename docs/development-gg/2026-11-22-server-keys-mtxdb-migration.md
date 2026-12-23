@@ -43,7 +43,7 @@ is the expected state, not data loss and not WAL reclaim. The signing key from
 
 ## What the mtxdb crate already provides
 
-Pinned rev `30c659dae8` (`Cargo.lock`) has `mtxdb::server_keys`, exported
+Pinned rev `5eed845840` (`Cargo.lock`) has `mtxdb::server_keys`, exported
 publicly (`src/lib.rs`). It implements the MSC4499 binding rules, so Python
 should call it, not re-implement it:
 

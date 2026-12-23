@@ -610,17 +610,49 @@ class Keyring:
 
         async def try_verify(
             keys_by_id: dict[str, FetchKeyResult],
-        ) -> tuple[
-            bool, str | None, VerifyKey | None, SynapseError | None, SynapseError | None
-        ]:
-            last_signature_error: SynapseError | None = None
-            banned_key_error: SynapseError | None = None
+        ) -> tuple[bool, str | None, VerifyKey | None, SynapseError | None]:
+            # Refuse any object with a valid signature made by a banned key,
+            # even if another signature on it also verifies.
             for key_id in verify_request.key_ids:
                 key_result = keys_by_id.get(key_id)
                 if not key_result:
                     continue
                 for verify_key, valid_until_ts in key_result.candidates():
                     if valid_until_ts < verify_request.minimum_valid_until_ts:
+                        continue
+                    if (
+                        encode_verify_key_base64(verify_key)
+                        not in BANNED_SERVER_SIGNING_KEYS
+                    ):
+                        continue
+                    try:
+                        await self.process_json(verify_key, verify_request)
+                    except SynapseError:
+                        continue
+                    raise SynapseError(
+                        HTTPStatus.UNAUTHORIZED,
+                        "Server signing key %s:%s for server %s has been banned by this server"
+                        % (
+                            verify_key.alg,
+                            verify_key.version,
+                            verify_request.server_name,
+                        ),
+                        Codes.UNAUTHORIZED,
+                    )
+
+            last_signature_error: SynapseError | None = None
+            for key_id in verify_request.key_ids:
+                key_result = keys_by_id.get(key_id)
+                if not key_result:
+                    continue
+                for verify_key, valid_until_ts in key_result.candidates():
+                    if valid_until_ts < verify_request.minimum_valid_until_ts:
+                        continue
+
+                    if (
+                        encode_verify_key_base64(verify_key)
+                        in BANNED_SERVER_SIGNING_KEYS
+                    ):
                         continue
 
                     if verify_key.encode() != key_result.verify_key.encode():
@@ -634,27 +666,13 @@ class Keyring:
                             hashlib.sha256(verify_key.encode()).hexdigest(),
                         )
 
-                    key = encode_verify_key_base64(verify_key)
-                    if key in BANNED_SERVER_SIGNING_KEYS:
-                        banned_key_error = SynapseError(
-                            HTTPStatus.UNAUTHORIZED,
-                            "Server signing key %s:%s for server %s has been banned by this server"
-                            % (
-                                verify_key.alg,
-                                verify_key.version,
-                                verify_request.server_name,
-                            ),
-                            Codes.UNAUTHORIZED,
-                        )
-                        continue
-
                     try:
                         await self.process_json(verify_key, verify_request)
                     except SynapseError as e:
                         last_signature_error = e
                         continue
-                    return True, key_id, verify_key, None, None
-            return False, None, None, last_signature_error, banned_key_error
+                    return True, key_id, verify_key, None
+            return False, None, None, last_signature_error
 
         # Requests may only be authenticated by the server's live keys, not by
         # every body retained for old events.
@@ -676,7 +694,6 @@ class Keyring:
             verified_key_id,
             verified_verify_key,
             last_signature_error,
-            banned_key_error,
         ) = await try_verify(keys)
 
         # We know the key ID, but it isn't live. If we don't know it at all, we
@@ -727,14 +744,11 @@ class Keyring:
                         verified_key_id,
                         verified_verify_key,
                         last_signature_error,
-                        banned_key_error,
                     ) = await try_verify(await usable_keys())
 
         if not verified:
             if last_signature_error is not None:
                 raise last_signature_error
-            if banned_key_error is not None:
-                raise banned_key_error
             raise SynapseError(
                 401,
                 "Failed to find any key to satisfy signature from %s"
@@ -902,8 +916,11 @@ class Keyring:
                 if existing_key is not None:
                     key = merge_fetch_key_results(existing_key, key)
 
-                # Check if this key's expiry timestamp is valid for the verify request.
-                if key.valid_until_ts >= verify_request.minimum_valid_until_ts:
+                # Check if any retained body covers the validity requirement.
+                if any(
+                    candidate_valid_until_ts >= verify_request.minimum_valid_until_ts
+                    for _, candidate_valid_until_ts in key.candidates()
+                ):
                     # Stop looking for this key from subsequent fetchers.
                     missing_key_ids.discard(key_id)
 
@@ -1300,31 +1317,43 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
         # fails because every candidate window ends before the event. Report
         # the per-notary windows for exactly those keys so the disagreement is
         # visible in the log even when every notary answered 200.
+        unsatisfied_count = 0
         unsatisfied: list[str] = []
         for request in keys_to_fetch:
             for key_id in request.key_ids:
                 merged_key = union_of_keys.get(request.server_name, {}).get(key_id)
-                if (
-                    merged_key is None
-                    or merged_key.valid_until_ts < request.minimum_valid_until_ts
+                if merged_key is not None and any(
+                    valid_until_ts >= request.minimum_valid_until_ts
+                    for _, valid_until_ts in merged_key.candidates()
                 ):
-                    candidates = "; ".join(
-                        f"{notary}: "
-                        f"{_format_windows(windows, (request.server_name, key_id)) or 'missing'}"
-                        for notary, windows in sorted(notary_windows.items())
-                    )
-                    unsatisfied.append(
-                        f"{request.server_name}/{key_id} needs >= "
-                        f"{request.minimum_valid_until_ts}, best merged "
-                        f"{merged_key.valid_until_ts if merged_key else 'none'}; "
-                        f"candidates [{candidates}]"
-                    )
+                    continue
+                unsatisfied_count += 1
+                if len(unsatisfied) >= 20:
+                    continue
+                best = (
+                    max(valid_until_ts for _, valid_until_ts in merged_key.candidates())
+                    if merged_key is not None
+                    else "none"
+                )
+                candidates = "; ".join(
+                    f"{notary}: "
+                    f"{_format_windows(windows, (request.server_name, key_id)) or 'missing'}"
+                    for notary, windows in sorted(notary_windows.items())
+                )
+                unsatisfied.append(
+                    f"{request.server_name}/{key_id} needs >= "
+                    f"{request.minimum_valid_until_ts}, best merged {best}; "
+                    f"candidates [{candidates}]"
+                )
 
-        if unsatisfied:
+        if unsatisfied_count:
+            shown = " | ".join(unsatisfied)
+            if unsatisfied_count > len(unsatisfied):
+                shown += f" | … ({unsatisfied_count - len(unsatisfied)} more)"
             logger.warning(
                 "Notary key fan-out could not satisfy %d requested key(s): %s",
-                len(unsatisfied),
-                " | ".join(unsatisfied),
+                unsatisfied_count,
+                shown,
             )
 
         # The fan-out cost is the *slowest* notary, not the sum, because the

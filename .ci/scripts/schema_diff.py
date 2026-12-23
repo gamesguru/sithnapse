@@ -270,11 +270,13 @@ def main() -> None:
             run_make_full_schema(before_dir, schema_script)
         finally:
             print("Returning to HEAD...", file=sys.stderr)
-            # Drop the head's Rust sources and lockfile we installed for the
-            # base build; the stash (or the destination branch) owns any real
-            # local changes.
+            # Restore the base versions of the paths we replaced (HEAD is the
+            # base checkout at this point), dropping the head's Rust files and
+            # lockfile installed for the base build. The branch checkout below
+            # then brings back the head's versions cleanly; real local changes
+            # are in the stash.
             subprocess.run(
-                ["git", "checkout", after_sha, "--", *HEAD_RUST_PATHS],
+                ["git", "checkout", "HEAD", "--", *HEAD_RUST_PATHS],
                 cwd=REPO_ROOT,
                 check=True,
             )

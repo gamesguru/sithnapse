@@ -245,8 +245,9 @@ if EMBEDDED_DB_ENGINE:
         file=sys.stderr,
     )
 
-if _embedded_db_path_is_tmp and not os.environ.get(
-    "SYNAPSE_TEST_KEEP_EMBEDDED_DB_PATH"
+if _embedded_db_path_is_tmp and not (
+    os.environ.get("SYNAPSE_TEST_KEEP_EMBEDDED_DB_PATH")
+    or os.environ.get("SYNAPSE_TEST_MTXDB_KEEP_ROOTS")
 ):
     # Clean up an auto-created store (set e.g. when debugging a failure and
     # you want to inspect the store afterwards). An explicitly-configured

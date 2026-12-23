@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Level, Metadata, Subscriber};
+use tracing::{subscriber::Interest, Event, Level, Metadata, Subscriber};
 
 static NEXT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -70,6 +70,10 @@ impl Visit for Fields {
 }
 
 impl Subscriber for LogBridge {
+    fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         let level = to_log_level(metadata.level());
         level <= log::max_level()

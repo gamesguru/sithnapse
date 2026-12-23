@@ -115,7 +115,7 @@ echo
 echo "== mount =="
 if findmnt -no OPTIONS --target "$path" | grep -q '\brelatime\b'; then
     mount -o remount,noatime "$mountpoint"
-    say "atime" "relatime -> $(findmnt -no OPTIONS --target "$path" | cut -d, -f1)"
+    say "atime" "relatime -> $(findmnt -no OPTIONS --target "$path" | grep -oE 'noatime|relatime|atime' || echo 'custom')"
 else
     say "atime" "$(findmnt -no OPTIONS --target "$path" | grep -oE 'noatime|relatime|atime' || echo 'custom')"
 fi

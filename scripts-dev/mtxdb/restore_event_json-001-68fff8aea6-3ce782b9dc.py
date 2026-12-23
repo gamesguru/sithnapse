@@ -25,6 +25,7 @@ from _common import (
     soft_failed_from_record,
     sql_connection,
     sql_event_statuses,
+    store_locked,
     write_event_batch,
 )
 
@@ -81,7 +82,7 @@ def encode_record(row: dict[str, object]) -> bytes:
     event_json = str(row["json"]).encode("utf-8")
     if len(metadata) > 0xFFFFFFFF:
         raise RuntimeError(f"metadata is too large for event {row['event_id']}")
-    format_version = row["format_version"]
+    format_version = row.get("format_version")
     if format_version is None:
         encoded_format_version = -1
     elif isinstance(format_version, bool) or not isinstance(format_version, int):
@@ -146,6 +147,7 @@ def verify_batch(
     records = {str(row["event_id"]): encode_record(row) for row in batch}
     statuses = sql_event_statuses(sql, sql_name, records)
     found = dict(mtxdb_engine.event_status_get(list(records)))
+    bodies = dict(mtxdb_engine.event_json_get(list(records)))
     for event_id, record in records.items():
         outlier, rejected = statuses[event_id]
         wanted = (outlier, rejected, soft_failed_from_record(record))
@@ -154,6 +156,8 @@ def verify_batch(
             raise RuntimeError(
                 f"status verification failed for {event_id}: wrote {wanted}, read {got}"
             )
+        if bodies.get(event_id) != record:
+            raise RuntimeError(f"event body verification failed for {event_id}")
 
 
 def main() -> int:
@@ -208,13 +212,16 @@ def main() -> int:
         "The old build cannot read the rewritten records.",
         file=sys.stderr,
     )
-    print(f"Copying mtxdb backup to {backup_path}", file=sys.stderr)
-    shutil.copytree(db_path, backup_path, symlinks=True)
-
     # Import after validating the complete dump, so a malformed or mismatched
     # input cannot partially rewrite the database.
     from synapse.synapse_rust import mtxdb_engine
 
+    # Opening for writing changes the store, so copy it first. Holding the
+    # store's own locks meanwhile proves no server is running and keeps one
+    # from starting.
+    with store_locked(db_path):
+        print(f"Copying mtxdb backup to {backup_path}", file=sys.stderr)
+        shutil.copytree(db_path, backup_path, symlinks=True)
     mtxdb_engine.open_client(str(db_path))
     sql_name, sql = sql_connection(args.config, read_only=False)
     batch: list[dict[str, object]] = []

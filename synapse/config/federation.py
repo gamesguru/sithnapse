@@ -65,7 +65,13 @@ class FederationConfig(Config):
         # Partial-state joins reduce the amount of room state needed during
         # federation joins. Some deployments may prefer to always request the
         # full room state instead.
-        self.allow_partial_state = federation_config.get("allow_partial_state", True)
+        allow_partial_state = federation_config.get("allow_partial_state", True)
+        if not isinstance(allow_partial_state, bool):
+            raise ConfigError(
+                "federation.allow_partial_state must be a boolean",
+                ("federation", "allow_partial_state"),
+            )
+        self.allow_partial_state = allow_partial_state
 
         # Event IDs the operator has decided to accept even though their origin
         # signature cannot be verified (see `_check_sigs_and_hash`).

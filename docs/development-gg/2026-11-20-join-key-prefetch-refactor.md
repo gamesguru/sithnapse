@@ -1,7 +1,7 @@
 # Join-time signing-key acquisition: prefetch refactor
 
-Status: design proposal (not implemented, not benchmarked). Revised after
-review. Scope: Sithnapse `synapse/crypto/keyring.py`,
+Status: partially implemented (Sithnapse prefetch); not benchmarked. Revised
+after review. Scope: Sithnapse `synapse/crypto/keyring.py`,
 `synapse/federation/federation_client.py` (`send_join`), plus the equivalent
 changes for Congruent and Dendrite.
 

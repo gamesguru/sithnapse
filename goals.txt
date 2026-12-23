@@ -5,9 +5,11 @@ Event adjacency lives only in mtxdb's CSR store (backward `prev`, forward
 no SQL fallback.
 
 - `embedded_db.engine: mtxdb` is required. Startup refuses to run without it.
-- The `synapse_event_edges_migrate` command and the `edge_backend` marker were
-  removed with the CSR move (a2a254cd18). Schema delta 97/09 drops the marker
-  table and delta 97/01 clears the retired background updates.
+- `synapse_auth_edges_migrate` imports SQL auth edges into mtxdb;
+  `synapse_event_status_migrate` rewrites mtxdb event locators with status
+  flags. The old `synapse_event_edges_migrate` switch and `edge_backend`
+  marker were removed with the CSR move (a2a254cd18). Schema delta 97/09
+  drops the old marker table and delta 97/01 clears retired background updates.
 - Rebuilding adjacency is an offline operator step:
   `scripts-dev/mtxdb/mtxdb_edges_rebuild.py`, run with every Synapse process
   stopped and after the embedded-store key rekey. `--source auto` uses the

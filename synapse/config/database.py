@@ -185,6 +185,12 @@ class DatabaseConfig(Config):
 
         embedded_config = config.get("embedded_db")
         if embedded_config:
+            if "namespace" in embedded_config:
+                raise ConfigError(
+                    "embedded_db.namespace is no longer supported. Convert the "
+                    "existing embedded database offline before starting Synapse.",
+                    ("embedded_db", "namespace"),
+                )
             self.embedded_db_engine = embedded_config.get("engine")
             self.embedded_db_path = embedded_config.get("path")
             no_sync = embedded_config.get("no_sync", False)

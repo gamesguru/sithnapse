@@ -82,7 +82,7 @@ def main() -> int:
             print("  missing:", eid)
         return 0 if not missing_count else 2
     except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        print("writable open FAILED:", str(exc)[:500])
+        print("verify FAILED:", str(exc)[:500])
         return 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

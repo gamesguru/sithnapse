@@ -21,11 +21,13 @@
 from typing import cast
 from unittest import mock
 
+from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventTypes
 from synapse.api.errors import (
     AuthError,
+    FederationError,
     HttpResponseException,
     PartialStateConflictError,
     RequestSendFailed,
@@ -933,6 +935,85 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
         with LoggingContext(name="test", server_name=self.hs.hostname):
             self.get_success(handler.on_receive_pdu(self.OTHER_SERVER_NAME, pushed))
         assert_notifies(pushed, True)
+
+    def _pushed_event_context(self, state_ids: object, lookups: int = 1) -> bool:
+        """Build the context of a pushed message with one known prev event and one
+        which the remote will not give us, as `on_receive_pdu` does.
+
+        Returns whether it was accepted.
+        """
+        user_id = self.register_user("kermit", "test")
+        tok = self.login("kermit", "test")
+        store = self.hs.get_datastores().main
+        room_id = self.helper.create_room_as(room_creator=user_id, tok=tok)
+        known = self.helper.send(room_id, "hello", tok=tok)["event_id"]
+        state = self.get_success(store.get_partial_current_state_ids(room_id))
+
+        if isinstance(state_ids, Exception):
+            self.mock_federation_transport_client.get_room_state_ids.side_effect = (
+                state_ids
+            )
+        else:
+            self.mock_federation_transport_client.get_room_state_ids.return_value = {
+                "pdu_ids": [*state.values(), *cast(list[str], state_ids)],
+                "auth_chain_ids": [],
+            }
+        event = mock.Mock(
+            room_id=room_id,
+            event_id="$pushed",
+            type=EventTypes.Message,
+            room_version=self.get_success(store.get_room_version(room_id)),
+        )
+        event.prev_event_ids.return_value = [known, "$gap"]
+        event.is_state.return_value = False
+
+        handler = self.hs.get_federation_event_handler()
+        accepted = True
+        with (
+            mock.patch.object(handler, "_get_state_and_persist", new=mock.AsyncMock()),
+            mock.patch.object(handler, "_get_events_and_persist", new=mock.AsyncMock()),
+            mock.patch.object(
+                handler._state_handler,
+                "compute_event_context",
+                new=mock.AsyncMock(),
+            ) as compute,
+            LoggingContext(name="test", server_name=self.hs.hostname),
+        ):
+            for _ in range(lookups):
+                d = defer.ensureDeferred(
+                    handler._compute_event_context_with_maybe_missing_prevs(
+                        self.OTHER_SERVER_NAME,
+                        event,
+                        ignore_pull_backoff=True,
+                        require_complete_state=True,
+                        tolerate_unfetchable_prevs=True,
+                    )
+                )
+                try:
+                    self.get_success_or_raise(d)
+                except FederationError:
+                    accepted = False
+            self.assertEqual(compute.await_count, lookups if accepted else 0)
+        return accepted
+
+    def test_pushed_event_tolerates_a_parent_with_no_state(self) -> None:
+        """...and only asks once, as the 404 is definitive."""
+        accepted = self._pushed_event_context(
+            HttpResponseException(404, "Not Found", b"{}"), lookups=2
+        )
+        self.assertTrue(accepted)
+        self.mock_federation_transport_client.get_room_state_ids.assert_awaited_once()
+
+    def test_pushed_event_tolerates_an_unfetchable_parent_with_full_state(self) -> None:
+        accepted = self._pushed_event_context([])
+        self.assertTrue(accepted)
+
+    def test_pushed_event_is_refused_if_listed_state_is_withheld(self) -> None:
+        """The withheld event could be, say, a ban of the sender."""
+        accepted = self._pushed_event_context(["$withheld_ban"])
+        self.assertFalse(accepted)
+        handler = self.hs.get_federation_event_handler()
+        self.assertEqual(len(handler._incomplete_state_lookups), 0)
 
     def test_process_pulled_event_with_missing_state(self) -> None:
         """Ensure that we correctly handle pulled events with lots of missing state

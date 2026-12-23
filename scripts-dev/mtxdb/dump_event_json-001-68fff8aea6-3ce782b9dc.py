@@ -164,14 +164,9 @@ def main() -> int:
                 # The CLI resolves a `!room:server` selector to the room's
                 # collection itself; the canonical-id listing cannot be used
                 # because Sithnapse's collections show as "[unregistered]".
-                try:
-                    records = list(envelope_records(args.mtxdb_cli, db_path, room_id))
-                except subprocess.CalledProcessError:
-                    problems.extend(
-                        f"{e}: mtxdb export failed for {room_id}" for e in event_ids
-                    )
-                    continue
-                for node_id, payload in records:
+                for node_id, payload in envelope_records(
+                    args.mtxdb_cli, db_path, room_id
+                ):
                     hit = wanted.get(node_id)
                     if hit is None:
                         continue

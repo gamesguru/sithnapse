@@ -216,11 +216,12 @@ event_ts        : (origin_server_ts, stream_ordering) -> event_id
 ```
 
 - `global_stream` replaces `events_stream_ordering` for global range scans and
-  makes min/max O(1) if the stream exposes ends. Replication must not use the
-  eligible-only variant: it needs an all-events index (or a separate complete
-  source) covering every row returned by `get_all_new_forward_event_rows` and
-  `get_all_new_backfill_event_rows`, otherwise replication tokens advance past
-  omitted rows. Keep eligible-only indexes for timeline consumers.
+  makes min/max O(1) if the stream exposes ends. It is an all-events index:
+  replication must not use the eligible-only variant, and needs every row
+  returned by `get_all_new_forward_event_rows` and
+  `get_all_new_backfill_event_rows` (or a separate complete source), otherwise
+  replication tokens advance past omitted rows. Keep eligible-only indexes for
+  timeline consumers.
 - `room_stream` replaces `events_room_stream` and serves timeline pagination.
 - `room_topological` replaces `events_order_room`.
 - `room_type_stream` serves type-filtered "last event in room" reads. Start
@@ -238,10 +239,9 @@ ordered index cannot filter on a value stored in the record without reading
 every candidate. Two workable designs:
 
 1. **Eligible-only streams (recommended).** `room_stream`, `room_topological`,
-   `global_stream`, and `event_ts` contain only events visible to ordinary
-   timeline reads. De-outliering inserts the event into them; setting outlier or
-   rejecting removes it; purge deletes it. These transitions are rare relative
-   to inserts.
+   and `event_ts` contain only events visible to ordinary timeline reads.
+   De-outliering inserts the event into them; setting outlier or rejecting
+   removes it; purge deletes it. These transitions are rare relative to inserts.
 2. **All-events streams plus record filtering.** Simpler writes, but reads must
    over-fetch and may scan pathological runs of outliers/rejected events.
 
@@ -289,18 +289,22 @@ startup refusal while the import is incomplete.
    - row count and per-room counts;
    - per-room stream order and global stream order;
    - point-record equality for a sample of every column;
-   - min/max stream/topological values per room; then flips the marker.
-3. Cut over reads in this order, each behind its own tests:
+   - min/max stream/topological values per room; then flips the marker. Fence
+     event writes for the import and keep them fenced until the write path is
+     active, so no SQL-only event can land after the snapshot.
+3. Cut over writes: insert with the record, de-outlier/reject index moves, purge
+   deletes, room stats counters. Keep the write fence in place until these paths
+   are active.
+4. Cut over reads in this order, each behind its own tests:
    - point reads (`_fetch_event_rows`, `get_metadata_for_events`);
    - timeline and pagination (`stream.py`);
    - replication/global stream and push cutoffs;
    - relations/receipts/membership metadata joins;
    - backfill ordering;
    - purge and stats.
-4. Cut over writes: insert with the record, de-outlier/reject index moves, purge
-   deletes, room stats counters. SQL `events` becomes the import snapshot only.
-5. Drop the SQL reads and inserts, then the table and its five indexes, and
-   update `synapse_port_db.py`.
+5. SQL `events` becomes the import snapshot only. Drop its SQL reads and
+   inserts, then the table and its five indexes, and update
+   `synapse_port_db.py`.
 
 Do not run a dual-write phase. The marker and startup check are the safety
 mechanism, as with auth chains.

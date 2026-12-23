@@ -105,6 +105,7 @@ def main() -> int:
         raise
 
     _, sql = sql_connection(args.config)
+    _, state_sql = sql_connection(args.config, data_store="state")
     cursor = sql.cursor()
     # In the embedded-exclusive configuration, SQL no longer has the state
     # group mapping. It still has the outlier bit, which distinguishes the
@@ -114,8 +115,11 @@ def main() -> int:
     events = [
         (room_id, event_id, bool(outlier)) for room_id, event_id, outlier in cursor
     ]
-    cursor.execute("SELECT id FROM state_groups")
-    sql_state_groups = {int(row[0]) for row in cursor}
+    state_cursor = state_sql.cursor()
+    state_cursor.execute("SELECT id FROM state_groups")
+    sql_state_groups = {int(row[0]) for row in state_cursor}
+    if state_sql is not sql:
+        state_sql.close()
     sql.close()
     print(
         f"SQL: {len(events)} events, {len(sql_state_groups)} state groups",

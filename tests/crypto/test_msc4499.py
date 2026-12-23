@@ -15,7 +15,7 @@
 """MSC4499: which retained server keys may verify events and authenticate requests."""
 
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from signedjson.key import (
     SigningKey,
@@ -120,8 +120,8 @@ class MSC4499KeyTestCase(HomeserverTestCase):
         )
         self.pump()
         try:
-            self.get_success(d)
-        except (SynapseError, AssertionError):
+            self.get_success_or_raise(d)
+        except SynapseError:
             return False
         return True
 
@@ -190,6 +190,25 @@ class MSC4499KeyTestCase(HomeserverTestCase):
         self.reactor.advance(2 * 60 * 60)
         self.assertFalse(self._authenticates(key))
 
+    def test_banned_signature_is_refused_alongside_a_good_one(self) -> None:
+        """...whichever of the two signatures is checked first."""
+        first, second = generate_signing_key("a"), generate_signing_key("b")
+        self.origin_response = self._response([first, second], self.now + DAY_MS)
+        self._learn(self.origin_response)
+
+        for banned in (first, second):
+            signed = sign_json({"a": "b"}, ORIGIN, first)
+            signed = sign_json(signed, ORIGIN, second)
+            with patch(
+                "synapse.crypto.keyring.BANNED_SERVER_SIGNING_KEYS",
+                (_public(banned),),
+            ):
+                failure = self.get_failure(
+                    self.keyring.verify_json_for_server(ORIGIN, signed, self.now),
+                    SynapseError,
+                )
+            self.assertIn("banned", failure.value.msg)
+
     def test_latest_direct_response_is_live(self) -> None:
         """The last direct fetch wins, even over one which is valid for longer."""
         first, second = generate_signing_key("k"), generate_signing_key("k")
@@ -214,6 +233,42 @@ class MSC4499KeyTestCase(HomeserverTestCase):
 
         self.assertTrue(self._authenticates(direct))
         self.assertFalse(self._authenticates(other))
+
+    def test_notary_does_not_extend_a_direct_listing(self) -> None:
+        """An expired direct listing can't outrank a live payload just because a
+        notary vouched for the same body for longer."""
+        stale, live = generate_signing_key("k"), generate_signing_key("k")
+        self._learn(self._response([stale], self.now + 2 * DAY_MS), NOTARY)
+        self._learn(self._response([stale], self.now + HOUR_MS))
+        self._learn(self._response([live], self.now + 3 * DAY_MS), NOTARY)
+        self.origin_response = self._response([live], self.now + 3 * DAY_MS)
+
+        self.reactor.advance(2 * 60 * 60)
+        keys = self.get_success(
+            self.store.get_live_server_keys(ORIGIN, self.clock.time_msec())
+        )
+        self.assertEqual(
+            keys[_key_id(live)].verify_key.encode(), live.verify_key.encode()
+        )
+
+    def test_retired_key_does_not_revive_an_older_payload(self) -> None:
+        old, retired = generate_signing_key("k"), generate_signing_key("k")
+        self._learn(self._response([old], self.now + 2 * DAY_MS))
+        self._learn(
+            self._response(
+                [retired],
+                self.now + DAY_MS,
+                {_key_id(retired): (_public(retired), self.now + HOUR_MS)},
+            )
+        )
+
+        self.reactor.advance(2 * 60 * 60)
+        self.assertEqual(
+            self.get_success(
+                self.store.get_live_server_keys(ORIGIN, self.clock.time_msec())
+            ),
+            {},
+        )
 
     def test_retirement_cannot_be_undone(self) -> None:
         """Listing a retired key as active again doesn't lift its `expired_ts`."""

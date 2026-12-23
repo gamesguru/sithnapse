@@ -238,10 +238,12 @@ def start_reactor(
 def quit_with_error(error_string: str) -> NoReturn:
     message_lines = error_string.split("\n")
     line_length = min(max(len(line) for line in message_lines), 80) + 2
-    sys.stderr.write("*" * line_length + "\n")
-    for line in message_lines:
-        sys.stderr.write(" %s\n" % (line.rstrip(),))
-    sys.stderr.write("*" * line_length + "\n")
+    # Once logging is set up `sys.stderr` goes to the log; show the operator too.
+    for stream in {sys.stderr, sys.__stderr__ or sys.stderr}:
+        stream.write("*" * line_length + "\n")
+        for line in message_lines:
+            stream.write(" %s\n" % (line.rstrip(),))
+        stream.write("*" * line_length + "\n")
     sys.exit(1)
 
 
@@ -288,6 +290,13 @@ def register_start(
     async def wrapper() -> None:
         try:
             await cb(*args, **kwargs)
+        except SystemExit:
+            # From `quit_with_error`. The reactor would swallow it and leave a
+            # process running that never serves anything (see below).
+            logging.shutdown()
+            if sys.__stderr__ is not None:
+                sys.__stderr__.flush()
+            os._exit(1)
         except Exception:
             # previously, we used Failure().printTraceback() here, in the hope that
             # would give better tracebacks than traceback.print_exc(). However, that
@@ -693,6 +702,10 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
         AuthChainBackendMismatchError,
         check_backend as check_auth_chain_backend,
     )
+    from synapse.storage.databases.main.embedded_event_edges import (
+        EventEdgesBackfillIncompleteError,
+        check_backfill as check_event_edges_backfill,
+    )
     from synapse.storage.databases.main.embedded_event_status import (
         EventStatusBackfillIncompleteError,
         check_backfill as check_event_status_backfill,
@@ -707,6 +720,18 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
         await check_event_status_backfill(hs)
     except EventStatusBackfillIncompleteError as e:
         quit_with_error(str(e))
+
+    try:
+        await check_event_edges_backfill(hs)
+    except EventEdgesBackfillIncompleteError as e:
+        quit_with_error(str(e))
+
+    # Purge mirror deletes are recorded in SQL before commit. Finish any work
+    # left by a prior crash before accepting traffic, so a reported purge is
+    # never the only path that can complete deletion from mtxdb. Only the mtxdb
+    # writer can delete; every other instance has the store open read-only.
+    if hs.get_datastores().state._embedded_db_is_writer:
+        await hs.get_datastores().main._drain_purge_mirror_cleanups()
 
     # We want to use a separate thread pool for the resolver so that large
     # numbers of DNS requests don't starve out other users of the threadpool.

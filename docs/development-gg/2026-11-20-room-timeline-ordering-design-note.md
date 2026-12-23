@@ -34,16 +34,14 @@ events; the single inversion is not missing history.
   and tokens add `origin_server_ts` (`t<topological>.<timestamp>.<stream>`), and
   the two-part form is rejected.
 - On persist, both `events.depth` and `events.topological_ordering` are set to
-  the received `event.depth` verbatim
-  (`synapse/storage/databases/main/events.py:3334-3335`). It is not recomputed
-  from the stored DAG.
+  the received `event.depth` verbatim (the `events` insert in
+  `synapse/storage/databases/main/events.py`). It is not recomputed from the
+  stored DAG.
 - Locally created events derive depth from the parents:
-  `max(prev_event.depth) + 1`, capped at `MAX_DEPTH`
-  (`synapse/events/builder.py:283-288`).
+  `max(prev_event.depth) + 1`, capped at `MAX_DEPTH` (`EventBuilder.build`).
 - Received depths are only range-checked: an `int` with
   `0 <= depth <= MAX_DEPTH`, otherwise the PDU is rejected
-  (`synapse/federation/federation_base.py:393-400`). There is no
-  parent-consistency check.
+  (`event_from_pdu_json`). There is no parent-consistency check.
 
 So `/messages` and `/sync` ordering trusts the sending server's depth claim for
 remote events. That is the current trust model, not a locally verified
@@ -54,15 +52,14 @@ Consequences of an implausible received depth:
 - A very high depth moves the event to the apparent end of the room. Honest
   descendants inherit it, potentially reaching `MAX_DEPTH`; legacy values above
   the cap need the existing `fixup_max_depth_cap` background update
-  (`synapse/storage/databases/main/events_bg_updates.py:2543-2601`).
+  (`fixup_max_depth_cap_bg_update` in `events_bg_updates.py`).
 - A very low depth lowers `room_depth.min_depth`
-  (`synapse/storage/databases/main/events.py:4273-4286`), which can stop
-  backfill early.
+  (`_update_min_depth_for_room_txn`), which can stop backfill early.
 - Equal depth does not generally prove events are incomparable: a sender can
   give an ancestor and its descendant the same depth.
-- A large depth jump trips the gap heuristic
-  (`synapse/handlers/pagination.py:739-762`) and can cause repeated foreground
-  backfill attempts.
+- A large depth jump trips the gap heuristic (the big-gap check in
+  `synapse/handlers/pagination.py`) and can cause repeated foreground backfill
+  attempts.
 
 Where causality matters, inspect `prev_events`/stored edges (or their transitive
 closure), not depth. For the pair above, the shared parent is the proof.
@@ -154,13 +151,13 @@ refills, and any other pagination path.
 Forward pagination has a specific existing hazard. With `live_from_key`, the
 `from_key` is a topological anchor for backfilled events (negative stream) while
 live events use the caller's stream position
-(`synapse/storage/databases/main/stream.py:2313-2336`). When a page ends on a
+(`_paginate_room_events_by_topological_ordering_txn`). When a page ends on a
 backfilled event, the next token keeps the live stream position rather than that
 event's negative one, so a same-depth backfilled sibling can look already-seen
-(`stream.py:2458-2551`). The current code fetches the whole depth group into the
-page to avoid this, capped at `_MAX_BACKFILL_BOUNDARY_FETCH` (10000) with a
-warning if a group is split. A new comparator must preserve this property or
-encode the full sort key in the token.
+(same function). The current code fetches the whole depth group into the page to
+avoid this, capped at `_MAX_BACKFILL_BOUNDARY_FETCH` (10000) with a warning if a
+group is split. A new comparator must preserve this property or encode the full
+sort key in the token.
 
 Late backfilled events can still sort before an already-issued forward cursor
 and be missed by that walk. This is an existing class of backfill race: negative

@@ -92,6 +92,7 @@ class ActiveKeyListing:
     verify_key: VerifyKey
     active_until_ms: int  # greatest (capped) `valid_until_ts` of such a listing
     direct_ts_ms: int | None  # last such listing fetched from the server itself
+    direct_active_until_ms: int | None  # `valid_until_ts` of that direct listing
     expired_ts_ms: int | None  # greatest `expired_ts`, if it was also retired
 
 
@@ -238,8 +239,9 @@ class KeyStore(KeyBackgroundUpdateStore):
                     INSERT INTO server_signature_key_candidates
                         (server_name, key_id, key_hash, from_server, ts_added_ms,
                          verify_key, ts_valid_until_ms, seen_active, response_id,
-                         event_backed, retired, active_until_ms, direct_ts_ms)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         event_backed, retired, active_until_ms, direct_ts_ms,
+                         direct_active_until_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (server_name, key_id, key_hash) DO UPDATE SET
                         ts_added_ms = CASE
                             WHEN server_signature_key_candidates.ts_added_ms
@@ -288,6 +290,14 @@ class KeyStore(KeyBackgroundUpdateStore):
                             THEN EXCLUDED.direct_ts_ms
                             ELSE server_signature_key_candidates.direct_ts_ms
                         END,
+                        direct_active_until_ms = CASE
+                            WHEN EXCLUDED.direct_ts_ms IS NOT NULL
+                                AND (server_signature_key_candidates.direct_ts_ms IS NULL
+                                    OR EXCLUDED.direct_ts_ms >=
+                                        server_signature_key_candidates.direct_ts_ms)
+                            THEN EXCLUDED.active_until_ms
+                            ELSE server_signature_key_candidates.direct_active_until_ms
+                        END,
                         seen_active = (
                             server_signature_key_candidates.seen_active
                             OR EXCLUDED.seen_active
@@ -315,6 +325,9 @@ class KeyStore(KeyBackgroundUpdateStore):
                         is_old,
                         active_until,
                         ts_added_ms
+                        if active_until is not None and from_server == server_name
+                        else None,
+                        active_until
                         if active_until is not None and from_server == server_name
                         else None,
                     ),
@@ -720,6 +733,7 @@ class KeyStore(KeyBackgroundUpdateStore):
                     [(server_name, key_id) for key_id in evicted_key_ids],
                 )
 
+            orphan_response_ids.add(response_id)
             self._delete_orphan_response_blobs_txn(txn, orphan_response_ids)
 
             mark("eviction")
@@ -813,6 +827,7 @@ class KeyStore(KeyBackgroundUpdateStore):
             "get_active_server_key_listings",
             """
             SELECT key_id, key_hash, verify_key, active_until_ms, direct_ts_ms,
+                direct_active_until_ms,
                 CASE WHEN retired THEN ts_valid_until_ms END
             FROM server_signature_key_candidates
             WHERE server_name = ? AND active_until_ms IS NOT NULL
@@ -826,6 +841,7 @@ class KeyStore(KeyBackgroundUpdateStore):
                 verify_key=decode_verify_key_bytes(key_id, bytes(verify_key)),
                 active_until_ms=active_until_ms,
                 direct_ts_ms=direct_ts_ms,
+                direct_active_until_ms=direct_active_until_ms,
                 expired_ts_ms=expired_ts_ms,
             )
             for (
@@ -834,6 +850,7 @@ class KeyStore(KeyBackgroundUpdateStore):
                 verify_key,
                 active_until_ms,
                 direct_ts_ms,
+                direct_active_until_ms,
                 expired_ts_ms,
             ) in rows
         )
@@ -848,27 +865,39 @@ class KeyStore(KeyBackgroundUpdateStore):
         one from a notary with the greatest `valid_until_ts`. A listed key whose
         `expired_ts` has passed is left out.
         """
-        listings = [
-            listing
-            for listing in await self.get_active_server_key_listings(server_name)
-            if listing.active_until_ms >= now_ms
+        all_listings = await self.get_active_server_key_listings(server_name)
+        # (fetch time, expiry, listing) of each unexpired direct listing. The
+        # expiry is that of the direct payload itself: a notary's later expiry
+        # must not keep an expired direct payload alive.
+        direct = [
+            (li.direct_ts_ms, li.direct_active_until_ms, li)
+            for li in all_listings
+            if li.direct_ts_ms is not None
+            and li.direct_active_until_ms is not None
+            and li.direct_active_until_ms >= now_ms
         ]
-        direct = [li.direct_ts_ms for li in listings if li.direct_ts_ms is not None]
+        # The live payload's listings, each with its expiry.
+        payload: list[tuple[int, ActiveKeyListing]]
         if direct:
-            newest = max(direct)
-            listings = [li for li in listings if li.direct_ts_ms == newest]
-        elif listings:
-            furthest = max(li.active_until_ms for li in listings)
-            listings = [li for li in listings if li.active_until_ms == furthest]
+            newest = max(ts for ts, _, _ in direct)
+            payload = [(until, li) for ts, until, li in direct if ts == newest]
+        else:
+            payload = [
+                (li.active_until_ms, li)
+                for li in all_listings
+                if li.active_until_ms >= now_ms
+            ]
+            furthest = max((until for until, _ in payload), default=0)
+            payload = [(until, li) for until, li in payload if until == furthest]
 
         # Two payloads can tie; settle on one body in a stable way.
-        listings.sort(key=lambda li: (-li.active_until_ms, li.key_hash))
+        payload.sort(key=lambda entry: (-entry[0], entry[1].key_hash))
         live: dict[str, FetchKeyResult] = {}
-        for li in listings:
+        for until, li in payload:
+            # Drop retired keys only now. Dropping them before choosing the
+            # payload would let an older payload's keys become live again.
             if li.expired_ts_ms is None or li.expired_ts_ms >= now_ms:
-                live.setdefault(
-                    li.key_id, FetchKeyResult(li.verify_key, li.active_until_ms)
-                )
+                live.setdefault(li.key_id, FetchKeyResult(li.verify_key, until))
         return live
 
     def _delete_orphan_response_blobs_txn(
@@ -1164,17 +1193,17 @@ class KeyStore(KeyBackgroundUpdateStore):
         txn: LoggingTransaction,
         server_name: str,
         key_ids: Iterable[str] | None,
-    ) -> list[tuple[str, str, int, int, bytes]]:
+    ) -> list[tuple[str, str, int, int, bytes, bool]]:
         """Read per-body retained key responses with their response blobs."""
         select = """
             SELECT c.key_id, c.key_hash, c.ts_added_ms, c.ts_valid_until_ms,
-                b.key_json
+                b.key_json, c.retired
             FROM server_signature_key_candidates c
             JOIN server_key_response_blobs b
                 ON b.response_id = c.response_id
             WHERE c.server_name = ? AND c.response_id IS NOT NULL
         """
-        rows: list[tuple[str, str, int, int, bytes]] = []
+        rows: list[tuple[str, str, int, int, bytes, bool]] = []
         if key_ids is None:
             txn.execute(select, (server_name,))
             rows.extend(
@@ -1184,8 +1213,9 @@ class KeyStore(KeyBackgroundUpdateStore):
                     ts_added_ms,
                     ts_valid_until_ms,
                     bytes(key_json),
+                    bool(retired),
                 )
-                for key_id, key_hash, ts_added_ms, ts_valid_until_ms, key_json in txn.fetchall()
+                for key_id, key_hash, ts_added_ms, ts_valid_until_ms, key_json, retired in txn.fetchall()
                 if key_json
             )
             return rows
@@ -1203,8 +1233,9 @@ class KeyStore(KeyBackgroundUpdateStore):
                     ts_added_ms,
                     ts_valid_until_ms,
                     bytes(key_json),
+                    bool(retired),
                 )
-                for key_id, key_hash, ts_added_ms, ts_valid_until_ms, key_json in txn.fetchall()
+                for key_id, key_hash, ts_added_ms, ts_valid_until_ms, key_json, retired in txn.fetchall()
                 if key_json
             )
         return rows
@@ -1254,12 +1285,16 @@ class KeyStore(KeyBackgroundUpdateStore):
         )
 
         best: dict[str, tuple[tuple[int, int], FetchKeyResultForRemote]] = {}
+        # Pre-MSC4499 rows do not say whether the body was since retired, so they
+        # may only compete with candidates which are all still active.
+        retired_key_ids = {row[0] for row in candidate_rows if row[5]}
         for (
             key_id,
             key_hash,
             ts_added_ms,
             ts_valid_until_ms,
             key_json,
+            _retired,
         ) in candidate_rows:
             authority = authority_hashes.get(key_id)
             rank = (
@@ -1284,13 +1319,16 @@ class KeyStore(KeyBackgroundUpdateStore):
             ts_valid_until_ms,
             key_json,
         ) in legacy_rows:
-            if key_id in best:
+            if key_id in retired_key_ids:
                 continue
-            rank = (ts_valid_until_ms, 0)
+            # The greatest `valid_until_ts` wins; on a tie, a candidate or else
+            # the most recently fetched legacy row.
+            rank = (ts_valid_until_ms, -1)
             existing = best.get(key_id)
-            if existing is None or (ts_added_ms, rank) > (
-                existing[1].added_ts,
-                existing[0],
+            if (
+                existing is None
+                or rank > existing[0]
+                or (rank == existing[0] and ts_added_ms > existing[1].added_ts)
             ):
                 best[key_id] = (
                     rank,
@@ -1325,6 +1363,7 @@ class KeyStore(KeyBackgroundUpdateStore):
             ts_added_ms,
             ts_valid_until_ms,
             key_json,
+            _retired,
         ) in candidate_rows:
             seen = seen_json.setdefault(key_id, set())
             if key_json in seen:

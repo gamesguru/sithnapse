@@ -43,6 +43,7 @@ from synapse.storage.databases.main.embedded_event_auth_chains import (
     get_or_create_short_ids,
     resolve_short_ids_to_event_ids,
 )
+from synapse.storage.databases.main.embedded_event_status import get_event_statuses
 from synapse.storage.databases.main.embedded_redactions import (
     get_redactions_batch,
     put_redaction_batch,
@@ -262,6 +263,61 @@ class PurgeTests(HomeserverTestCase):
             )
         )
         self._assert_mirrors(engine, target["event_id"], present=False)
+
+    def test_failed_mirror_cleanup_is_kept_and_retried(self) -> None:
+        """If mtxdb is unavailable the purge still finishes, and the deletion
+        stays queued until a later drain completes it."""
+        self._enable_embedded_engine()
+        store = self.store
+        first = self.helper.send(self.room_id, body="first")["event_id"]
+        second = self.helper.send(self.room_id, body="second")["event_id"]
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        token = self.get_success(store.get_topological_token_for_event(last))
+        token_str = self.get_success(token.to_string(store))
+
+        def queued() -> int:
+            return len(
+                self.get_success(
+                    store.db_pool.simple_select_list(
+                        "embedded_purge_cleanup", None, ["purge_id"]
+                    )
+                )
+            )
+
+        with patch.object(
+            purge_events_module,
+            "_delete_purge_event_mirrors",
+            side_effect=RuntimeError("mtxdb unavailable"),
+        ):
+            self.get_success(
+                self._storage_controllers.purge_events.purge_history(
+                    self.room_id, token_str, True
+                )
+            )
+        self.assertEqual(queued(), 1)
+
+        # `second` comes back before the retry, so its records are live again.
+        self.get_success(
+            store.db_pool.simple_insert(
+                "events",
+                {
+                    "event_id": second,
+                    "room_id": self.room_id,
+                    "type": EventTypes.Message,
+                    "topological_ordering": 1,
+                    "depth": 1,
+                    "stream_ordering": -1000,
+                    "processed": True,
+                    "outlier": False,
+                    "sender": self.user_id,
+                },
+            )
+        )
+
+        self.get_success(store._drain_purge_mirror_cleanups())
+        self.assertEqual(queued(), 0)
+        statuses = get_event_statuses([first, second])
+        self.assertEqual(set(statuses), {second})
 
     def test_purge_cleanup_steps_run_even_if_one_fails(self) -> None:
         """One failing post-commit cleanup must not stop the others (the

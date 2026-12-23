@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import heapq
 import json
+import sys
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -87,23 +88,32 @@ LAYOUTS: dict[str, Callable[[dict[str, Event]], list[str]]] = {
 def load(paths: Iterable[str]) -> tuple[dict[str, Event], list[dict[str, Any]]]:
     events: dict[str, Event] = {}
     lookups: list[dict[str, Any]] = []
-    repoints: list[tuple[str, int]] = []
+    repoints: list[tuple[float, str, int]] = []
+    undecodable = 0
     for path in paths:
         with open(path, encoding="utf-8") as source:
             for line in source:
-                record = json.loads(line)
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    undecodable += 1
+                    continue
                 if record["t"] == "event":
                     events[record["id"]] = record
                 elif record["t"] == "repoint":
-                    repoints.append((record["id"], record["sg"]))
+                    repoints.append((record["at"], record["id"], record["sg"]))
                 elif record["t"] == "lookup":
                     lookups.append(record)
                 # Other record types do not describe a lookup batch.
     # A repoint may be logged before the event record in a different file.
-    for event_id, state_group in repoints:
+    # Sort stably by timestamp so equal timestamps keep their log order.
+    repoints.sort(key=lambda item: item[0])
+    for _, event_id, state_group in repoints:
         if event_id in events:
             events[event_id]["sg"] = state_group
     lookups.sort(key=lambda record: record["at"])
+    if undecodable:
+        print(f"Skipped {undecodable} undecodable trace line(s)", file=sys.stderr)
     return events, lookups
 
 
@@ -143,6 +153,8 @@ def main() -> None:
         help="comma-separated block caches to compare; 0 is pure cold",
     )
     args = parser.parse_args()
+    if args.per_block <= 0:
+        parser.error("--per-block must be a positive integer")
     cache_sizes = [
         int(value) for value in args.cache_blocks.split(",") if value.strip()
     ]

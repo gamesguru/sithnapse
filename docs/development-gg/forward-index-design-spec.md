@@ -7,9 +7,9 @@
 > event JSON (or written directly before SQL COMMIT without a shared WAL). There
 > is no `edge_index_outbox`, source-version clock, active generation,
 > retired-generation GC, or forward-read SQL fallback. Backend changes use the
-> manual `synapse_event_edges_migrate --to sql|mtxdb` command, and startup
-> refuses a marker/config mismatch. The sections below are kept only as design
-> history.
+> manual `synapse_auth_edges_migrate` / `synapse_event_status_migrate` commands,
+> and startup refuses a marker/config mismatch. The sections below are kept only
+> as design history.
 
 ---
 

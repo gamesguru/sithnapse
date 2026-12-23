@@ -14,10 +14,13 @@
 #
 
 
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 from signedjson.key import encode_verify_key_base64, get_verify_key
 
+from synapse.api.constants import EventContentFields, EventTypes, Membership
 from synapse.api.room_versions import (
     EventFormatVersions,
     RoomVersion,
@@ -33,6 +36,54 @@ from tests import unittest
 
 
 class FederationBaseTestCase(unittest.HomeserverTestCase):
+    def test_signature_requests_cover_restricted_join_and_3pid_invite(self) -> None:
+        room_version = cast(
+            RoomVersion,
+            SimpleNamespace(
+                enforce_key_validity=False,
+                event_format=EventFormatVersions.ROOM_V1_V2,
+                restricted_join_rule=True,
+            ),
+        )
+        invite = cast(
+            EventBase,
+            SimpleNamespace(
+                sender="@user:sender.example",
+                type=EventTypes.Member,
+                membership=Membership.INVITE,
+                content={"third_party_invite": {}},
+                origin_server_ts=1,
+                event_id="$invite:event.example",
+                signatures={
+                    "sender.example": {"ed25519:a": "sig"},
+                    "event.example": {"ed25519:b": "sig"},
+                },
+            ),
+        )
+        join = cast(
+            EventBase,
+            SimpleNamespace(
+                sender="@user:sender.example",
+                type=EventTypes.Member,
+                membership=Membership.JOIN,
+                content={EventContentFields.AUTHORISING_USER: "@author:auth.example"},
+                origin_server_ts=2,
+                event_id="$join:event.example",
+                signatures={
+                    "sender.example": {"ed25519:a": "sig"},
+                    "event.example": {"ed25519:b": "sig"},
+                    "auth.example": {"ed25519:c": "sig"},
+                },
+            ),
+        )
+
+        requests = list(
+            federation_base.signature_requests_for_pdus(room_version, [invite, join])
+        )
+
+        self.assertEqual(requests.count(("sender.example", ["ed25519:a"], 0)), 1)
+        self.assertIn(("auth.example", ["ed25519:c"], 0), requests)
+
     def test_events_signed_by_banned_key_are_refused(self) -> None:
         """Ensure that event JSON signed using a banned server_signing_key fails verification."""
         event_dict = {

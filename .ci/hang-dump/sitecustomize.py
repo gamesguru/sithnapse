@@ -16,6 +16,7 @@ after the run is already wedged.
 import faulthandler
 import os
 import signal
+import sys
 
 _dump_dir = os.environ.get("SYNAPSE_HANG_DUMP_DIR")
 
@@ -27,5 +28,5 @@ if _dump_dir:
         # Fatal-signal dumps (SIGSEGV etc.) stay on; they only run on a crash.
         faulthandler.enable(file=_dump_file)
         faulthandler.register(signal.SIGUSR1, file=_dump_file, all_threads=True)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"hang dump setup failed: {e}", file=sys.stderr)

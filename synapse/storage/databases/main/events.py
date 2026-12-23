@@ -974,9 +974,11 @@ class PersistEventsStore:
         """
         results: list[str] = []
 
-        def _get_events_which_are_prevs_batch(batch: Collection[str]) -> list[str]:
+        def _get_events_which_are_prevs_batch(
+            batch: Collection[str],
+        ) -> list[tuple[str, str]]:
             """IDs from ``batch`` referenced by eligible child events."""
-            found: list[str] = []
+            found: list[tuple[str, str]] = []
             _t = time.monotonic()
             forward = get_event_edges_forward_batch(list(batch))
             ffi_timing("persist_prevs_mtxdb_forward", time.monotonic() - _t)
@@ -996,17 +998,33 @@ class PersistEventsStore:
             for child_id, status in statuses.items():
                 if status.outlier or status.rejected or status.soft_failed:
                     continue
-                found.extend(parents_by_child[child_id])
+                found.extend(
+                    (parent_id, child_id) for parent_id in parents_by_child[child_id]
+                )
             return found
 
         for chunk in batch_iter(event_ids, 100):
             _t = time.monotonic()
-            results.extend(
-                await defer_to_thread(
-                    self.hs.get_reactor(),
-                    _get_events_which_are_prevs_batch,
-                    chunk,
+            eligible_edges = await defer_to_thread(
+                self.hs.get_reactor(),
+                _get_events_which_are_prevs_batch,
+                chunk,
+            )
+            committed_ids: set[str] = set()
+            if eligible_edges:
+                committed_children = await self.db_pool.simple_select_many_batch(
+                    table="events",
+                    column="event_id",
+                    iterable={child_id for _, child_id in eligible_edges},
+                    keyvalues={},
+                    retcols=("event_id",),
+                    desc="get_events_which_are_prevs_committed_children",
                 )
+                committed_ids = {event_id for (event_id,) in committed_children}
+            results.extend(
+                parent_id
+                for parent_id, child_id in eligible_edges
+                if child_id in committed_ids
             )
             ffi_timing("persist_prevs_total", time.monotonic() - _t)
             ffi_count("persist_prevs_candidates", len(chunk))

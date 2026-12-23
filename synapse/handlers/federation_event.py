@@ -258,8 +258,8 @@ class FederationEventHandler:
             expiry_ms=_FAILED_LOOKUP_TTL_MS,
             size_callback=lambda v: len(v[0]) + len(v[1]) + 1,
         )
-        # (destination, room_id, missing prev_event_id) -> why the state after that
-        # event could not be completed.
+        # (destination, room_id, missing prev_event_id) -> the error, where the
+        # destination answered 404 for the state after that event.
         self._incomplete_state_lookups: ExpiringCache[tuple[str, str, str], str] = (
             ExpiringCache(
                 cache_name="federation_incomplete_state_lookups",
@@ -472,14 +472,16 @@ class FederationEventHandler:
                 # Only reachable for the non-state forward-gap case above.
                 # Ignore a recent failed pull for the missing prev: by
                 # definition it could not be fetched, and we are explicitly
-                # accepting the event against the prevs we do have. The state
-                # lookup must tolerate an unfetchable prev too, or the event
-                # would be rejected for the very gap we are accepting.
+                # accepting the event against the prevs we do have. Tolerate
+                # the failed state lookup at that unfetchable prev, while still
+                # requiring any state the remote does return to be complete:
+                # withholding state events needed for auth must not pass.
                 context = await self._compute_event_context_with_maybe_missing_prevs(
                     origin,
                     pdu,
                     ignore_pull_backoff=True,
-                    require_complete_state=False,
+                    require_complete_state=True,
+                    tolerate_unfetchable_prevs=True,
                 )
             else:
                 context = await self._state_handler.compute_event_context(pdu)
@@ -496,7 +498,8 @@ class FederationEventHandler:
                     origin,
                     pdu,
                     ignore_pull_backoff=True,
-                    require_complete_state=False,
+                    require_complete_state=True,
+                    tolerate_unfetchable_prevs=True,
                 )
             else:
                 context = await self._state_handler.compute_event_context(pdu)
@@ -651,14 +654,16 @@ class FederationEventHandler:
         async def build_contexts() -> list[EventPersistencePair]:
             if first_missing_prevs:
                 # Every gap parent was just confirmed unavailable above, so
-                # this is the same forward gap `on_receive_pdu` accepts: do not
-                # fail the batch on a state lookup for a parent we know is gone.
+                # this is the same forward gap `on_receive_pdu` accepts:
+                # tolerate the state lookup at a parent we know is gone, but
+                # still fail if the remote returns state events it withholds.
                 first_context = (
                     await self._compute_event_context_with_maybe_missing_prevs(
                         origin,
                         first_event,
                         ignore_pull_backoff=True,
-                        require_complete_state=False,
+                        require_complete_state=True,
+                        tolerate_unfetchable_prevs=True,
                     )
                 )
             else:
@@ -2134,6 +2139,7 @@ class FederationEventHandler:
         ignore_pull_backoff: bool = False,
         allow_current_state_fallback: bool = False,
         require_complete_state: bool = True,
+        tolerate_unfetchable_prevs: bool = False,
     ) -> EventContext:
         """Build an EventContext structure for a non-outlier event whose prev_events may
         be missing.
@@ -2169,10 +2175,13 @@ class FederationEventHandler:
                 reject. Pulled events (``/get_missing_events`` and backfill)
                 pass False, matching the historical behaviour of resolving
                 against the state we do have and treating the rest as a gap.
-                A pushed non-state event at a forward gap also passes False
-                (see ``on_receive_pdu``): its known prev_events keep it from
-                becoming the only forward extremity, and its auth is still
-                checked against the state we do have.
+            tolerate_unfetchable_prevs: If True, a failed state lookup at a
+                missing prev_event (for example because the prev_event itself
+                is an unavailable forward gap) is tolerated by resolving
+                against the states we do have. This is separate from
+                ``require_complete_state``: a state response that lists state
+                events the remote then withholds still fails when complete
+                state is required.
 
         Returns:
             The event context.
@@ -2260,25 +2269,20 @@ class FederationEventHandler:
                 with nested_logging_context(missing_prev):
                     require_complete = require_complete_state and not partial_state
                     lookup_key = (dest, room_id, missing_prev)
-                    # A recent lookup already established that this remote cannot
-                    # give us complete state here. Preserve the original handling:
-                    # strict callers fail, while pulled/non-state events continue
-                    # using the state we have.
-                    cached_incomplete = self._incomplete_state_lookups.get(lookup_key)
-                    if cached_incomplete is not None:
-                        failure = cached_incomplete
-                        if require_complete:
-                            raise IncompleteStateError(failure)
+                    # The remote recently told us, with a 404, that it has no
+                    # state there. Every event sharing this parent would get
+                    # the same answer, so do not ask again.
+                    known_missing = self._incomplete_state_lookups.get(lookup_key)
+                    if known_missing is not None:
+                        if require_complete and not tolerate_unfetchable_prevs:
+                            raise IncompleteStateError(known_missing)
                         logger.info(
-                            "Skipping state lookup for missing prev_event %s from %s "
-                            "after a recent incomplete result: %s",
+                            "Skipping state lookup for missing prev_event %s from "
+                            "%s, which recently had no state there: %s",
                             missing_prev,
                             dest,
-                            failure,
+                            known_missing,
                         )
-                        # Only definitive failures are cached; a partial map
-                        # is never reused, as the missing state may have
-                        # arrived locally since.
                         state_fetch_failed = True
                         continue
 
@@ -2294,8 +2298,9 @@ class FederationEventHandler:
                                 require_complete_state=require_complete,
                             )
                         )
-                    except IncompleteStateError as e:
-                        self._incomplete_state_lookups[lookup_key] = str(e)
+                    except IncompleteStateError:
+                        # Not remembered: the missing state events may arrive,
+                        # and this is not a sign that there is no state there.
                         raise
                     except Exception as e:
                         # A forward gap whose parent we cannot fetch is
@@ -2305,7 +2310,7 @@ class FederationEventHandler:
                         # than treated as proof that state is absent.
                         if isinstance(e, HttpResponseException) and e.code == 404:
                             self._incomplete_state_lookups[lookup_key] = str(e)
-                        if require_complete:
+                        if require_complete and not tolerate_unfetchable_prevs:
                             # The caller will authorise against this state, so
                             # a failed lookup must not degrade to partial state.
                             raise
@@ -2630,14 +2635,9 @@ class FederationEventHandler:
                 SynapseTags.RESULT_PREFIX + "failed_to_fetch.length",
                 str(len(failed_to_fetch)),
             )
-            # Only the strict (complete-state) failure is remembered. A partial
-            # snapshot is not cached: the missing events may be persisted
-            # locally before the next lookup, and a cached map would hide them.
-            failure = f"Failed to fetch state events {sorted(failed_to_fetch)}"
+            # Neither the failure nor the partial map is cached: the missing
+            # events may be persisted locally before the next lookup.
             if require_complete_state:
-                self._incomplete_state_lookups[(destination, room_id, event_id)] = (
-                    failure
-                )
                 # The caller is about to authorise a new event against this
                 # state. Authorising against an incomplete state can accept an
                 # event the real state would reject (for example a member event

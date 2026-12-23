@@ -30,7 +30,7 @@ use pyo3::prelude::*;
 use super::mtxdb_syn::{
     csr_reader, csr_writer, event_body_rooms, event_dag_room_id, event_locator_collection_id,
     event_node_id, flush_adjacency_tails_io, is_retryable_contention, map_read_storage_error,
-    mark_adjacency_tail_dirty, state_db, EVENT_LOCATOR_WRITE_LOCK,
+    mark_adjacency_tail_dirty, opened_read_only, state_db, EVENT_LOCATOR_WRITE_LOCK,
 };
 
 /// One event's adjacency row as the caller supplies it.
@@ -71,9 +71,22 @@ fn resolve_rooms(event_ids: &[String]) -> PyResult<Vec<Option<[u8; 16]>>> {
     let mut rooms: Vec<Option<[u8; 16]>> = vec![None; event_ids.len()];
     for (collection, ids) in by_collection {
         let only_ids: Vec<NodeId> = ids.iter().map(|(_, id)| *id).collect();
-        let found = engine
+        // Read-only workers hold an open-time index; refresh on a miss so
+        // locators for events the writer appended after this worker opened
+        // resolve instead of reporting the event absent.
+        let mut found = engine
             .get_read_committed(&collection, &only_ids)
             .map_err(map_read_storage_error)?;
+        if opened_read_only() && found.iter().any(Option::is_none) {
+            engine.refresh_collection(&collection).map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "mtxdb refresh event locator error: {e}"
+                ))
+            })?;
+            found = engine
+                .get_read_committed(&collection, &only_ids)
+                .map_err(map_read_storage_error)?;
+        }
         for ((position, _), value) in ids.into_iter().zip(found) {
             if let Some(data) = value {
                 if let Ok(room) = <[u8; 16]>::try_from(data.bytes.as_ref()) {
