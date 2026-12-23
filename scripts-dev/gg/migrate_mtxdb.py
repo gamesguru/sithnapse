@@ -649,8 +649,8 @@ def _ancestor_pids(pid: int | None = None) -> set[int]:
             break
         # The second field is `(comm)`, which may contain spaces; parse after
         # the last `)` so the ppid field lines up.
-        _idx = stat.rfind(")") + 2
-        fields = stat[_idx].split()
+        start = stat.rfind(")") + 2
+        fields = stat[start:].split()
         if len(fields) < 2:
             break
         current = int(fields[1])
@@ -1703,6 +1703,7 @@ def _write_test_dump(path: Path, store: Path) -> None:
 # pylint: disable=too-many-locals,too-many-branches,too-many-statements
 def _self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="migrate-mtxdb-selftest-") as raw:
+        assert os.getppid() in _ancestor_pids(), "parent PID should be discovered"
         root = Path(raw)
         store = root / "store"
         pool = store / "mtpl-state"
