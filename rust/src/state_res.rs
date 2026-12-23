@@ -21,7 +21,9 @@ use std::{
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PySet, PyTuple};
 use pythonize::depythonize;
-use rezzy::basespec::event_types::MAX_POWER_LEVEL_JSON;
+use rezzy::basespec::{
+    event_types::MAX_POWER_LEVEL_JSON, room_versions::RoomVersionSpec, rules::Rules,
+};
 use rezzy::unstable::{cygnus::Cygnus, msc3389::Msc3389, room_versions::lookup_any, v2_1_1::cdo};
 use rezzy::{
     auth::roaring::AuthGraph, basespec::event_types::EventType, is_valid_mxid,
@@ -601,15 +603,40 @@ fn parse_event_map(
     Ok(parsed_events)
 }
 
-/// Pick the rezzy algorithm: rezzy's own mapping from the room version when it
-/// recognises it (this is how MSC4242 gets V2.2, which Synapse calls v2.1), and
-/// otherwise Synapse's `StateResolutionVersions` value, so room versions rezzy
-/// has never heard of (e.g. `org.matrix.msc3757.10`) resolve as before.
+const HYDRA_V11: &str = "org.matrix.hydra.11";
+
+/// Rules for `org.matrix.hydra.11`, the unstable identifier for what became room
+/// version 12. Rezzy only knows the stable identifier, and its auth checks
+/// reject every event in a room whose version they do not recognise.
+#[derive(Clone, Copy)]
+struct Hydra;
+
+impl Rules for Hydra {
+    fn lookup(room_version: &str) -> Option<&'static RoomVersionSpec> {
+        lookup_any(if room_version == HYDRA_V11 {
+            "12"
+        } else {
+            room_version
+        })
+    }
+}
+
+/// Pick the rezzy algorithm from the room version (this is how MSC4242 gets
+/// V2.2, which Synapse calls v2.1). `state_res_version` is only used when no
+/// room version is given.
+///
+/// A room version rezzy does not know is an error: its auth checks would reject
+/// every event, silently dropping all the conflicted state.
 fn rezzy_state_res_version(
     room_version: Option<&str>,
     state_res_version: i32,
 ) -> PyResult<StateResVersion> {
-    if let Some(spec) = room_version.and_then(lookup_any) {
+    if let Some(room_version) = room_version {
+        let spec = Hydra::lookup(room_version).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "room version {room_version} is not supported by the Rust state resolver"
+            ))
+        })?;
         if spec.resolver == cdo::VERSION {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "unsupported CDO state resolution version",
@@ -666,6 +693,7 @@ fn resolve_v2_from_parsed_events<'py>(
             &empty_key,
         );
         match room_version {
+            Some(HYDRA_V11) => resolve_iterative_sort_rules(Hydra, inputs),
             Some("tk.nutra.cygnus.12") => resolve_iterative_sort_rules(Cygnus, inputs),
             Some("org.matrix.msc3389.10") => resolve_iterative_sort_rules(Msc3389, inputs),
             _ => rezzy::with_rules!(rezzy_version, rules => resolve_iterative_sort_rules(rules, inputs)),

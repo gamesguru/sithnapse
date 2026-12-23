@@ -491,9 +491,15 @@ async def _resolve_conflicted_set_with_rust(
     unavailable or raises. The fallback is logged at error level so a genuine
     Rust/Python divergence is not silently masked.
     """
-    if room_version.state_res in (
-        StateResolutionVersions.V2,
-        StateResolutionVersions.V2_1,
+    # Rezzy does not implement MSC3757's state key ownership rule, and would reject
+    # state events that the rule allows.
+    if (
+        room_version.state_res
+        in (
+            StateResolutionVersions.V2,
+            StateResolutionVersions.V2_1,
+        )
+        and not room_version.msc3757_enabled
     ):
         try:
             import synapse.synapse_rust.state_res as rust_res
@@ -511,8 +517,8 @@ async def _resolve_conflicted_set_with_rust(
                 list(full_conflicted_set),
                 event_map,
                 # Pass the actual room version so rezzy can select V2.2 for
-                # MSC4242 state-DAG rooms. `state_res_version` is the fallback
-                # for room versions rezzy does not recognise.
+                # MSC4242 state-DAG rooms. It raises for room versions it does
+                # not recognise.
                 room_version=room_version.identifier,
                 state_res_version=room_version.state_res,
             )
