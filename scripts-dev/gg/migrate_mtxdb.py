@@ -49,13 +49,19 @@ Auth: `export --auth-check --old-mtxdb <cli>` records a per-room baseline.
 difference unless `--accept-auth-diff` explicitly acknowledges the review.
 
 Index acceleration is not cleaned up: the target build rejects the old
-`MTXI0001` checkpoint and rebuilds it from the packs.  The rehearsal checks
-that rejection and rebuild.
+`MTXI0001` checkpoint and rebuilds it from the packs.  Before any read-only
+target probe, `apply` runs a ledgered writable `mtxdb sync -t all` bootstrap
+step so the target checkpoint and shared-WAL coverage are rebuilt first.
 
 State-group export and the older `event_json` dump/restore pair are deliberately
 not part of this migration.  Emergency recovery (`recover_mtxdb.py`) is a
 separate tool.
 """
+
+# This is a single-file, one-shot migration runner with an inline executable
+# safety self-test. Keep the unavoidable module-size exemption here; command
+# complexity exemptions are local to the orchestration functions below.
+# pylint: disable=too-many-lines
 
 from __future__ import annotations
 
@@ -119,7 +125,8 @@ def _manual_gates(state: Mapping[str, Any]) -> list[str]:
     store = state.get("store_path", "<store>")
     mtxdb = state.get("mtxdb") or "mtxdb"
     return [
-        f'enumerate SQL events and run: {mtxdb} room check --auth --dir {store} "<room-id>"',
+        f"enumerate SQL events and run: {mtxdb} room check --auth --dir {store} "
+        '"<room-id>"',
         "compare-room-state on the rooms from the earlier incident, against "
         "the scratch start",
     ]
@@ -374,7 +381,7 @@ print(json.dumps(result))
 
 _BUILD_PROBE = r"""
 import json
-import sys
+import inspect
 
 result = {"synapse_version": None, "synapse_file": None}
 try:
@@ -386,29 +393,30 @@ except BaseException as error:
     print(json.dumps({"ok": False, "error": repr(error)}))
     raise SystemExit(3)
 
-opened = False
 try:
-    open_read_only = getattr(mtxdb_engine, "open_client_read_only", None)
-    if open_read_only is not None:
-        open_read_only(sys.argv[1])
-    else:
-        mtxdb_engine.open_client(sys.argv[1])
-    opened = True
-    try:
-        mtxdb_engine.event_json_get([])
-    except TypeError:
-        build = "old"
-    except BaseException:
-        build = "new"
-    else:
-        build = "new"
-finally:
-    close = getattr(mtxdb_engine, "close_client", None)
-    if opened and close is not None:
-        try:
-            close()
-        except BaseException:
-            pass
+    parameters = tuple(inspect.signature(mtxdb_engine.event_json_get).parameters)
+except BaseException as error:
+    print(
+        json.dumps(
+            {"ok": False, "error": f"cannot inspect event_json_get: {error!r}"}
+        )
+    )
+    raise SystemExit(3)
+
+if parameters == ("namespace", "event_ids"):
+    build = "old"
+elif parameters == ("event_ids",):
+    build = "new"
+else:
+    print(
+        json.dumps(
+            {
+                "ok": False,
+                "error": f"unexpected event_json_get signature: {parameters!r}",
+            }
+        )
+    )
+    raise SystemExit(3)
 print(json.dumps({"ok": True, "build": build, **result}))
 """
 
@@ -467,17 +475,16 @@ def resolve_store(
 
 def detect_build(
     python: str,
-    store: Path,
     *,
     working_dir: Path,
     env: Mapping[str, str] | None = None,
     run: Callable[..., StepResult] = _run_process,
 ) -> BuildInfo:
-    """Classify the interpreter by the FFI arity, as the dump/restore do."""
+    """Classify the interpreter by the FFI arity, without opening a store."""
     with tempfile.TemporaryDirectory(prefix="migrate-mtxdb-build-") as raw:
         root = Path(raw)
         result = run(
-            (python, "-c", _BUILD_PROBE, str(store)),
+            (python, "-c", _BUILD_PROBE),
             cwd=working_dir,
             env=env,
             stdout_path=root / "stdout",
@@ -642,7 +649,8 @@ def _ancestor_pids(pid: int | None = None) -> set[int]:
             break
         # The second field is `(comm)`, which may contain spaces; parse after
         # the last `)` so the ppid field lines up.
-        fields = stat[stat.rfind(")") + 2 :].split()
+        _idx = stat.rfind(")") + 2
+        fields = stat[_idx].split()
         if len(fields) < 2:
             break
         current = int(fields[1])
@@ -769,6 +777,7 @@ def _validate_export(path: Path, store: Path) -> ExportInfo:
     )
 
 
+# pylint: disable=too-many-arguments
 def _new_state(
     *,
     store: Path,
@@ -803,6 +812,10 @@ def _new_state(
     }
 
 
+# Dependencies are injectable so the sequencing safety checks are testable
+# without live Synapse or SQL services.
+# pylint: disable=too-many-arguments,too-many-locals
+# pylint: disable=too-many-branches,too-many-statements
 def command_export(
     args: argparse.Namespace,
     *,
@@ -813,6 +826,7 @@ def command_export(
     sql_clients: Callable[[Mapping[str, Any]], None] = assert_no_sql_clients,
     run: Callable[..., StepResult] = _run_process,
 ) -> int:
+    """Export phase: verify the stopped old store and write the run state."""
     old_config = Path(args.old_config).resolve()
     new_config = Path(args.new_config).resolve()
     working_dir = Path(args.working_dir).resolve()
@@ -856,7 +870,7 @@ def command_export(
     sql_clients(new)
     backups = inspect_backups(Path(args.store_backup), Path(args.sql_backup), store)
 
-    old_build = detect(old_python, store, working_dir=working_dir, env=env, run=run)
+    old_build = detect(old_python, working_dir=working_dir, env=env, run=run)
     if old_build.build != "old":
         raise MigrationError(
             f"{old_python} exposes the new FFI; run export with the deployed "
@@ -1034,6 +1048,31 @@ def _edge_source(edge_backend: str | None) -> str:
     return "event-json"
 
 
+BOOTSTRAP_STEP = "bootstrap-checkpoint"
+
+
+def _bootstrap_step(store: Path, mtxdb: str) -> Step:
+    """The first writable open of a deployed store with the target mtxdb.
+
+    A store written by the deployed build carries an `MTXI0001` index
+    checkpoint beside a reclaimed shared WAL.  The target build cannot read
+    that checkpoint, and a read-only open cannot rebuild it, so every
+    read-only probe (the restore preflight or `room check --auth`) fails with
+    "read-committed reload failed" until one writable open
+    rewrites the checkpoint to `MTXI0002` and reclaims the WAL.  This must run
+    before the first read-only probe, with `--mtxdb` set to the target build's
+    CLI, and only after the store backup is verified.
+    """
+    binary = str(Path(mtxdb).resolve()) if Path(mtxdb).exists() else mtxdb
+    return Step(
+        BOOTSTRAP_STEP,
+        (binary, "--dir", str(store), "sync", "-t", "all"),
+        "rewrite the deployed MTXI0001 checkpoint with a writable open of the "
+        "target mtxdb, before any read-only probe",
+        "checkpoint-bootstrap",
+    )
+
+
 def _apply_steps(state: Mapping[str, Any], args: argparse.Namespace) -> list[Step]:
     new = str(state["new_python"])
     new_config = str(state["new_config"])
@@ -1162,9 +1201,11 @@ def _apply_steps(state: Mapping[str, Any], args: argparse.Namespace) -> list[Ste
                     new,
                     new_config,
                     str(state["store_path"]),
-                    str(Path(args.mtxdb).resolve())
-                    if Path(args.mtxdb).exists()
-                    else args.mtxdb,
+                    (
+                        str(Path(args.mtxdb).resolve())
+                        if Path(args.mtxdb).exists()
+                        else args.mtxdb
+                    ),
                 ),
                 "compare mtxdb room auth counts with the export baseline",
                 "auth-check",
@@ -1179,6 +1220,35 @@ def _check_exit(step: Step, result: StepResult) -> dict[str, Any]:
             f"{step.name} failed with {result.returncode}: {result.stderr[-2000:]}"
         )
     return {}
+
+
+def _check_checkpoint_bootstrap(step: Step, result: StepResult) -> dict[str, Any]:
+    """Require the target CLI to have rewritten every persisted checkpoint."""
+    _check_exit(step, result)
+    try:
+        store = Path(step.argv[step.argv.index("--dir") + 1])
+    except (ValueError, IndexError) as error:
+        raise MigrationError(f"{step.name} has no --dir store argument") from error
+
+    checkpoints = [
+        pool / "index.checkpoint"
+        for pool in _pool_dirs(store)
+        if (pool / "index.checkpoint").is_file()
+    ]
+    if not checkpoints:
+        raise MigrationError(f"{step.name} left no index checkpoints in {store}")
+    wrong = []
+    for path in checkpoints:
+        magic = path.read_bytes()[:8]
+        if magic != b"MTXI0002":
+            wrong.append((path, magic))
+    if wrong:
+        path, magic = wrong[0]
+        raise MigrationError(
+            f"{step.name} did not rewrite {path} to MTXI0002 "
+            f"(found {magic!r}); pass the target build's mtxdb CLI with --mtxdb"
+        )
+    return {"checkpoints": len(checkpoints), "magic": "MTXI0002"}
 
 
 def _check_auth(step: Step, result: StepResult) -> dict[str, Any]:
@@ -1242,6 +1312,7 @@ def _check_edges_verify(step: Step, result: StepResult) -> dict[str, Any]:
 
 CHECKS: dict[str, Callable[[Step, StepResult], dict[str, Any]]] = {
     "exit": _check_exit,
+    "checkpoint-bootstrap": _check_checkpoint_bootstrap,
     "auth": _check_auth,
     "status": _check_status,
     "schema": _check_edges_preflight,
@@ -1264,6 +1335,7 @@ def _parse_auth_counts(text: str) -> dict[str, int]:
     return counts
 
 
+# pylint: disable=too-many-arguments
 def _capture_auth_counts(
     python: str,
     config: Path,
@@ -1310,6 +1382,10 @@ def _compare_auth_counts(
     return {"captured_at": _now(), "differences": differences}
 
 
+# Dependencies are injectable so interruptions and resume behavior can be
+# tested without touching a real store or SQL database.
+# pylint: disable=too-many-arguments,too-many-locals
+# pylint: disable=too-many-branches,too-many-statements
 def command_apply(
     args: argparse.Namespace,
     *,
@@ -1320,6 +1396,7 @@ def command_apply(
     run: Callable[..., StepResult] = _run_process,
     resolve: Callable[..., dict[str, Any]] = resolve_store,
 ) -> int:
+    """Apply phase: bootstrap, restore, schema upgrade and edge rebuild."""
     run_dir = Path(args.run_dir).resolve()
     state_path = run_dir / STATE_FILE
     if not state_path.is_file():
@@ -1381,11 +1458,40 @@ def command_apply(
         assert_live_data_untouched(new, live)
     backups = inspect_backups(Path(args.store_backup), Path(args.sql_backup), store)
 
-    build = detect(new_python, store, working_dir=working_dir, env=env, run=run)
+    bootstrap = _bootstrap_step(store, args.mtxdb)
+    bootstrap_record = state.get("steps", {}).get(BOOTSTRAP_STEP)
+    bootstrapped = isinstance(bootstrap_record, dict) and bool(
+        bootstrap_record.get("done")
+    )
+    if args.apply and not bootstrapped:
+        # Writable open first: the restore preflight opens read-only and cannot
+        # rewrite the deployed checkpoint or recover its reclaimed WAL prefix.
+        state["phase"] = "applying"
+        state["backups"] = backups
+        state["mtxdb"] = args.mtxdb
+        _save_state(state_path, state)
+        result = run(
+            bootstrap.argv,
+            cwd=working_dir,
+            env=env,
+            stdout_path=run_dir / f"{bootstrap.name}.stdout",
+            stderr_path=run_dir / f"{bootstrap.name}.stderr",
+        )
+        detail = CHECKS[bootstrap.check](bootstrap, result)
+        state.setdefault("steps", {})[BOOTSTRAP_STEP] = {
+            "done": True,
+            "finished_at": _now(),
+            "detail": detail,
+        }
+        _save_state(state_path, state)
+        print(f"done {BOOTSTRAP_STEP}")
+        bootstrapped = True
+
+    build = detect(new_python, working_dir=working_dir, env=env, run=run)
     if build.build != "new":
         raise MigrationError(
-            f"{new_python} still exposes the old FFI; install the target build "
-            "before apply"
+            f"{new_python} still exposes the old FFI; install the target "
+            "build before apply"
         )
     state["new_build"] = build.__dict__
     state["backups"] = backups
@@ -1394,6 +1500,10 @@ def command_apply(
     steps = _apply_steps(state, args)
     if not args.apply:
         done = state.get("steps", {})
+        # The bootstrap remains first in the plan; build detection inspects
+        # the FFI signature without opening the store.
+        if not bootstrapped:
+            steps = [bootstrap, *steps]
         _print_plan(
             "apply",
             steps,
@@ -1425,9 +1535,11 @@ def command_apply(
                 new_python,
                 Path(state["new_config"]),
                 store,
-                str(Path(args.mtxdb).resolve())
-                if Path(args.mtxdb).exists()
-                else args.mtxdb,
+                (
+                    str(Path(args.mtxdb).resolve())
+                    if Path(args.mtxdb).exists()
+                    else args.mtxdb
+                ),
                 env=env,
                 run=run,
                 run_dir=run_dir,
@@ -1534,6 +1646,7 @@ def _print_plan(command: str, steps: Sequence[Step], *, extra: Sequence[str]) ->
 
 
 def command_status(args: argparse.Namespace) -> int:
+    """Print the recorded step state of a run directory."""
     run_dir = Path(args.run_dir).resolve()
     state_path = run_dir / STATE_FILE
     if not state_path.is_file():
@@ -1585,6 +1698,9 @@ def _write_test_dump(path: Path, store: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+# Keep the executable migration scenario together so its order and resume
+# assertions can be reviewed in one place.
+# pylint: disable=too-many-locals,too-many-branches,too-many-statements
 def _self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="migrate-mtxdb-selftest-") as raw:
         root = Path(raw)
@@ -1880,13 +1996,17 @@ def _self_test() -> int:
         )
 
         def new_detect(*_args: Any, **_kwargs: Any) -> BuildInfo:
+            recorded = _load_json(run_dir / STATE_FILE)
+            assert recorded.get("steps", {}).get(BOOTSTRAP_STEP, {}).get("done")
             return BuildInfo("new", "test", "/test/new")
 
-        # The planned order includes an explicit schema step and no cleanup.
+        # The planned order upgrades the index before restore's read-only
+        # preflight, then applies the schema before auth-edge ownership.
         planned_state = dict(state)
         planned_state["new_python"] = "python3"
         planned = _apply_steps(planned_state, apply_args)
         names = [step.name for step in planned]
+        assert names[0] == "restore-new", names
         assert "schema-upgrade" in names, names
         assert not any("quarantine" in name for name in names), names
         assert names.index("schema-upgrade") < names.index("auth-edges")
@@ -1898,6 +2018,12 @@ def _self_test() -> int:
             joined = " ".join(argv)
             if "-c" in argv:
                 return StepResult(0, json.dumps(["!r:x"]), "", tuple(argv))
+            if "sync" in argv and "-t" in argv:
+                calls.append(BOOTSTRAP_STEP)
+                (store / "mtpl-state" / "index.checkpoint").write_bytes(
+                    b"MTXI0002" + bytes(96)
+                )
+                return StepResult(0, "", "", tuple(argv))
             if argv[0] == "mtxdb":
                 return StepResult(
                     0, "edge mismatches: 0\nshort ids: 7\n", "", tuple(argv)
@@ -1967,6 +2093,30 @@ def _self_test() -> int:
         interrupted = _load_json(run_dir / STATE_FILE)
         assert interrupted["phase"] == "applying"
         assert interrupted["steps"]["edges-preflight"]["done"]
+        # The writable bootstrap runs first, before build detection or any
+        # other read-only probe, and is recorded so a resume skips it.
+        assert calls[0] == BOOTSTRAP_STEP, calls
+        assert calls.count(BOOTSTRAP_STEP) == 1, calls
+        assert interrupted["steps"][BOOTSTRAP_STEP]["done"]
+        assert "sync" in _bootstrap_step(Path("/s"), "mtxdb").argv
+        bootstrap_step = _bootstrap_step(store, "mtxdb")
+        checkpoint = store / "mtpl-state" / "index.checkpoint"
+        good_checkpoint = checkpoint.read_bytes()
+        assert good_checkpoint[:8] == b"MTXI0002"
+        _check_checkpoint_bootstrap(
+            bootstrap_step, StepResult(0, "", "", bootstrap_step.argv)
+        )
+        checkpoint.write_bytes(b"MTXI0001" + good_checkpoint[8:])
+        try:
+            _check_checkpoint_bootstrap(
+                bootstrap_step, StepResult(0, "", "", bootstrap_step.argv)
+            )
+        except MigrationError:
+            pass
+        else:
+            raise AssertionError("an unwritten MTXI0001 checkpoint must fail")
+        finally:
+            checkpoint.write_bytes(good_checkpoint)
         assert "edges-write" not in interrupted["steps"]
 
         # Resume skips completed steps and never re-exports.
@@ -2150,8 +2300,9 @@ def _common_export_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--apply", action="store_true")
 
 
-def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def build_parser() -> argparse.ArgumentParser:
+    """Build the command-line parser."""
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n", maxsplit=1)[0])
     sub = ap.add_subparsers(dest="command", required=True)
 
     export = sub.add_parser("export", help="phase 1, with the deployed old build")
@@ -2180,7 +2331,8 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    """Entry point."""
+    args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))
     except MigrationError as error:
