@@ -35,6 +35,9 @@ class FetchKeyResult:
     # validity windows. A key ID collision must not make earlier bodies
     # impossible to use for historical event signatures.
     alternate_keys: tuple[tuple[VerifyKey, int], ...] = ()
+    # The bodies above (as raw bytes) whose window is a retirement bound
+    # (`expired_ts`) rather than the `valid_until_ts` of an active listing.
+    retired_bodies: frozenset[bytes] = frozenset()
 
     def candidates(self) -> tuple[tuple[VerifyKey, int], ...]:
         return ((self.verify_key, self.valid_until_ts), *self.alternate_keys)
@@ -45,26 +48,32 @@ def merge_fetch_key_results(
 ) -> FetchKeyResult:
     """Combine observed bodies without changing which body is authoritative.
 
-    `primary`'s verify key stays the binding (First Seen Wins); other bodies
-    observed for the same key ID become `alternate_keys`, with the longest
-    validity seen for each body. Only the primary body's validity window is
-    widened. Alternates are ordered by body bytes so the result is stable.
+    `primary`'s verify key stays the binding; other bodies observed for the same
+    key ID become `alternate_keys`. Each body gets the longest window seen for
+    it, except that a retirement bound always replaces an active window: a stale
+    active listing must not extend a retired key. Alternates are ordered by body
+    bytes so the result is stable.
     """
     primary_body = primary.verify_key.encode()
-    primary_validity = primary.valid_until_ts
-    alternates: dict[bytes, tuple[VerifyKey, int]] = {}
+    # body -> (key, window, whether the window is a retirement bound)
+    merged: dict[bytes, tuple[VerifyKey, int, bool]] = {}
     for result in (primary, *others):
         for key, valid_until_ts in result.candidates():
             body = key.encode()
-            if body == primary_body:
-                primary_validity = max(primary_validity, valid_until_ts)
-                continue
-            previous = alternates.get(body)
-            if previous is None or valid_until_ts > previous[1]:
-                alternates[body] = (key, valid_until_ts)
+            retired = body in result.retired_bodies
+            previous = merged.get(body)
+            if previous is None or (retired, valid_until_ts) > (
+                previous[2],
+                previous[1],
+            ):
+                merged[body] = (key, valid_until_ts, retired)
 
-    ordered = tuple(alternates[body] for body in sorted(alternates))
-    return FetchKeyResult(primary.verify_key, primary_validity, ordered)
+    return FetchKeyResult(
+        primary.verify_key,
+        merged[primary_body][1],
+        tuple(merged[body][:2] for body in sorted(merged) if body != primary_body),
+        frozenset(body for body, (_, _, retired) in merged.items() if retired),
+    )
 
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)

@@ -213,6 +213,10 @@ Changes in SCHEMA_VERSION = 97
     - Index `server_keys_json.response_id` for blob reference checks.
     - Remove the retired SQL event-edge backend marker and any queued
       replacement-index update. Event adjacency is stored in the CSR.
+    - Retain the signed response blob per distinct server-signing key body,
+      and track event-backed/retired state for MSC4499 key retention and
+      historical notary queries. Track when a body was last listed as active,
+      and whether directly, to choose the live key for request authentication.
 """
 
 
@@ -222,7 +226,8 @@ SCHEMA_COMPAT_VERSION = (
     # a user localpart, the embedded forward-edge publication bridge is
     # present, SQL chain-cover tables have been dropped, and signed
     # server-key responses are stored once in `server_key_response_blobs`
-    # rather than inline in every per-key row.
+    # rather than inline in every per-key row, and per-body responses/event
+    # backing/retired state are available for MSC4499 retention and history.
     97
 )
 """Limit on how far the synapse codebase can be rolled back without breaking db compat

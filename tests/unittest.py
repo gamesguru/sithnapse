@@ -1492,11 +1492,12 @@ class FederatingHomeserverTestCase(HomeserverTestCase):
                     ),
                 },
                 response_json={
+                    "valid_until_ts": clock.time_msec() + 10000,
                     "verify_keys": {
                         verify_key_id: {
                             "key": signedjson.key.encode_verify_key_base64(verify_key)
                         }
-                    }
+                    },
                 },
             )
         )

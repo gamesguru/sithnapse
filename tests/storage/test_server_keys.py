@@ -14,6 +14,7 @@
 """Storage behaviour for cached server-key responses."""
 
 import hashlib
+from unittest.mock import patch
 
 from canonicaljson import encode_canonical_json
 from signedjson.key import (
@@ -295,6 +296,110 @@ class ServerKeyResponseStorageTestCase(HomeserverTestCase):
             self.store.db_pool.runInteraction("retained_bodies", _retained)
         )
         self.assertEqual(retained, {retired_id})
+
+    def test_event_backed_keys_do_not_count_towards_retired_key_limit(self) -> None:
+        now = self.clock.time_msec()
+        server_name = "remote.example"
+        event_key = generate_signing_key("event-backed")
+        event_key_id, _ = self._store_response(
+            server_name, server_name, event_key, now - 10, now
+        )
+        self.get_success(
+            self.store.mark_server_key_event_backed(
+                server_name, event_key_id, get_verify_key(event_key)
+            )
+        )
+
+        with patch("synapse.storage.databases.main.keys.MAX_RETIRED_SERVER_KEYS", 2):
+            for seed in ("retired-a", "retired-b"):
+                retired_key = generate_signing_key(seed)
+                verify_key = get_verify_key(retired_key)
+                key_id = f"{verify_key.alg}:{verify_key.version}"
+                response = {
+                    "server_name": server_name,
+                    "valid_until_ts": now - 1,
+                    "verify_keys": {},
+                    "old_verify_keys": {
+                        key_id: {
+                            "key": encode_verify_key_base64(verify_key),
+                            "expired_ts": now - 1,
+                        }
+                    },
+                }
+                self.get_success(
+                    self.store.store_server_keys_response(
+                        server_name,
+                        server_name,
+                        now + 1,
+                        {key_id: FetchKeyResult(verify_key, now - 1)},
+                        response,
+                    )
+                )
+
+        retained = self.get_success(
+            self.store.db_pool.simple_select_onecol(
+                "server_signature_keys",
+                keyvalues={"server_name": server_name},
+                retcol="key_id",
+                desc="list_retained_server_keys",
+            )
+        )
+        self.assertIn(event_key_id, retained)
+        self.assertEqual(len(retained), 3)
+
+    def test_seen_retirement_cannot_be_cleared_by_active_response(self) -> None:
+        now = self.clock.time_msec()
+        server_name = "remote.example"
+        signing_key = generate_signing_key("retirement")
+        verify_key = get_verify_key(signing_key)
+        key_id = f"{verify_key.alg}:{verify_key.version}"
+
+        retired_response = {
+            "server_name": server_name,
+            "valid_until_ts": now + 1000,
+            "verify_keys": {},
+            "old_verify_keys": {
+                key_id: {
+                    "key": encode_verify_key_base64(verify_key),
+                    "expired_ts": now + 1000,
+                }
+            },
+        }
+        self.get_success(
+            self.store.store_server_keys_response(
+                server_name,
+                server_name,
+                now,
+                {key_id: FetchKeyResult(verify_key, now + 1000)},
+                retired_response,
+            )
+        )
+        active_response = {
+            "server_name": server_name,
+            "valid_until_ts": now + 2000,
+            "verify_keys": {key_id: {"key": encode_verify_key_base64(verify_key)}},
+            "old_verify_keys": {},
+        }
+        self.get_success(
+            self.store.store_server_keys_response(
+                server_name,
+                server_name,
+                now + 1,
+                {key_id: FetchKeyResult(verify_key, now + 2000)},
+                active_response,
+            )
+        )
+
+        retired_row = self.get_success(
+            self.store.db_pool.simple_select_one(
+                "server_signature_keys",
+                keyvalues={"server_name": server_name, "key_id": key_id},
+                retcols=("retired", "ts_valid_until_ms"),
+                desc="check_retired_server_key",
+            )
+        )
+        self.assertTrue(retired_row[0])
+        self.assertEqual(retired_row[1], now + 1000)
 
     def test_colliding_body_is_retained_but_not_authoritative(self) -> None:
         """MSC4499 §11: a second body for one key ID is kept as an alternate,

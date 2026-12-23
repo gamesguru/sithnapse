@@ -26,8 +26,10 @@ import logging
 import time
 from typing import TYPE_CHECKING, Iterable, Mapping, cast
 
+import attr
 from canonicaljson import encode_canonical_json
 from signedjson.key import decode_verify_key_bytes
+from signedjson.types import VerifyKey
 from unpaddedbase64 import decode_base64
 
 from synapse.storage.database import (
@@ -76,6 +78,33 @@ MAX_KEY_BODIES = 200_000
 # admitted: its asserted window cannot be distinguished from a fresh one.
 MAX_KEY_RETENTION_SKEW_MS = 5 * 60 * 1000
 
+# MSC4499: a cached key response must not be relied on for longer than this after
+# it was fetched, whatever `valid_until_ts` it claims.
+MAX_KEY_RESPONSE_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000
+
+
+@attr.s(slots=True, frozen=True, auto_attribs=True)
+class ActiveKeyListing:
+    """A retained key body which its server has listed in `verify_keys`."""
+
+    key_id: str
+    key_hash: str
+    verify_key: VerifyKey
+    active_until_ms: int  # greatest (capped) `valid_until_ts` of such a listing
+    direct_ts_ms: int | None  # last such listing fetched from the server itself
+    expired_ts_ms: int | None  # greatest `expired_ts`, if it was also retired
+
+
+def _key_result_from_row(
+    key_id: str, key_bytes: bytes | memoryview, window: int | None, retired: bool
+) -> FetchKeyResult:
+    verify_key = decode_verify_key_bytes(key_id, bytes(key_bytes))
+    return FetchKeyResult(
+        verify_key=verify_key,
+        valid_until_ts=window or 0,
+        retired_bodies=frozenset((verify_key.encode(),)) if retired else frozenset(),
+    )
+
 
 class KeyBackgroundUpdateStore(CacheInvalidationWorkerStore):
     """Background updates for the key stores.
@@ -120,58 +149,54 @@ class KeyStore(KeyBackgroundUpdateStore):
     ) -> dict[str, FetchKeyResult]:
         """Stores the keys for the given server that we got from `from_server`.
 
-        The legacy signature-key row keeps the MSC4499 preferred binding, while
-        `server_signature_key_candidates` retains a bounded set of distinct,
-        validated key bodies for historical event signature checks.
-
-        Retain at most 3,000 retired keys per server. Evict keys never seen
-        active before those that were, then unknown or earliest expiry first.
-        Retired means expiry is absent or at most ts_added_ms. Eviction removes
-        stored key responses and invalidates caches. Encoding and storage errors
-        propagate.
-
-        Args:
-            server_name: The owner of the keys
-            from_server: Which server we got the keys from
-            ts_added_ms: When we're adding the keys, in milliseconds since
-                the Unix epoch
-            verify_keys: The decoded keys
-            response_json: The full *signed* response JSON that contains the keys.
-
-        Returns:
-            Map of supplied key IDs to all retained candidate bodies and their
-            validity windows. The map can include retired keys evicted by this
-            call.
+        Retains a bounded set of distinct, validated key bodies for historical
+        event signature checks, together with the origin-signed response that
+        carried each body. The preferred binding is the body with the greatest
+        validity window; ties keep the first-seen body. It only affects ranking:
+        events may use any retained body, and request authentication uses
+        `get_live_server_keys`. Retired keys are bounded per server, not counting
+        bodies which have verified an event.
         """
-
         key_json_bytes = encode_canonical_json(response_json)
+        response_id = hashlib.sha256(key_json_bytes).hexdigest()
         interaction_started = time.perf_counter()
 
         def store_server_keys_response_txn(
             txn: LoggingTransaction,
         ) -> dict[str, FetchKeyResult]:
-            """Resolve key bindings, store signed responses, and evict excess retired keys.
-
-            Schedule cache invalidations and return results for the supplied key IDs,
-            including any retired keys evicted in this transaction.
-            """
             txn_started = time.perf_counter()
             final_keys: dict[str, FetchKeyResult] = dict(verify_keys)
             keys_to_persist: dict[str, FetchKeyResult] = dict(verify_keys)
             per_key_started = time.perf_counter()
 
-            # Preserve every distinct body we have observed, even when the
-            # strict binding table below keeps another body as its preferred
-            # value. The response itself was validated by BaseV2KeyFetcher.
             old_key_ids = set(response_json.get("old_verify_keys", {}))
             active_key_ids = set(response_json.get("verify_keys", {}))
             document_valid_until = response_json.get("valid_until_ts")
             retained_any = False
+            blob_inserted = False
+            orphan_response_ids: set[str] = set()
+            # key_id -> (window, retired) for the supplied body, after merging
+            # with what was already retained for it.
+            merged_windows: dict[str, tuple[int, bool]] = {}
+
+            def ensure_blob() -> None:
+                nonlocal blob_inserted
+                if blob_inserted:
+                    return
+                txn.execute(
+                    """
+                    INSERT INTO server_key_response_blobs (response_id, key_json)
+                    VALUES (?, ?)
+                    ON CONFLICT (response_id) DO UPDATE
+                    SET key_json = EXCLUDED.key_json
+                    """,
+                    (response_id, db_binary_type(key_json_bytes)),
+                )
+                blob_inserted = True
+
             for key_id, fetch_result in verify_keys.items():
-                # MSC4499 §11 admission: a retired body is published evidence;
-                # an active body is admitted only while its document is still
-                # unexpired, so a replayed expired payload cannot be retained.
-                if key_id not in old_key_ids:
+                is_old = key_id in old_key_ids
+                if not is_old:
                     if key_id not in active_key_ids:
                         continue
                     if (
@@ -181,15 +206,40 @@ class KeyStore(KeyBackgroundUpdateStore):
                     ):
                         continue
                 retained_any = True
+                ensure_blob()
                 key_bytes = fetch_result.verify_key.encode()
                 key_hash = hashlib.sha256(key_bytes).hexdigest()
-                active_now = fetch_result.valid_until_ts > ts_added_ms
+                active_now = (not is_old) and fetch_result.valid_until_ts > ts_added_ms
+                # A body can be listed in both maps, so this is separate from
+                # `is_old`.
+                active_until = None
+                if key_id in active_key_ids and isinstance(document_valid_until, int):
+                    active_until = min(
+                        document_valid_until, ts_added_ms + MAX_KEY_RESPONSE_LIFETIME_MS
+                    )
+
+                txn.execute(
+                    """
+                    SELECT response_id FROM server_signature_key_candidates
+                    WHERE server_name = ? AND key_id = ? AND key_hash = ?
+                    """,
+                    (server_name, key_id, key_hash),
+                )
+                existing_candidate = txn.fetchone()
+                if (
+                    existing_candidate is not None
+                    and existing_candidate[0] is not None
+                    and existing_candidate[0] != response_id
+                ):
+                    orphan_response_ids.add(existing_candidate[0])
+
                 txn.execute(
                     """
                     INSERT INTO server_signature_key_candidates
                         (server_name, key_id, key_hash, from_server, ts_added_ms,
-                         verify_key, ts_valid_until_ms, seen_active)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                         verify_key, ts_valid_until_ms, seen_active, response_id,
+                         event_backed, retired, active_until_ms, direct_ts_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (server_name, key_id, key_hash) DO UPDATE SET
                         ts_added_ms = CASE
                             WHEN server_signature_key_candidates.ts_added_ms
@@ -197,15 +247,58 @@ class KeyStore(KeyBackgroundUpdateStore):
                             THEN server_signature_key_candidates.ts_added_ms
                             ELSE EXCLUDED.ts_added_ms
                         END,
+                        -- Retirement is sticky: a retired body keeps its
+                        -- greatest `expired_ts` even if it is listed as active
+                        -- again. Otherwise the greatest window wins.
                         ts_valid_until_ms = CASE
+                            WHEN server_signature_key_candidates.retired
+                                AND NOT EXCLUDED.retired
+                            THEN server_signature_key_candidates.ts_valid_until_ms
+                            WHEN EXCLUDED.retired
+                                AND NOT server_signature_key_candidates.retired
+                            THEN EXCLUDED.ts_valid_until_ms
                             WHEN server_signature_key_candidates.ts_valid_until_ms
                                 > EXCLUDED.ts_valid_until_ms
                             THEN server_signature_key_candidates.ts_valid_until_ms
                             ELSE EXCLUDED.ts_valid_until_ms
                         END,
+                        response_id = CASE
+                            WHEN server_signature_key_candidates.retired
+                                AND NOT EXCLUDED.retired
+                            THEN server_signature_key_candidates.response_id
+                            WHEN EXCLUDED.retired
+                                AND NOT server_signature_key_candidates.retired
+                            THEN EXCLUDED.response_id
+                            WHEN server_signature_key_candidates.ts_valid_until_ms
+                                > EXCLUDED.ts_valid_until_ms
+                            THEN server_signature_key_candidates.response_id
+                            ELSE EXCLUDED.response_id
+                        END,
+                        active_until_ms = CASE
+                            WHEN server_signature_key_candidates.active_until_ms IS NULL
+                                OR EXCLUDED.active_until_ms
+                                    > server_signature_key_candidates.active_until_ms
+                            THEN EXCLUDED.active_until_ms
+                            ELSE server_signature_key_candidates.active_until_ms
+                        END,
+                        direct_ts_ms = CASE
+                            WHEN server_signature_key_candidates.direct_ts_ms IS NULL
+                                OR EXCLUDED.direct_ts_ms
+                                    > server_signature_key_candidates.direct_ts_ms
+                            THEN EXCLUDED.direct_ts_ms
+                            ELSE server_signature_key_candidates.direct_ts_ms
+                        END,
                         seen_active = (
                             server_signature_key_candidates.seen_active
                             OR EXCLUDED.seen_active
+                        ),
+                        event_backed = (
+                            server_signature_key_candidates.event_backed
+                            OR EXCLUDED.event_backed
+                        ),
+                        retired = (
+                            server_signature_key_candidates.retired
+                            OR EXCLUDED.retired
                         )
                     """,
                     (
@@ -217,67 +310,74 @@ class KeyStore(KeyBackgroundUpdateStore):
                         db_binary_type(key_bytes),
                         fetch_result.valid_until_ts,
                         active_now,
+                        response_id,
+                        False,
+                        is_old,
+                        active_until,
+                        ts_added_ms
+                        if active_until is not None and from_server == server_name
+                        else None,
                     ),
                 )
 
+                # Read back the merged window: this body may already be retired.
                 txn.execute(
                     """
-                    SELECT key_hash FROM server_signature_key_candidates
-                    WHERE server_name = ? AND key_id = ?
+                    SELECT ts_valid_until_ms, retired
+                    FROM server_signature_key_candidates
+                    WHERE server_name = ? AND key_id = ? AND key_hash = ?
+                    """,
+                    (server_name, key_id, key_hash),
+                )
+                merged_row = txn.fetchone()
+                assert merged_row is not None
+                merged_windows[key_id] = (merged_row[0], bool(merged_row[1]))
+
+                txn.execute(
+                    """
+                    SELECT key_hash, response_id FROM server_signature_key_candidates
+                    WHERE server_name = ? AND key_id = ? AND event_backed = ?
                     ORDER BY seen_active DESC, ts_added_ms DESC, key_hash ASC
                     """,
-                    (server_name, key_id),
+                    (server_name, key_id, False),
                 )
-                excess_candidates = [
-                    row[0] for row in txn.fetchall()[MAX_KEY_BODIES_PER_ID:]
-                ]
+                rows = txn.fetchall()
+                excess_candidates = rows[MAX_KEY_BODIES_PER_ID:]
                 if excess_candidates:
-                    placeholders = ", ".join("?" for _ in excess_candidates)
+                    for _, old_resp in excess_candidates:
+                        if old_resp:
+                            orphan_response_ids.add(old_resp)
+                    excess_hashes = [row[0] for row in excess_candidates]
+                    placeholders = ", ".join("?" for _ in excess_hashes)
                     txn.execute(
                         f"DELETE FROM server_signature_key_candidates "
                         f"WHERE server_name = ? AND key_id = ? "
                         f"AND key_hash IN ({placeholders})",
-                        (server_name, key_id, *excess_candidates),
+                        (server_name, key_id, *excess_hashes),
                     )
 
             if retained_any:
-                self._prune_key_candidates_txn(txn, server_name)
+                orphan_response_ids.update(
+                    self._prune_key_candidates_txn(txn, server_name)
+                )
 
-            # ----------------------------------------------------------------
-            # MSC4499 conflict resolution: insert-and-reload.
-            #
-            # Instead of a blind ON CONFLICT DO UPDATE SET (which overwrites
-            # all columns including from_server on every collision), we:
-            #
-            #   1. INSERT ... ON CONFLICT DO NOTHING  -- first committer wins
-            #   2. SELECT the actual row from the DB   -- see committed state
-            #   3. Compare stored key body vs candidate and act accordingly
-            #
-            # This addresses two bugs:
-            #
-            # Issue 1 (concurrent race): Two transactions can both read "no
-            # row" and both try to upsert. The first to commit wins via
-            # ON CONFLICT DO NOTHING; the second re-reads the committed row
-            # and applies collision logic against it, so both callers return
-            # the same authoritative key body.
-            #
-            # Issue 2 (provenance downgrade): When the key body is identical
-            # (a notary refresh), the original from_server is preserved
-            # rather than being overwritten with the notary's identity.
-            # ----------------------------------------------------------------
-
+            # Resolve the live binding in `server_signature_keys`. Bodies with a
+            # strictly greater validity window are promoted; ties keep the
+            # earlier binding (First Seen Wins).
             for key_id in list(keys_to_persist.keys()):
                 fetch_result = keys_to_persist[key_id]
-                # Active (not yet retired) when fetched; see the eviction below.
-                active_now = fetch_result.valid_until_ts > ts_added_ms
+                window, is_old = merged_windows.get(
+                    key_id, (fetch_result.valid_until_ts, key_id in old_key_ids)
+                )
+                active_now = (not is_old) and window > ts_added_ms
 
-                # Step 1: INSERT ... ON CONFLICT DO NOTHING.
                 txn.execute(
                     """
                     INSERT INTO server_signature_keys
                         (server_name, key_id, from_server, ts_added_ms,
-                         verify_key, ts_valid_until_ms, seen_active)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                         verify_key, ts_valid_until_ms, seen_active, retired,
+                         event_backed)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (server_name, key_id) DO NOTHING
                     """,
                     (
@@ -286,116 +386,120 @@ class KeyStore(KeyBackgroundUpdateStore):
                         from_server,
                         ts_added_ms,
                         db_binary_type(fetch_result.verify_key.encode()),
-                        fetch_result.valid_until_ts,
+                        window,
                         active_now,
+                        is_old,
+                        False,
                     ),
                 )
 
-                # Step 2: Re-read the authoritative row.
                 txn.execute(
                     """
-                    SELECT verify_key, ts_valid_until_ms, from_server, seen_active
+                    SELECT verify_key, ts_valid_until_ms, from_server, seen_active,
+                        retired, event_backed
                     FROM server_signature_keys
                     WHERE server_name = ? AND key_id = ?
                     """,
                     (server_name, key_id),
                 )
                 row = cast(
-                    tuple[bytes | memoryview, int | None, str, bool], txn.fetchone()
+                    tuple[bytes | memoryview, int | None, str, bool, bool, bool],
+                    txn.fetchone(),
                 )
                 assert row is not None
-                stored_key_raw, stored_ts, stored_from_server, stored_seen_active = row
+                (
+                    stored_key_raw,
+                    stored_ts,
+                    stored_from_server,
+                    stored_seen_active,
+                    stored_retired,
+                    stored_event_backed,
+                ) = row
+                stored_ts = stored_ts if stored_ts is not None else 0
+                stored_retired = bool(stored_retired)
                 seen_active = bool(stored_seen_active) or active_now
                 stored_key_bytes = bytes(stored_key_raw)
+                candidate_bytes = fetch_result.verify_key.encode()
 
-                # Step 3: Compare stored key body against candidate.
-                if stored_key_bytes == fetch_result.verify_key.encode():
-                    # Same key body (refresh) -- preserve original from_server.
-                    stored_ts = stored_ts if stored_ts is not None else 0
-                    if stored_ts < fetch_result.valid_until_ts:
+                if stored_key_bytes == candidate_bytes:
+                    if is_old == stored_retired:
+                        new_ts = max(stored_ts, window)
+                    else:
+                        # A retirement bound replaces an active window, never
+                        # the other way round.
+                        new_ts = window if is_old else stored_ts
+                    new_retired = is_old or stored_retired
+
+                    if (
+                        new_ts != stored_ts
+                        or new_retired != stored_retired
+                        or (seen_active and not stored_seen_active)
+                    ):
                         txn.execute(
                             """
                             UPDATE server_signature_keys
-                            SET ts_valid_until_ms = ?, ts_added_ms = ?, seen_active = ?
+                            SET ts_valid_until_ms = ?, ts_added_ms = ?,
+                                seen_active = ?, retired = ?
                             WHERE server_name = ? AND key_id = ?
                             """,
                             (
-                                fetch_result.valid_until_ts,
+                                new_ts,
                                 ts_added_ms,
                                 seen_active,
+                                new_retired,
                                 server_name,
                                 key_id,
                             ),
                         )
-                    else:
-                        # The candidate does not extend the stored window. It
-                        # must never shorten it, even when this response also
-                        # upgrades a legacy `seen_active` flag.
-                        if seen_active and not stored_seen_active:
-                            txn.execute(
-                                """
-                                UPDATE server_signature_keys
-                                SET seen_active = ?
-                                WHERE server_name = ? AND key_id = ?
-                                """,
-                                (seen_active, server_name, key_id),
-                            )
-                        if stored_ts > fetch_result.valid_until_ts:
-                            # A stale or short notary view. Return the longer
-                            # stored window, and do not overwrite the cached
-                            # response blob for this key with the shorter one.
-                            final_keys[key_id] = FetchKeyResult(
-                                verify_key=fetch_result.verify_key,
-                                valid_until_ts=stored_ts,
-                            )
-                            keys_to_persist.pop(key_id, None)
-                elif stored_from_server != server_name and from_server == server_name:
-                    # Two-Tier override: direct fetch overrides provisional
-                    # notary binding (different key body).
+                    if not is_old and stored_ts > window:
+                        final_keys[key_id] = FetchKeyResult(
+                            verify_key=fetch_result.verify_key,
+                            valid_until_ts=stored_ts,
+                        )
+                        keys_to_persist.pop(key_id, None)
+                elif window > stored_ts:
                     logger.warning(
-                        "MSC4499: overriding provisional notary binding for "
-                        "%s %s with direct origin fetch. "
-                        "notary_from=%s cached_sha256=%s new_sha256=%s",
+                        "MSC4499: promoting key binding for %s %s to higher-validity body. "
+                        "old_from=%s cached_sha256=%s new_sha256=%s",
                         server_name,
                         key_id,
                         stored_from_server,
                         hashlib.sha256(stored_key_bytes).hexdigest(),
-                        hashlib.sha256(fetch_result.verify_key.encode()).hexdigest(),
+                        hashlib.sha256(candidate_bytes).hexdigest(),
                     )
                     txn.execute(
                         """
                         UPDATE server_signature_keys
                         SET from_server = ?, ts_added_ms = ?,
                             ts_valid_until_ms = ?, verify_key = ?,
-                            seen_active = ?
+                            seen_active = ?, retired = ?, event_backed = ?
                         WHERE server_name = ? AND key_id = ?
                         """,
                         (
                             from_server,
                             ts_added_ms,
-                            fetch_result.valid_until_ts,
-                            db_binary_type(fetch_result.verify_key.encode()),
+                            window,
+                            db_binary_type(candidate_bytes),
                             seen_active,
+                            is_old,
+                            False,
                             server_name,
                             key_id,
                         ),
                     )
                 else:
-                    # Preserve the legacy preferred binding. The candidate
-                    # body has already been retained separately above for
-                    # verification of events signed before this collision.
                     logger.warning(
                         "MSC4499: key ID collision for %s %s -- retaining "
-                        "original preferred body and caching alternate body. "
+                        "preferred binding and caching alternate body. "
                         "cached_sha256=%s new_sha256=%s",
                         server_name,
                         key_id,
                         hashlib.sha256(stored_key_bytes).hexdigest(),
-                        hashlib.sha256(fetch_result.verify_key.encode()).hexdigest(),
+                        hashlib.sha256(candidate_bytes).hexdigest(),
                     )
                     final_keys[key_id] = FetchKeyResult(
                         verify_key=decode_verify_key_bytes(key_id, stored_key_bytes),
-                        valid_until_ts=stored_ts if stored_ts is not None else 0,
+                        valid_until_ts=stored_ts,
                     )
                     keys_to_persist.pop(key_id, None)
 
@@ -404,7 +508,7 @@ class KeyStore(KeyBackgroundUpdateStore):
             for key_id in verify_keys:
                 txn.execute(
                     """
-                    SELECT verify_key, ts_valid_until_ms
+                    SELECT verify_key, ts_valid_until_ms, retired
                     FROM server_signature_key_candidates
                     WHERE server_name = ? AND key_id = ?
                     ORDER BY ts_added_ms, key_hash
@@ -412,15 +516,12 @@ class KeyStore(KeyBackgroundUpdateStore):
                     (server_name, key_id),
                 )
                 candidates = [
-                    FetchKeyResult(
-                        verify_key=decode_verify_key_bytes(key_id, bytes(row[0])),
-                        valid_until_ts=row[1],
-                    )
+                    _key_result_from_row(key_id, row[0], row[1], row[2])
                     for row in txn.fetchall()
                 ]
                 txn.execute(
                     """
-                    SELECT verify_key, ts_valid_until_ms
+                    SELECT verify_key, ts_valid_until_ms, retired
                     FROM server_signature_keys
                     WHERE server_name = ? AND key_id = ?
                     """,
@@ -428,13 +529,8 @@ class KeyStore(KeyBackgroundUpdateStore):
                 )
                 legacy_row = txn.fetchone()
                 if legacy_row is not None:
-                    # The First Seen Wins binding stays the primary body; the
-                    # candidate rows are alternates for historical signatures.
-                    authoritative = FetchKeyResult(
-                        verify_key=decode_verify_key_bytes(
-                            key_id, bytes(legacy_row[0])
-                        ),
-                        valid_until_ts=legacy_row[1] or 0,
+                    authoritative = _key_result_from_row(
+                        key_id, legacy_row[0], legacy_row[1], legacy_row[2]
                     )
                     final_keys[key_id] = merge_fetch_key_results(
                         authoritative, *candidates
@@ -456,26 +552,8 @@ class KeyStore(KeyBackgroundUpdateStore):
                 phase_started = now
 
             if keys_to_persist:
-                # The signed response covers every key in this payload, so
-                # storing it once per key would write the same blob thousands
-                # of times for a rotation that publishes many old keys.
-                # Content-address it instead: the blob table holds one copy,
-                # and each per-key row points at it.
-                response_id = hashlib.sha256(key_json_bytes).hexdigest()
-                txn.execute(
-                    """
-                    INSERT INTO server_key_response_blobs (response_id, key_json)
-                    VALUES (?, ?)
-                    ON CONFLICT (response_id) DO UPDATE
-                    SET key_json = EXCLUDED.key_json
-                    """,
-                    (response_id, db_binary_type(key_json_bytes)),
-                )
-
+                ensure_blob()
                 mark("blob_insert")
-
-                # The upsert below repoints these rows at the new blob, which
-                # can leave the blobs they used to reference unreferenced.
                 persist_key_ids = list(keys_to_persist)
                 key_placeholders = ", ".join("?" for _ in persist_key_ids)
                 txn.execute(
@@ -487,6 +565,7 @@ class KeyStore(KeyBackgroundUpdateStore):
                     (server_name, *persist_key_ids),
                 )
                 replaced_response_ids = {row[0] for row in txn} - {response_id}
+                orphan_response_ids.update(replaced_response_ids)
 
                 self.db_pool.simple_upsert_many_txn(
                     txn,
@@ -513,18 +592,6 @@ class KeyStore(KeyBackgroundUpdateStore):
                 )
 
                 mark("keys_json_upsert")
-                for old_response_id in replaced_response_ids:
-                    txn.execute(
-                        """
-                        DELETE FROM server_key_response_blobs
-                        WHERE response_id = ?
-                            AND NOT EXISTS (
-                                SELECT 1 FROM server_keys_json
-                                WHERE response_id = ?
-                            )
-                        """,
-                        (old_response_id, old_response_id),
-                    )
                 for key_id in verify_keys:
                     txn.call_after(
                         self._get_server_keys_json.invalidate,
@@ -538,7 +605,7 @@ class KeyStore(KeyBackgroundUpdateStore):
                 self._invalidate_cache_and_stream_bulk(
                     txn,
                     self.get_server_key_json_for_remote,
-                    [(server_name, key_id) for key_id in keys_to_persist],
+                    [(server_name, key_id) for key_id in verify_keys],
                 )
                 mark("persist_invalidation")
             elif verify_keys:
@@ -552,19 +619,46 @@ class KeyStore(KeyBackgroundUpdateStore):
                     self._get_server_keys_json.__name__,
                     [(json.dumps([server_name, key_id]),) for key_id in verify_keys],
                 )
+                self._invalidate_cache_and_stream_bulk(
+                    txn,
+                    self.get_server_key_json_for_remote,
+                    [(server_name, key_id) for key_id in verify_keys],
+                )
+            else:
+                self._invalidate_cache_and_stream_bulk(
+                    txn,
+                    self.get_server_key_json_for_remote,
+                    [(server_name, key_id) for key_id in verify_keys],
+                )
+
+            self._invalidate_cache_and_stream(
+                txn, self.get_active_server_key_listings, (server_name,)
+            )
 
             # MSC4499: bound the number of retired keys retained for a server.
-            # Keys we saw active before retirement may have signed events we
-            # still need to verify, so evict keys first observed as already
-            # retired before them, and within each tier the earliest expiring.
+            # Keys backed by events neither count towards the ceiling nor get
+            # evicted; among the rest, evict the earliest-expiring.
             txn.execute(
                 """
-                SELECT key_id FROM server_signature_keys
-                WHERE server_name = ?
-                    AND (ts_valid_until_ms IS NULL OR ts_valid_until_ms <= ?)
-                ORDER BY seen_active ASC, ts_valid_until_ms ASC NULLS FIRST
+                SELECT s.key_id FROM server_signature_keys s
+                WHERE s.server_name = ?
+                    AND (
+                        s.retired = ?
+                        OR s.ts_valid_until_ms IS NULL
+                        OR s.ts_valid_until_ms <= ?
+                    )
+                    AND s.event_backed = ?
+                    AND NOT EXISTS (
+                        SELECT 1 FROM server_signature_key_candidates c
+                        WHERE c.server_name = s.server_name
+                            AND c.key_id = s.key_id
+                            AND c.event_backed = ?
+                    )
+                ORDER BY
+                    s.ts_valid_until_ms ASC NULLS FIRST,
+                    s.seen_active ASC
                 """,
-                (server_name, ts_added_ms),
+                (server_name, True, ts_added_ms, False, True),
             )
             retired_key_ids = [row[0] for row in txn]
             mark("retired_select")
@@ -573,8 +667,6 @@ class KeyStore(KeyBackgroundUpdateStore):
                 evicted_key_ids = retired_key_ids[:excess]
                 placeholders = ", ".join("?" for _ in evicted_key_ids)
 
-                # Remember which response blobs the evicted rows referenced, so
-                # we can drop any that no other key still uses.
                 txn.execute(
                     f"""
                     SELECT DISTINCT response_id FROM server_keys_json
@@ -583,7 +675,16 @@ class KeyStore(KeyBackgroundUpdateStore):
                     """,
                     (server_name, *evicted_key_ids),
                 )
-                evicted_response_ids = [row[0] for row in txn]
+                orphan_response_ids.update(row[0] for row in txn)
+                txn.execute(
+                    f"""
+                    SELECT DISTINCT response_id FROM server_signature_key_candidates
+                    WHERE server_name = ? AND key_id IN ({placeholders})
+                        AND response_id IS NOT NULL
+                    """,
+                    (server_name, *evicted_key_ids),
+                )
+                orphan_response_ids.update(row[0] for row in txn)
 
                 txn.execute(
                     f"DELETE FROM server_signature_keys WHERE server_name = ? "
@@ -600,18 +701,6 @@ class KeyStore(KeyBackgroundUpdateStore):
                     f"AND key_id IN ({placeholders})",
                     (server_name, *evicted_key_ids),
                 )
-                for response_id in evicted_response_ids:
-                    txn.execute(
-                        """
-                        DELETE FROM server_key_response_blobs
-                        WHERE response_id = ?
-                            AND NOT EXISTS (
-                                SELECT 1 FROM server_keys_json
-                                WHERE response_id = ?
-                            )
-                        """,
-                        (response_id, response_id),
-                    )
                 for key_id in evicted_key_ids:
                     txn.call_after(
                         self._get_server_keys_json.invalidate,
@@ -625,12 +714,13 @@ class KeyStore(KeyBackgroundUpdateStore):
                         for key_id in evicted_key_ids
                     ],
                 )
-
                 self._invalidate_cache_and_stream_bulk(
                     txn,
                     self.get_server_key_json_for_remote,
                     [(server_name, key_id) for key_id in evicted_key_ids],
                 )
+
+            self._delete_orphan_response_blobs_txn(txn, orphan_response_ids)
 
             mark("eviction")
             post_key_seconds = time.perf_counter() - post_key_started
@@ -670,24 +760,162 @@ class KeyStore(KeyBackgroundUpdateStore):
             )
         return result
 
+    async def mark_server_key_event_backed(
+        self,
+        server_name: str,
+        key_id: str,
+        verify_key: VerifyKey,
+    ) -> bool:
+        """Exempt a key body that verified an event from retention limits.
+
+        Returns whether the body is retained, and so could be marked.
+        """
+        key_bytes = verify_key.encode()
+        key_hash = hashlib.sha256(key_bytes).hexdigest()
+
+        def _mark(txn: LoggingTransaction) -> bool:
+            txn.execute(
+                """
+                UPDATE server_signature_key_candidates
+                SET event_backed = ?
+                WHERE server_name = ? AND key_id = ? AND key_hash = ?
+                """,
+                (True, server_name, key_id, key_hash),
+            )
+            retained = txn.rowcount > 0
+            txn.execute(
+                """
+                SELECT verify_key FROM server_signature_keys
+                WHERE server_name = ? AND key_id = ?
+                """,
+                (server_name, key_id),
+            )
+            row = txn.fetchone()
+            if row is not None and bytes(row[0]) == key_bytes:
+                txn.execute(
+                    """
+                    UPDATE server_signature_keys
+                    SET event_backed = ?
+                    WHERE server_name = ? AND key_id = ?
+                    """,
+                    (True, server_name, key_id),
+                )
+            return retained
+
+        return await self.db_pool.runInteraction("mark_server_key_event_backed", _mark)
+
+    @cached()
+    async def get_active_server_key_listings(
+        self, server_name: str
+    ) -> tuple[ActiveKeyListing, ...]:
+        """Every retained body the server has listed in `verify_keys`."""
+        rows = await self.db_pool.execute(
+            "get_active_server_key_listings",
+            """
+            SELECT key_id, key_hash, verify_key, active_until_ms, direct_ts_ms,
+                CASE WHEN retired THEN ts_valid_until_ms END
+            FROM server_signature_key_candidates
+            WHERE server_name = ? AND active_until_ms IS NOT NULL
+            """,
+            server_name,
+        )
+        return tuple(
+            ActiveKeyListing(
+                key_id=key_id,
+                key_hash=key_hash,
+                verify_key=decode_verify_key_bytes(key_id, bytes(verify_key)),
+                active_until_ms=active_until_ms,
+                direct_ts_ms=direct_ts_ms,
+                expired_ts_ms=expired_ts_ms,
+            )
+            for (
+                key_id,
+                key_hash,
+                verify_key,
+                active_until_ms,
+                direct_ts_ms,
+                expired_ts_ms,
+            ) in rows
+        )
+
+    async def get_live_server_keys(
+        self, server_name: str, now_ms: int
+    ) -> dict[str, FetchKeyResult]:
+        """The only keys which may authenticate a request from this server (MSC4499).
+
+        These are the `verify_keys` of the live payload: the unexpired one most
+        recently fetched from the server itself or, failing that, the unexpired
+        one from a notary with the greatest `valid_until_ts`. A listed key whose
+        `expired_ts` has passed is left out.
+        """
+        listings = [
+            listing
+            for listing in await self.get_active_server_key_listings(server_name)
+            if listing.active_until_ms >= now_ms
+        ]
+        direct = [li.direct_ts_ms for li in listings if li.direct_ts_ms is not None]
+        if direct:
+            newest = max(direct)
+            listings = [li for li in listings if li.direct_ts_ms == newest]
+        elif listings:
+            furthest = max(li.active_until_ms for li in listings)
+            listings = [li for li in listings if li.active_until_ms == furthest]
+
+        # Two payloads can tie; settle on one body in a stable way.
+        listings.sort(key=lambda li: (-li.active_until_ms, li.key_hash))
+        live: dict[str, FetchKeyResult] = {}
+        for li in listings:
+            if li.expired_ts_ms is None or li.expired_ts_ms >= now_ms:
+                live.setdefault(
+                    li.key_id, FetchKeyResult(li.verify_key, li.active_until_ms)
+                )
+        return live
+
+    def _delete_orphan_response_blobs_txn(
+        self, txn: LoggingTransaction, response_ids: Iterable[str]
+    ) -> None:
+        for old_response_id in response_ids:
+            txn.execute(
+                """
+                DELETE FROM server_key_response_blobs
+                WHERE response_id = ?
+                    AND NOT EXISTS (
+                        SELECT 1 FROM server_keys_json
+                        WHERE response_id = ?
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM server_signature_key_candidates
+                        WHERE response_id = ?
+                    )
+                """,
+                (old_response_id, old_response_id, old_response_id),
+            )
+
     def _prune_key_candidates_txn(
         self, txn: LoggingTransaction, server_name: str
-    ) -> None:
+    ) -> set[str]:
         """Evict retained key bodies beyond the per-origin/global ceilings.
 
-        The order is deterministic: oldest first-seen observation, then key ID,
-        then body digest. These ceilings are independent of the retired-key
-        limit; reaching one is itself the anomaly signal.
+        Event-backed bodies are never evicted, and don't count towards the
+        per-origin ceiling.
+
+        Returns the response IDs referenced by deleted candidate rows so the
+        caller can clean up any blobs left unreferenced.
         """
+        orphan_response_ids: set[str] = set()
 
         def _evict(count: int, where: str, args: tuple[object, ...]) -> None:
             txn.execute(
-                "SELECT server_name, key_id, key_hash "
+                "SELECT server_name, key_id, key_hash, response_id "
                 "FROM server_signature_key_candidates "
-                f"{where} ORDER BY ts_added_ms, key_id, key_hash LIMIT ?",
-                (*args, count),
+                f"WHERE event_backed = ? {where} "
+                "ORDER BY ts_added_ms, key_id, key_hash LIMIT ?",
+                (False, *args, count),
             )
-            for row_server, key_id, key_hash in txn.fetchall():
+            rows = txn.fetchall()
+            for row_server, key_id, key_hash, old_response_id in rows:
+                if old_response_id:
+                    orphan_response_ids.add(old_response_id)
                 txn.execute(
                     "DELETE FROM server_signature_key_candidates "
                     "WHERE server_name = ? AND key_id = ? AND key_hash = ?",
@@ -696,15 +924,15 @@ class KeyStore(KeyBackgroundUpdateStore):
 
         txn.execute(
             "SELECT COUNT(*) FROM server_signature_key_candidates "
-            "WHERE server_name = ?",
-            (server_name,),
+            "WHERE server_name = ? AND event_backed = ?",
+            (server_name, False),
         )
         server_count_row = txn.fetchone()
         assert server_count_row is not None
         (server_count,) = server_count_row
         excess = server_count - MAX_KEY_BODIES_PER_SERVER
         if excess > 0:
-            _evict(excess, "WHERE server_name = ?", (server_name,))
+            _evict(excess, "AND server_name = ?", (server_name,))
             logger.warning(
                 "MSC4499: evicting %d retained key bodies for %s beyond the "
                 "per-origin ceiling of %d",
@@ -726,6 +954,8 @@ class KeyStore(KeyBackgroundUpdateStore):
                 excess,
                 MAX_KEY_BODIES,
             )
+
+        return orphan_response_ids
 
     @cached()
     def _get_server_keys_json(
@@ -792,37 +1022,35 @@ class KeyStore(KeyBackgroundUpdateStore):
                     # Missing response blob (e.g. mid-upgrade); nothing to use.
                     continue
                 key_json = json.loads(bytes(key_json_bytes))
-                key_entry = key_json["verify_keys"].get(key_id)
+                key_entry = key_json.get("old_verify_keys", {}).get(key_id)
+                retired = key_entry is not None
                 if key_entry is None:
-                    key_entry = key_json.get("old_verify_keys", {}).get(key_id)
+                    key_entry = key_json["verify_keys"].get(key_id)
                 if key_entry is None:
                     # Not present in either section of the stored response
                     # (e.g. server_signature_keys and server_keys_json
                     # disagree). Skip rather than raise.
                     continue
-                key_base64 = key_entry["key"]
-
-                keys[(server_name, key_id)] = FetchKeyResult(
-                    verify_key=decode_verify_key_bytes(
-                        key_id, decode_base64(key_base64)
-                    ),
-                    valid_until_ts=ts_valid_until_ms,
+                keys[(server_name, key_id)] = _key_result_from_row(
+                    key_id,
+                    decode_base64(key_entry["key"]),
+                    ts_valid_until_ms,
+                    retired,
                 )
 
             candidate_where = " OR (server_name=? AND key_id=?)" * len(batch)
             params = tuple(itertools.chain.from_iterable(batch))
             txn.execute(
                 f"""
-                SELECT server_name, key_id, verify_key, ts_valid_until_ms
+                SELECT server_name, key_id, verify_key, ts_valid_until_ms, retired
                 FROM server_signature_key_candidates
                 WHERE 1=0 {candidate_where}
                 """,
                 params,
             )
-            for server_name, key_id, key_bytes, valid_until_ts in txn:
-                candidate = FetchKeyResult(
-                    verify_key=decode_verify_key_bytes(key_id, bytes(key_bytes)),
-                    valid_until_ts=valid_until_ts,
+            for server_name, key_id, key_bytes, valid_until_ts, retired in txn:
+                candidate = _key_result_from_row(
+                    key_id, key_bytes, valid_until_ts, retired
                 )
                 cache_key = (server_name, key_id)
                 existing = keys.get(cache_key)
@@ -834,20 +1062,19 @@ class KeyStore(KeyBackgroundUpdateStore):
 
             txn.execute(
                 f"""
-                SELECT server_name, key_id, verify_key, ts_valid_until_ms
+                SELECT server_name, key_id, verify_key, ts_valid_until_ms, retired
                 FROM server_signature_keys
                 WHERE 1=0 {candidate_where}
                 """,
                 params,
             )
-            for server_name, key_id, key_bytes, valid_until_ts in txn:
-                candidate = FetchKeyResult(
-                    verify_key=decode_verify_key_bytes(key_id, bytes(key_bytes)),
-                    valid_until_ts=valid_until_ts or 0,
+            for server_name, key_id, key_bytes, valid_until_ts, retired in txn:
+                candidate = _key_result_from_row(
+                    key_id, key_bytes, valid_until_ts, retired
                 )
                 cache_key = (server_name, key_id)
                 existing = keys.get(cache_key)
-                # `server_signature_keys` holds the First Seen Wins binding, so
+                # `server_signature_keys` holds the preferred binding, so
                 # it must stay the primary body even when a stored response
                 # blob or a retained candidate carries a colliding one.
                 keys[cache_key] = (
@@ -877,13 +1104,12 @@ class KeyStore(KeyBackgroundUpdateStore):
         server_name: str,
         key_ids: Iterable[str] | None,
     ) -> list[tuple[str, str, int, int, bytes]]:
-        """Read remote-facing key rows, resolving the shared response blob.
+        """Read legacy remote-facing key rows, resolving the shared response blob.
 
         `key_ids=None` means "all keys for this server". Rows written before
         the blob table existed have no `response_id`, so the inline `key_json`
         is used as a fallback.
         """
-        # Newer rows point at a shared, content-addressed response blob.
         select = """
             SELECT r.key_id, r.from_server, r.ts_added_ms,
                 r.ts_valid_until_ms, COALESCE(b.key_json, r.key_json)
@@ -902,7 +1128,6 @@ class KeyStore(KeyBackgroundUpdateStore):
                     from_server,
                     ts_added_ms,
                     ts_valid_until_ms,
-                    # Cast to bytes since postgresql returns a memoryview.
                     bytes(key_json),
                 )
                 for key_id, from_server, ts_added_ms, ts_valid_until_ms, key_json in result_rows
@@ -934,6 +1159,206 @@ class KeyStore(KeyBackgroundUpdateStore):
 
         return rows
 
+    def _select_candidate_key_responses_txn(
+        self,
+        txn: LoggingTransaction,
+        server_name: str,
+        key_ids: Iterable[str] | None,
+    ) -> list[tuple[str, str, int, int, bytes]]:
+        """Read per-body retained key responses with their response blobs."""
+        select = """
+            SELECT c.key_id, c.key_hash, c.ts_added_ms, c.ts_valid_until_ms,
+                b.key_json
+            FROM server_signature_key_candidates c
+            JOIN server_key_response_blobs b
+                ON b.response_id = c.response_id
+            WHERE c.server_name = ? AND c.response_id IS NOT NULL
+        """
+        rows: list[tuple[str, str, int, int, bytes]] = []
+        if key_ids is None:
+            txn.execute(select, (server_name,))
+            rows.extend(
+                (
+                    key_id,
+                    key_hash,
+                    ts_added_ms,
+                    ts_valid_until_ms,
+                    bytes(key_json),
+                )
+                for key_id, key_hash, ts_added_ms, ts_valid_until_ms, key_json in txn.fetchall()
+                if key_json
+            )
+            return rows
+
+        for batch in batch_iter(key_ids, 50):
+            placeholders = ", ".join("?" for _ in batch)
+            txn.execute(
+                f"{select} AND c.key_id IN ({placeholders})",
+                (server_name, *batch),
+            )
+            rows.extend(
+                (
+                    key_id,
+                    key_hash,
+                    ts_added_ms,
+                    ts_valid_until_ms,
+                    bytes(key_json),
+                )
+                for key_id, key_hash, ts_added_ms, ts_valid_until_ms, key_json in txn.fetchall()
+                if key_json
+            )
+        return rows
+
+    def _select_authoritative_key_hashes_txn(
+        self,
+        txn: LoggingTransaction,
+        server_name: str,
+        key_ids: Iterable[str] | None,
+    ) -> dict[str, str]:
+        select = """
+            SELECT key_id, verify_key FROM server_signature_keys
+            WHERE server_name = ?
+        """
+        result: dict[str, str] = {}
+        if key_ids is None:
+            txn.execute(select, (server_name,))
+            for key_id, verify_key in txn.fetchall():
+                result[key_id] = hashlib.sha256(bytes(verify_key)).hexdigest()
+            return result
+
+        for batch in batch_iter(key_ids, 50):
+            placeholders = ", ".join("?" for _ in batch)
+            txn.execute(
+                f"{select} AND key_id IN ({placeholders})",
+                (server_name, *batch),
+            )
+            for key_id, verify_key in txn.fetchall():
+                result[key_id] = hashlib.sha256(bytes(verify_key)).hexdigest()
+        return result
+
+    def _select_remote_key_results_txn(
+        self,
+        txn: LoggingTransaction,
+        server_name: str,
+        key_ids: Iterable[str] | None,
+    ) -> dict[str, FetchKeyResultForRemote]:
+        key_ids_list = list(key_ids) if key_ids is not None else None
+        candidate_rows = self._select_candidate_key_responses_txn(
+            txn, server_name, key_ids_list
+        )
+        authority_hashes = self._select_authoritative_key_hashes_txn(
+            txn, server_name, key_ids_list
+        )
+        legacy_rows = self._select_server_keys_json_for_remote_txn(
+            txn, server_name, key_ids_list
+        )
+
+        best: dict[str, tuple[tuple[int, int], FetchKeyResultForRemote]] = {}
+        for (
+            key_id,
+            key_hash,
+            ts_added_ms,
+            ts_valid_until_ms,
+            key_json,
+        ) in candidate_rows:
+            authority = authority_hashes.get(key_id)
+            rank = (
+                ts_valid_until_ms,
+                1 if authority is not None and key_hash == authority else 0,
+            )
+            existing = best.get(key_id)
+            if existing is None or rank > existing[0]:
+                best[key_id] = (
+                    rank,
+                    FetchKeyResultForRemote(
+                        key_json=key_json,
+                        valid_until_ts=ts_valid_until_ms,
+                        added_ts=ts_added_ms,
+                    ),
+                )
+
+        for (
+            key_id,
+            _from_server,
+            ts_added_ms,
+            ts_valid_until_ms,
+            key_json,
+        ) in legacy_rows:
+            if key_id in best:
+                continue
+            rank = (ts_valid_until_ms, 0)
+            existing = best.get(key_id)
+            if existing is None or (ts_added_ms, rank) > (
+                existing[1].added_ts,
+                existing[0],
+            ):
+                best[key_id] = (
+                    rank,
+                    FetchKeyResultForRemote(
+                        key_json=key_json,
+                        valid_until_ts=ts_valid_until_ms,
+                        added_ts=ts_added_ms,
+                    ),
+                )
+
+        return {key_id: value for key_id, (_, value) in best.items()}
+
+    def _select_historical_remote_key_results_txn(
+        self,
+        txn: LoggingTransaction,
+        server_name: str,
+        key_ids: Iterable[str] | None,
+    ) -> dict[str, list[FetchKeyResultForRemote]]:
+        key_ids_list = list(key_ids) if key_ids is not None else None
+        candidate_rows = self._select_candidate_key_responses_txn(
+            txn, server_name, key_ids_list
+        )
+        legacy_rows = self._select_server_keys_json_for_remote_txn(
+            txn, server_name, key_ids_list
+        )
+
+        results: dict[str, list[FetchKeyResultForRemote]] = {}
+        seen_json: dict[str, set[bytes]] = {}
+        for (
+            key_id,
+            _key_hash,
+            ts_added_ms,
+            ts_valid_until_ms,
+            key_json,
+        ) in candidate_rows:
+            seen = seen_json.setdefault(key_id, set())
+            if key_json in seen:
+                continue
+            seen.add(key_json)
+            results.setdefault(key_id, []).append(
+                FetchKeyResultForRemote(
+                    key_json=key_json,
+                    valid_until_ts=ts_valid_until_ms,
+                    added_ts=ts_added_ms,
+                )
+            )
+
+        for (
+            key_id,
+            _from_server,
+            ts_added_ms,
+            ts_valid_until_ms,
+            key_json,
+        ) in legacy_rows:
+            seen = seen_json.setdefault(key_id, set())
+            if key_json in seen:
+                continue
+            seen.add(key_json)
+            results.setdefault(key_id, []).append(
+                FetchKeyResultForRemote(
+                    key_json=key_json,
+                    valid_until_ts=ts_valid_until_ms,
+                    added_ts=ts_added_ms,
+                )
+            )
+
+        return results
+
     @cachedList(
         cached_method_name="get_server_key_json_for_remote", list_name="key_ids"
     )
@@ -942,30 +1367,26 @@ class KeyStore(KeyBackgroundUpdateStore):
     ) -> Mapping[str, FetchKeyResultForRemote | None]:
         """Fetch the cached keys for the given server/key IDs.
 
-        If we have multiple entries for a given key ID, returns the most recent.
+        Selects the retained body with the greatest valid_until_ts (ties keep
+        the authoritative first-seen body), returning its intact response.
         """
-        rows = await self.db_pool.runInteraction(
+        return await self.db_pool.runInteraction(
             "get_server_keys_json_for_remote",
-            self._select_server_keys_json_for_remote_txn,
+            self._select_remote_key_results_txn,
             server_name,
             key_ids,
         )
 
-        if not rows:
-            return {}
-
-        # We sort the rows by ts_added_ms so that the most recently added entry
-        # will stomp over older entries in the dictionary.
-        rows.sort(key=lambda r: r[2])
-
-        return {
-            key_id: FetchKeyResultForRemote(
-                key_json=key_json,
-                valid_until_ts=ts_valid_until_ms,
-                added_ts=ts_added_ms,
-            )
-            for key_id, from_server, ts_added_ms, ts_valid_until_ms, key_json in rows
-        }
+    async def get_server_keys_json_history_for_remote(
+        self, server_name: str, key_ids: Iterable[str]
+    ) -> Mapping[str, list[FetchKeyResultForRemote]]:
+        """Fetch every distinct retained signed response for the key IDs."""
+        return await self.db_pool.runInteraction(
+            "get_server_keys_json_history_for_remote",
+            self._select_historical_remote_key_results_txn,
+            server_name,
+            key_ids,
+        )
 
     async def get_all_server_keys_json_for_remote(
         self,
@@ -973,27 +1394,11 @@ class KeyStore(KeyBackgroundUpdateStore):
     ) -> dict[str, FetchKeyResultForRemote]:
         """Fetch the cached keys for the given server.
 
-        If we have multiple entries for a given key ID, returns the most recent.
+        Selects the retained body with the greatest valid_until_ts for each ID.
         """
-        rows = await self.db_pool.runInteraction(
+        return await self.db_pool.runInteraction(
             "get_all_server_keys_json_for_remote",
-            self._select_server_keys_json_for_remote_txn,
+            self._select_remote_key_results_txn,
             server_name,
             None,
         )
-
-        if not rows:
-            return {}
-
-        # We sort the rows by ts_added_ms so that the most recently added entry
-        # will stomp over older entries in the dictionary.
-        rows.sort(key=lambda r: r[2])
-
-        return {
-            key_id: FetchKeyResultForRemote(
-                key_json=key_json,
-                valid_until_ts=ts_valid_until_ms,
-                added_ts=ts_added_ms,
-            )
-            for key_id, from_server, ts_added_ms, ts_valid_until_ms, key_json in rows
-        }
