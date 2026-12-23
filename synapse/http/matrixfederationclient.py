@@ -411,6 +411,7 @@ async def _handle_response_with_backoff(
     start_ms: int,
     parser: ByteParser[T],
     ignore_backoff: bool = False,
+    backoff_on_failure: bool = True,
 ) -> T:
     """Parse a federation response and mark malformed responses as failures.
 
@@ -433,6 +434,7 @@ async def _handle_response_with_backoff(
                 clock=clock,
                 store=hs.get_datastores().main,
                 ignore_backoff=ignore_backoff,
+                backoff_on_failure=backoff_on_failure,
                 notifier=hs.get_notifier(),
                 replication_client=hs.get_replication_command_handler(),
             )
@@ -626,6 +628,7 @@ class MatrixFederationHttpClient:
         ignore_backoff: bool = False,
         backoff_on_404: bool = False,
         backoff_on_all_error_codes: bool = False,
+        backoff_on_failure: bool = True,
         follow_redirects: bool = False,
     ) -> IResponse:
         """
@@ -668,6 +671,8 @@ class MatrixFederationHttpClient:
 
             backoff_on_404: Back off if we get a 404
             backoff_on_all_error_codes: Back off if we get any error response
+            backoff_on_failure: Whether a failure (including a timeout) counts
+                towards backing off from the destination
 
             follow_redirects: True to follow the Location header of 307/308 redirect
                 responses. This does not recurse.
@@ -716,6 +721,7 @@ class MatrixFederationHttpClient:
             notifier=self.hs.get_notifier(),
             replication_client=self.hs.get_replication_command_handler(),
             backoff_on_all_error_codes=backoff_on_all_error_codes,
+            backoff_on_failure=backoff_on_failure,
         )
 
         method_bytes = request.method.encode("ascii")
@@ -1268,6 +1274,7 @@ class MatrixFederationHttpClient:
         timeout: int | None = None,
         ignore_backoff: bool = False,
         try_trailing_slash_on_400: bool = False,
+        backoff_on_failure: bool = True,
         parser: Literal[None] = None,
     ) -> JsonDict: ...
 
@@ -1281,6 +1288,7 @@ class MatrixFederationHttpClient:
         timeout: int | None = ...,
         ignore_backoff: bool = ...,
         try_trailing_slash_on_400: bool = ...,
+        backoff_on_failure: bool = ...,
         parser: ByteParser[T] = ...,
     ) -> T: ...
 
@@ -1293,6 +1301,7 @@ class MatrixFederationHttpClient:
         timeout: int | None = None,
         ignore_backoff: bool = False,
         try_trailing_slash_on_400: bool = False,
+        backoff_on_failure: bool = True,
         parser: ByteParser[T] | None = None,
     ) -> JsonDict | T:
         """GETs some json from the given host homeserver and path
@@ -1323,6 +1332,9 @@ class MatrixFederationHttpClient:
                 the request. Workaround for https://github.com/matrix-org/synapse/issues/3622
                 in Synapse <= v0.99.3.
 
+            backoff_on_failure: Whether a failure (including a timeout) counts
+                towards backing off from the destination.
+
             parser: The parser to use to decode the response. Defaults to
                 parsing as JSON.
 
@@ -1348,6 +1360,7 @@ class MatrixFederationHttpClient:
             timeout=timeout,
             ignore_backoff=ignore_backoff,
             try_trailing_slash_on_400=try_trailing_slash_on_400,
+            backoff_on_failure=backoff_on_failure,
             parser=parser,
         )
         return json_dict
@@ -1362,6 +1375,7 @@ class MatrixFederationHttpClient:
         timeout: int | None = None,
         ignore_backoff: bool = False,
         try_trailing_slash_on_400: bool = False,
+        backoff_on_failure: bool = True,
         parser: Literal[None] = None,
     ) -> tuple[JsonDict, dict[bytes, list[bytes]]]: ...
 
@@ -1375,6 +1389,7 @@ class MatrixFederationHttpClient:
         timeout: int | None = ...,
         ignore_backoff: bool = ...,
         try_trailing_slash_on_400: bool = ...,
+        backoff_on_failure: bool = ...,
         parser: ByteParser[T] = ...,
     ) -> tuple[T, dict[bytes, list[bytes]]]: ...
 
@@ -1387,6 +1402,7 @@ class MatrixFederationHttpClient:
         timeout: int | None = None,
         ignore_backoff: bool = False,
         try_trailing_slash_on_400: bool = False,
+        backoff_on_failure: bool = True,
         parser: ByteParser[T] | None = None,
     ) -> tuple[JsonDict | T, dict[bytes, list[bytes]]]:
         """GETs some json from the given host homeserver and path
@@ -1416,6 +1432,9 @@ class MatrixFederationHttpClient:
                 response we should try appending a trailing slash to the end of
                 the request. Workaround for https://github.com/matrix-org/synapse/issues/3622
                 in Synapse <= v0.99.3.
+
+            backoff_on_failure: Whether a failure (including a timeout) counts
+                towards backing off from the destination.
 
             parser: The parser to use to decode the response. Defaults to
                 parsing as JSON.
@@ -1447,6 +1466,7 @@ class MatrixFederationHttpClient:
             ignore_backoff=ignore_backoff,
             retry_on_dns_fail=retry_on_dns_fail,
             timeout=timeout,
+            backoff_on_failure=backoff_on_failure,
         )
 
         headers = dict(response.headers.getAllRawHeaders())
@@ -1469,6 +1489,7 @@ class MatrixFederationHttpClient:
             start_ms,
             parser=parser,
             ignore_backoff=ignore_backoff,
+            backoff_on_failure=backoff_on_failure,
         )
 
         return body, headers
