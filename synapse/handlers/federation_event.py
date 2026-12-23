@@ -140,9 +140,18 @@ STATE_FALLBACK_MAX_SERVERS = 5
 # event, however many missing prev events it has.
 STATE_FALLBACK_MAX_REQUESTS = 8
 
+# After this many searches in a room which found nothing, stop asking other servers
+# for a while (`_FAILED_LOOKUP_TTL_MS`). Otherwise a long run of events whose state
+# nobody has would mean asking them all again for every few events.
+STATE_FALLBACK_MAX_FAILURES_PER_ROOM = 3
+
 # Backfill can hold up a client's `/messages` request, so do not wait long for a
 # server which might not have the answer anyway.
 STATE_FALLBACK_TIMEOUT_MS = 10 * 1000
+
+# Do not ask another server once we have spent this long looking for the state before
+# one event.
+STATE_FALLBACK_MAX_DURATION_MS = 30 * 1000
 
 
 class NoStateBeforeEventError(FederationError):
@@ -157,8 +166,29 @@ class IncompleteStateError(Exception):
 
     Accepting the event against the state we did manage to fetch would
     authorise it against the wrong state, so callers must not degrade to a
-    partial state map when this is raised.
+    partial state map when this is raised. The exception is backfill, which may use
+    `partial_state` if there is nothing better: one state event which can never be
+    verified must not hide all of the history before it.
     """
+
+    def __init__(self, msg: str, partial_state: StateMap[str] | None = None) -> None:
+        super().__init__(msg)
+        self.partial_state = partial_state
+
+
+# What can go wrong when asking a server for the state at an event.
+_STATE_LOOKUP_ERRORS = (
+    HttpResponseException,
+    IncompleteStateError,
+    InvalidResponseError,
+    NotRetryingDestination,
+    RequestSendFailed,
+    SynapseError,
+    # From a malformed response.
+    KeyError,
+    TypeError,
+    ValueError,
+)
 
 
 soft_failed_event_counter = Counter(
@@ -312,6 +342,15 @@ class FederationEventHandler:
                 max_len=10000,
                 expiry_ms=_FAILED_LOOKUP_TTL_MS,
             )
+        )
+        # room_id -> how many recent searches of the fallback servers found nothing.
+        self._failed_state_fallbacks_in_room: ExpiringCache[str, int] = ExpiringCache(
+            cache_name="federation_failed_state_fallbacks_in_room",
+            server_name=self.server_name,
+            hs=hs,
+            clock=self._clock,
+            max_len=10000,
+            expiry_ms=_FAILED_LOOKUP_TTL_MS,
         )
 
     async def on_receive_pdu(self, origin: str, pdu: EventBase) -> None:
@@ -2005,6 +2044,7 @@ class FederationEventHandler:
                 origin,
                 first,
                 require_complete_state=False,
+                ask_other_servers=True,
             )
         except Exception:
             return False
@@ -2234,9 +2274,11 @@ class FederationEventHandler:
                 ``require_complete_state``: a state response that lists state
                 events the remote then withholds still fails when complete
                 state is required.
-            ask_other_servers: If True, and neither `dest` nor our own database has
-                any state at the prev_events, ask other servers in the room. Only
-                for backfill: this can be slow.
+            ask_other_servers: If True, ask other servers in the room for the state
+                if `dest` gives us an incomplete answer, or if neither it nor our own
+                database has any state at the prev_events. If nobody has a complete
+                answer then an incomplete one from `dest` is used, so long as it has
+                the room's create event. Only for backfill: this can be slow.
 
         Returns:
             The event context.
@@ -2311,6 +2353,8 @@ class FederationEventHandler:
 
             # state_maps is a list of mappings from (type, state_key) to event_id
             state_maps: list[StateMap[str]] = []
+            # The incomplete answers from `dest`, if we may ask someone else.
+            incomplete_prevs: dict[str, StateMap[str]] = {}
 
             # Ask the remote server for the states we don't
             # know about
@@ -2350,13 +2394,26 @@ class FederationEventHandler:
                                 dest,
                                 room_id,
                                 missing_prev,
-                                require_complete_state=require_complete,
+                                require_complete_state=(
+                                    require_complete or ask_other_servers
+                                ),
                             )
                         )
-                    except IncompleteStateError:
+                        if ask_other_servers:
+                            self._check_state_has_create_event(remote_state_map)
+                    except IncompleteStateError as e:
                         # Not remembered: the missing state events may arrive,
                         # and this is not a sign that there is no state there.
-                        raise
+                        if not ask_other_servers:
+                            raise
+                        logger.info(
+                            "Not using the state at %s from %s: %s",
+                            missing_prev,
+                            dest,
+                            e,
+                        )
+                        incomplete_prevs[missing_prev] = e.partial_state or {}
+                        continue
                     except Exception as e:
                         # A forward gap whose parent we cannot fetch is
                         # tolerated for non-state events: resolve against the
@@ -2393,10 +2450,57 @@ class FederationEventHandler:
             # we don't need this any more, let's delete it.
             del ours
 
-            if ask_other_servers and not any(state_maps):
-                state_maps = await self._get_state_from_other_servers(
-                    dest, event, missing_prevs
+            partial_state_before_event: StateMap[str] = {}
+            if ask_other_servers and not any(state_maps) and not incomplete_prevs:
+                # `dest` has lost the parents, but it does have this event, so it may
+                # still know the state before it.
+                try:
+                    state_before_event = (
+                        await self._get_state_ids_after_missing_prev_event(
+                            dest,
+                            room_id,
+                            event_id,
+                            require_complete_state=True,
+                            before_event=True,
+                        )
+                    )
+                    self._check_state_has_create_event(state_before_event)
+                    state_maps.append(state_before_event)
+                except _STATE_LOOKUP_ERRORS as e:
+                    logger.info(
+                        "Unable to get the state before %s itself from %s: %s",
+                        event_id,
+                        dest,
+                        e,
+                    )
+                    if isinstance(e, IncompleteStateError):
+                        partial_state_before_event = e.partial_state or {}
+
+            if ask_other_servers:
+                # Known state at one parent is enough if there is none to be had at
+                # the others, but do try to replace an incomplete answer.
+                prevs_to_ask = (
+                    incomplete_prevs.keys() if any(state_maps) else missing_prevs
                 )
+                if prevs_to_ask:
+                    complete = await self._get_state_from_other_servers(
+                        dest, event, prevs_to_ask
+                    )
+                    state_maps.extend(complete.values())
+                    for prev, partial in incomplete_prevs.items():
+                        if prev not in complete and (EventTypes.Create, "") in partial:
+                            logger.info(
+                                "Using the incomplete state at %s from %s, as no "
+                                "other server has it",
+                                prev,
+                                dest,
+                            )
+                            state_maps.append(partial)
+                    if (
+                        not any(state_maps)
+                        and (EventTypes.Create, "") in partial_state_before_event
+                    ):
+                        state_maps.append(partial_state_before_event)
 
             room_version = await self._store.get_room_version_id(room_id)
             state_map = await self._state_resolution_handler.resolve_events_with_store(
@@ -2447,6 +2551,12 @@ class FederationEventHandler:
             event, state_ids_before_event=state_map, partial_state=partial_state
         )
 
+    @staticmethod
+    def _check_state_has_create_event(state_map: StateMap[str]) -> None:
+        """Raise IncompleteStateError if this cannot be the whole state of a room."""
+        if (EventTypes.Create, "") not in state_map:
+            raise IncompleteStateError("no create event in the state", state_map)
+
     async def _get_state_fallback_servers(
         self, dest: str, event: EventBase
     ) -> list[str]:
@@ -2487,15 +2597,15 @@ class FederationEventHandler:
     @trace
     async def _get_state_from_other_servers(
         self, dest: str, event: EventBase, missing_prevs: StrCollection
-    ) -> list[StateMap[str]]:
+    ) -> dict[str, StateMap[str]]:
         """Ask servers other than `dest` for the state after `event`'s missing prevs.
 
         The state after each prev event is one server's whole answer. Answers which
         are incomplete are discarded rather than merged.
 
         Returns:
-            The state after each prev event for which a server had it, which may be
-            none of them.
+            The state after each prev event for which a server had it, by event ID.
+            May be empty.
         """
         room_id = event.room_id
         prevs = [
@@ -2503,13 +2613,15 @@ class FederationEventHandler:
             for p in sorted(missing_prevs)
             if (room_id, p) not in self._failed_state_fallbacks
         ]
-        if not prevs:
-            return []
+        failures_in_room = self._failed_state_fallbacks_in_room.get(room_id, 0)
+        if not prevs or failures_in_room >= STATE_FALLBACK_MAX_FAILURES_PER_ROOM:
+            return {}
 
         servers = await self._get_state_fallback_servers(dest, event)
-        state_maps: list[StateMap[str]] = []
+        state_maps: dict[str, StateMap[str]] = {}
         failures: list[str] = []
         requests = 0
+        deadline = self._clock.time_msec() + STATE_FALLBACK_MAX_DURATION_MS
 
         for prev in prevs:
             for server in list(servers):
@@ -2517,7 +2629,10 @@ class FederationEventHandler:
                 if lookup_key in self._incomplete_state_lookups:
                     failures.append(f"{server}: recently had no state at {prev}")
                     continue
-                if requests >= STATE_FALLBACK_MAX_REQUESTS:
+                if (
+                    requests >= STATE_FALLBACK_MAX_REQUESTS
+                    or self._clock.time_msec() >= deadline
+                ):
                     break
                 requests += 1
 
@@ -2529,22 +2644,12 @@ class FederationEventHandler:
                         require_complete_state=True,
                         timeout=STATE_FALLBACK_TIMEOUT_MS,
                     )
-                    if (EventTypes.Create, "") not in state_map:
-                        raise IncompleteStateError("no create event in the state")
+                    self._check_state_has_create_event(state_map)
                 except (NotRetryingDestination, RequestSendFailed) as e:
                     # It is down, so do not ask it about the other prevs.
                     servers.remove(server)
                     failures.append(f"{server}: {e}")
-                except (
-                    HttpResponseException,
-                    IncompleteStateError,
-                    InvalidResponseError,
-                    SynapseError,
-                    # From a malformed response.
-                    KeyError,
-                    TypeError,
-                    ValueError,
-                ) as e:
+                except _STATE_LOOKUP_ERRORS as e:
                     if isinstance(e, HttpResponseException) and e.code == 404:
                         self._incomplete_state_lookups[lookup_key] = str(e)
                     failures.append(f"{server}: {e!r}")
@@ -2555,7 +2660,7 @@ class FederationEventHandler:
                         event.event_id,
                         server,
                     )
-                    state_maps.append(state_map)
+                    state_maps[prev] = state_map
                     break
             else:
                 self._failed_state_fallbacks[(room_id, prev)] = True
@@ -2565,9 +2670,10 @@ class FederationEventHandler:
             **{SERVER_NAME_LABEL: self.server_name},
         ).inc()
         if not state_maps:
+            self._failed_state_fallbacks_in_room[room_id] = failures_in_room + 1
             logger.warning(
                 "No server has the state before backfilled event %s in %s. "
-                "%s had none; also tried: %s",
+                "%s had no usable answer; also tried: %s",
                 event.event_id,
                 room_id,
                 dest,
@@ -2586,6 +2692,21 @@ class FederationEventHandler:
         if event.type == EventTypes.Redaction or relation_from_event(event):
             # These act on another event as soon as they are stored, even as an
             # outlier. That event may be visible, so wait until we have the state.
+            return
+
+        if (
+            event.type == EventTypes.Member
+            and self.hs.config.experimental.msc4293_enabled
+        ):
+            # Likewise, these can start or stop the redaction of a user's events.
+            return
+
+        # A backfilled outlier keeps its negative stream ordering when it becomes a
+        # normal event, so it never comes down `/sync`. That is right for history, but
+        # not for an event which we could yet receive as a new one.
+        extremities = await self._store.get_latest_event_ids_in_room(event.room_id)
+        _, min_depth = await self._store.get_min_depth_of(list(extremities))
+        if event.depth >= min_depth:
             return
 
         if await self._store.have_seen_event(event.room_id, event.event_id):
@@ -2620,6 +2741,7 @@ class FederationEventHandler:
         event_id: str,
         require_complete_state: bool = False,
         timeout: int | None = None,
+        before_event: bool = False,
     ) -> StateMap[str]:
         """Requests all of the room state at a given event from a remote homeserver.
 
@@ -2629,8 +2751,11 @@ class FederationEventHandler:
             event_id: The id of the event we want the state at.
             require_complete_state: Raise IncompleteStateError if we cannot get all
                 of the state events the remote lists.
-            timeout: How long to wait for each `/state_ids` request, in ms. None for
-                the default.
+            timeout: How long to wait for each request, in ms. None for the defaults.
+                If set, we also do not fall back to fetching the whole state one event
+                at a time, as that could take far longer than the timeout.
+            before_event: Return the state *before* the event instead, and do not
+                fetch the event itself.
 
         Returns:
             The event ids of the state *after* the given event.
@@ -2674,7 +2799,8 @@ class FederationEventHandler:
 
         # Start by checking events we already have in the DB
         desired_events = set(state_event_ids)
-        desired_events.add(event_id)
+        if not before_event:
+            desired_events.add(event_id)
         logger.debug("Fetching %i events from cache/store", len(desired_events))
         have_events = await self._store.have_seen_events(room_id, desired_events)
 
@@ -2737,12 +2863,20 @@ class FederationEventHandler:
         if (len(missing_event_ids) * 10) >= len(auth_event_ids) + len(state_event_ids):
             logger.debug("Requesting complete state from remote")
             try:
-                await self._get_state_and_persist(destination, room_id, event_id)
+                await self._get_state_and_persist(
+                    destination,
+                    room_id,
+                    event_id,
+                    timeout=timeout,
+                    fetch_event=not before_event,
+                )
             except (
                 HttpResponseException,
                 RequestSendFailed,
                 NotRetryingDestination,
             ) as e:
+                if timeout is not None:
+                    raise
                 # Some servers only implement /state_ids (or the aggregate
                 # /state call fails transiently). Fall back to fetching the
                 # state/auth events listed in the /state_ids response.
@@ -2761,8 +2895,14 @@ class FederationEventHandler:
         else:
             logger.debug("Fetching %i events from remote", len(missing_event_ids))
             await self._get_events_and_persist(
-                destination=destination, room_id=room_id, event_ids=missing_event_ids
+                destination=destination,
+                room_id=room_id,
+                event_ids=missing_event_ids,
+                timeout=timeout,
             )
+
+        # Why this is not the complete state, if it isn't.
+        incomplete: str | None = None
 
         # We now need to fill out the state map, which involves fetching the
         # type and state key for each event ID in the state.
@@ -2785,23 +2925,21 @@ class FederationEventHandler:
                     metadata.room_id,
                     room_id,
                 )
-                if require_complete_state:
-                    raise IncompleteStateError(
-                        f"Remote server {destination} advertised event "
-                        f"{state_event_id} from room {metadata.room_id} as state "
-                        f"in room {room_id}"
-                    )
+                incomplete = (
+                    f"Remote server {destination} advertised event "
+                    f"{state_event_id} from room {metadata.room_id} as state "
+                    f"in room {room_id}"
+                )
                 continue
 
             if metadata.state_key is None:
                 logger.warning(
                     "Remote server gave us non-state event in state: %s", state_event_id
                 )
-                if require_complete_state:
-                    raise IncompleteStateError(
-                        f"Remote server {destination} advertised non-state event "
-                        f"{state_event_id} as state in room {room_id}"
-                    )
+                incomplete = (
+                    f"Remote server {destination} advertised non-state event "
+                    f"{state_event_id} as state in room {room_id}"
+                )
                 continue
 
             state_map[(metadata.event_type, metadata.state_key)] = state_event_id
@@ -2813,7 +2951,7 @@ class FederationEventHandler:
             allow_rejected=True,
             redact_behaviour=EventRedactBehaviour.as_is,
         )
-        if not remote_event:
+        if not remote_event and not before_event:
             # Some servers serve the state at an event (via /state_ids) without
             # being willing to serve the event itself. That is enough to know the
             # state before it; only the event's own inclusion in the state map is
@@ -2848,18 +2986,14 @@ class FederationEventHandler:
             )
             # Neither the failure nor the partial map is cached: the missing
             # events may be persisted locally before the next lookup.
-            if require_complete_state:
-                # The caller is about to authorise a new event against this
-                # state. Authorising against an incomplete state can accept an
-                # event the real state would reject (for example a member event
-                # that was later banned), so fail instead of degrading.
-                raise IncompleteStateError(
-                    "Failed to fetch state events %s needed to authorise an "
-                    "event at %s" % (sorted(failed_to_fetch), event_id)
-                )
+            incomplete = (
+                f"Failed to fetch state events {sorted(failed_to_fetch)} needed to "
+                f"authorise an event at {event_id}"
+            )
 
         if (
-            remote_event is not None
+            not before_event
+            and remote_event is not None
             and remote_event.is_state()
             and remote_event.rejected_reason is None
         ):
@@ -2867,18 +3001,34 @@ class FederationEventHandler:
                 remote_event.event_id
             )
 
+        if incomplete and require_complete_state:
+            # The caller is about to authorise a new event against this state.
+            # Authorising against an incomplete state can accept an event the real
+            # state would reject (for example a member event that was later banned),
+            # so fail instead of degrading.
+            raise IncompleteStateError(incomplete, state_map)
+
         return state_map
 
     @trace
     @tag_args
     async def _get_state_and_persist(
-        self, destination: str, room_id: str, event_id: str
+        self,
+        destination: str,
+        room_id: str,
+        event_id: str,
+        timeout: int | None = None,
+        fetch_event: bool = True,
     ) -> None:
         """Get the complete room state at a given event, and persist any new events
         as outliers"""
         room_version = await self._store.get_room_version(room_id)
         auth_events, state_events = await self._federation_client.get_room_state(
-            destination, room_id, event_id=event_id, room_version=room_version
+            destination,
+            room_id,
+            event_id=event_id,
+            room_version=room_version,
+            timeout=timeout,
         )
         logger.info("/state returned %i events", len(auth_events) + len(state_events))
 
@@ -2887,9 +3037,12 @@ class FederationEventHandler:
         )
 
         # we also need the event itself.
-        if not await self._store.have_seen_event(room_id, event_id):
+        if fetch_event and not await self._store.have_seen_event(room_id, event_id):
             await self._get_events_and_persist(
-                destination=destination, room_id=room_id, event_ids=(event_id,)
+                destination=destination,
+                room_id=room_id,
+                event_ids=(event_id,),
+                timeout=timeout,
             )
 
     @trace
@@ -3094,7 +3247,11 @@ class FederationEventHandler:
     @trace
     @tag_args
     async def _get_events_and_persist(
-        self, destination: str, room_id: str, event_ids: StrCollection
+        self,
+        destination: str,
+        room_id: str,
+        event_ids: StrCollection,
+        timeout: int | None = None,
     ) -> None:
         """Fetch the given events from a server, and persist them as outliers.
 
@@ -3125,6 +3282,7 @@ class FederationEventHandler:
                         [destination],
                         event_id,
                         room_version,
+                        timeout=timeout,
                     )
                     if pulled_pdu_info is None:
                         logger.warning(

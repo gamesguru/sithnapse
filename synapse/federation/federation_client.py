@@ -665,6 +665,7 @@ class FederationClient(FederationBase):
         room_id: str,
         event_id: str,
         room_version: RoomVersion,
+        timeout: int | None = None,
     ) -> tuple[list[EventBase], list[EventBase]]:
         """Calls the /state endpoint to fetch the state at a particular point
         in the room.
@@ -685,6 +686,7 @@ class FederationClient(FederationBase):
             destination,
             room_id,
             event_id,
+            **({} if timeout is None else {"timeout": timeout}),
         )
         state_events = result.state
         auth_events = result.auth_events
