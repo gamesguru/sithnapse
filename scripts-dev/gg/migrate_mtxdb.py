@@ -1230,13 +1230,18 @@ def _check_checkpoint_bootstrap(step: Step, result: StepResult) -> dict[str, Any
     except (ValueError, IndexError) as error:
         raise MigrationError(f"{step.name} has no --dir store argument") from error
 
+    # A pool with no packfiles is skipped by `mtxdb sync -t all` and keeps its
+    # old checkpoint; the target build still opens the store read-only. Only
+    # pack-backed pools must have been rewritten.
     checkpoints = [
         pool / "index.checkpoint"
         for pool in _pool_dirs(store)
-        if (pool / "index.checkpoint").is_file()
+        if (pool / "index.checkpoint").is_file() and any(pool.glob("pack_*.pack"))
     ]
     if not checkpoints:
-        raise MigrationError(f"{step.name} left no index checkpoints in {store}")
+        raise MigrationError(
+            f"{step.name} left no pack-backed index checkpoints in {store}"
+        )
     wrong = []
     for path in checkpoints:
         magic = path.read_bytes()[:8]
@@ -1710,6 +1715,7 @@ def _self_test() -> int:
         pool.mkdir(parents=True)
         (store / "db.meta").write_bytes(b"meta")
         (pool / "wal.bin").write_bytes(b"x")
+        (pool / "pack_0000000000000001.pack").write_bytes(b"pack")
         store_backup = root / "store-backup"
         (store_backup / "mtpl-state").mkdir(parents=True)
         (store_backup / "db.meta").write_bytes(b"meta")
@@ -2104,6 +2110,13 @@ def _self_test() -> int:
         checkpoint = store / "mtpl-state" / "index.checkpoint"
         good_checkpoint = checkpoint.read_bytes()
         assert good_checkpoint[:8] == b"MTXI0002"
+        _check_checkpoint_bootstrap(
+            bootstrap_step, StepResult(0, "", "", bootstrap_step.argv)
+        )
+        # A pool without packfiles keeps its old checkpoint and is ignored.
+        no_pack = store / "mtpl-srvinfo"
+        no_pack.mkdir()
+        (no_pack / "index.checkpoint").write_bytes(b"MTXI0001" + bytes(96))
         _check_checkpoint_bootstrap(
             bootstrap_step, StepResult(0, "", "", bootstrap_step.argv)
         )
