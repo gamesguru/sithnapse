@@ -4129,6 +4129,11 @@ properties:
       When we need to fetch a signing key, each server is tried in parallel.
 
 
+      These servers are also preferred, if they are in the room, when we need
+      the room state before an old event and the server we got the event from
+      does not have it.
+
+
       Normally, the connection to the key server is validated via TLS
       certificates. Additional security can be provided by configuring a `verify
       key`, which will make synapse check that the response is signed by that

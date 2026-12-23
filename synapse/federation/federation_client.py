@@ -603,10 +603,17 @@ class FederationClient(FederationBase):
     @trace
     @tag_args
     async def get_room_state_ids(
-        self, destination: str, room_id: str, event_id: str
+        self,
+        destination: str,
+        room_id: str,
+        event_id: str,
+        timeout: int | None = None,
     ) -> tuple[list[str], list[str]]:
         """Calls the /state_ids endpoint to fetch the state at a particular point
         in the room, and the auth events for the given event
+
+        Args:
+            timeout: How long to wait for each request, in ms. None for the default.
 
         Returns:
             a tuple of (state event_ids, auth event_ids)
@@ -614,9 +621,14 @@ class FederationClient(FederationBase):
         Raises:
             InvalidResponseError: if fields in the response have the wrong type.
         """
-        result = await self.transport_layer.get_room_state_ids(
-            destination, room_id, event_id=event_id
-        )
+        if timeout is None:
+            result = await self.transport_layer.get_room_state_ids(
+                destination, room_id, event_id=event_id
+            )
+        else:
+            result = await self.transport_layer.get_room_state_ids(
+                destination, room_id, event_id=event_id, timeout=timeout
+            )
 
         state_event_ids = result["pdu_ids"]
         auth_event_ids = result.get("auth_chain_ids", [])

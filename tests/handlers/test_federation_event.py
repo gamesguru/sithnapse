@@ -18,8 +18,10 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
-from typing import cast
+from typing import Callable, cast
 from unittest import mock
+
+from parameterized import parameterized
 
 from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
@@ -2177,6 +2179,319 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
                 bert_member_event.event_id,
                 "Rejected kick event unexpectedly became part of room state.",
             )
+
+
+class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
+    """What we do with backfilled events whose state the sender does not have."""
+
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+    ]
+
+    NOTARY = "notary.example.com"
+    THIRD = "third.example.com"
+
+    def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
+        self.transport = mock.Mock(
+            spec=["get_room_state_ids", "get_room_state", "get_event", "get_event_auth"]
+        )
+        self.transport.get_room_state_ids = mock.AsyncMock(
+            side_effect=self._get_room_state_ids
+        )
+        self.transport.get_room_state = mock.AsyncMock(
+            return_value=StateRequestResponse(auth_events=[], state=[])
+        )
+        for method in ("get_event", "get_event_auth"):
+            setattr(
+                self.transport,
+                method,
+                mock.AsyncMock(
+                    side_effect=HttpResponseException(404, "Not Found", b"{}")
+                ),
+            )
+        return self.setup_test_homeserver(federation_transport_client=self.transport)
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        super().prepare(reactor, clock, hs)
+        self.store = hs.get_datastores().main
+        self.handler = hs.get_federation_event_handler()
+
+        # server -> its answer to `/state_ids`. Anyone not listed answers 404.
+        self.answers: dict[str, list[str] | Exception] = {}
+        self.asked: list[str] = []
+
+        user_id = self.register_user("kermit", "test")
+        self.tok = self.login("kermit", "test")
+        self.room_id = self.helper.create_room_as(user_id, tok=self.tok)
+        self.sender = f"@user:{self.OTHER_SERVER_NAME}"
+        self._join(self.sender)
+        self._join(f"@user:{self.THIRD}")
+        self.state = self.get_success(
+            self.store.get_partial_current_state_ids(self.room_id)
+        )
+
+    def default_config(self) -> JsonDict:
+        config = super().default_config()
+        config["trusted_key_servers"] = [{"server_name": self.NOTARY}]
+        return config
+
+    async def _get_room_state_ids(
+        self, destination: str, room_id: str, event_id: str, timeout: int | None = None
+    ) -> JsonDict:
+        self.asked.append(destination)
+        if destination != self.OTHER_SERVER_NAME:
+            self.assertIsNotNone(timeout)
+        answer = self.answers.get(
+            destination, HttpResponseException(404, "Not Found", b"{}")
+        )
+        if isinstance(answer, Exception):
+            raise answer
+        return {"pdu_ids": answer, "auth_chain_ids": []}
+
+    def _join(self, user_id: str) -> None:
+        self.get_success(
+            event_injection.inject_member_event(self.hs, self.room_id, user_id, "join")
+        )
+
+    def _event(
+        self,
+        prevs: list[str],
+        depth: int = 12,
+        auth_events: list[str] | None = None,
+        **fields: object,
+    ) -> EventBase:
+        if auth_events is None:
+            # The create event is implicit in the default room version.
+            auth_events = [
+                self.state[("m.room.power_levels", "")],
+                self.state[("m.room.member", self.sender)],
+            ]
+        return make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.message",
+                    "room_id": self.room_id,
+                    "sender": self.sender,
+                    "prev_events": prevs,
+                    "auth_events": auth_events,
+                    "origin_server_ts": 1,
+                    "depth": depth,
+                    "content": {"body": "old", "msgtype": "m.text"},
+                    **fields,
+                }
+            ),
+            self.get_success(self.store.get_room_version(self.room_id)),
+        )
+
+    def _pull(self, *events: EventBase, backfilled: bool = True) -> None:
+        with LoggingContext(name="test", server_name=self.hs.hostname):
+            self.get_success(
+                self.handler._process_pulled_events(
+                    self.OTHER_SERVER_NAME, events, backfilled=backfilled
+                )
+            )
+        # Events which failed before are retried in the background.
+        self.pump(0.1)
+
+    def _stored(self, event: EventBase) -> EventBase | None:
+        return self.get_success(
+            self.store.get_event(event.event_id, allow_none=True, allow_rejected=True)
+        )
+
+    def _in_timeline(self, event: EventBase) -> bool:
+        return bool(
+            self.get_success(self.store.have_events_in_timeline([event.event_id]))
+        )
+
+    def _failed_attempts(self, event: EventBase) -> int:
+        return (
+            self.get_success(
+                self.store.db_pool.simple_select_one_onecol(
+                    table="event_failed_pull_attempts",
+                    keyvalues={"event_id": event.event_id},
+                    retcol="num_attempts",
+                    allow_none=True,
+                )
+            )
+            or 0
+        )
+
+    def _backfill_points(self) -> list[str]:
+        points = self.get_success(
+            self.store.get_backfill_points_in_room(self.room_id, 1000, 100)
+        )
+        return [event_id for event_id, _ in points]
+
+    def _state_ids(self) -> list[str]:
+        return list(self.state.values())
+
+    def test_notary_has_the_state(self) -> None:
+        self._join(f"@user:{self.NOTARY}")
+        self.answers[self.NOTARY] = self._state_ids()
+        event = self._event(["$gap"])
+        self._pull(event)
+
+        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.NOTARY])
+        self.assertTrue(self._in_timeline(event))
+        # The notary's answer is used, not the current state (in which it is joined).
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_state_ids_for_event(
+                event.event_id
+            )
+        )
+        self.assertEqual(state, dict(self.state))
+
+    def test_empty_answer_from_sender_is_not_an_answer(self) -> None:
+        self.answers[self.OTHER_SERVER_NAME] = []
+        self.answers[self.THIRD] = self._state_ids()
+        event = self._event(["$gap"])
+        self._pull(event)
+        self.assertTrue(self._in_timeline(event))
+
+    def test_notary_outside_the_room_is_not_asked(self) -> None:
+        self.answers[self.NOTARY] = self._state_ids()
+        event = self._event(["$gap"])
+        self._pull(event)
+        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.THIRD])
+        self.assertFalse(self._in_timeline(event))
+
+    @parameterized.expand(
+        [
+            ("empty", lambda state: []),
+            ("withheld", lambda state: [*state, "$withheld_ban"]),
+            ("no_create", lambda state: state[1:]),
+            ("down", lambda state: RequestSendFailed(OSError(), can_retry=False)),
+        ]
+    )
+    def test_unusable_answer_moves_on_to_the_next_server(
+        self, _name: str, answer: Callable[[list[str]], list[str] | Exception]
+    ) -> None:
+        self._join(f"@user:{self.NOTARY}")
+        state = [self.state[("m.room.create", "")]] + [
+            e for k, e in self.state.items() if k != ("m.room.create", "")
+        ]
+        self.answers[self.NOTARY] = answer(state)
+        self.answers[self.THIRD] = state
+        event = self._event(["$gap"])
+        self._pull(event)
+        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.NOTARY, self.THIRD])
+        self.assertTrue(self._in_timeline(event))
+
+    def test_known_parent_is_enough(self) -> None:
+        known = self.helper.send(self.room_id, "hello", tok=self.tok)["event_id"]
+        event = self._event([known, "$gap"])
+        self._pull(event)
+        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME])
+        self.assertTrue(self._in_timeline(event))
+
+    def test_only_for_backfill(self) -> None:
+        self.answers[self.THIRD] = self._state_ids()
+        event = self._event(["$gap"])
+        self._pull(event, backfilled=False)
+        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME])
+        self.assertIsNone(self._stored(event))
+
+    def test_event_without_state_is_kept_and_recovers(self) -> None:
+        """If nobody has the state then the event is stored but is still a gap."""
+        event = self._event(["$gap"], depth=11)
+        child = self._event([event.event_id], depth=12)
+        self.answers[self.OTHER_SERVER_NAME] = self._state_ids()
+        self._pull(child)
+        self.assertTrue(self._in_timeline(child))
+        self.assertEqual(self._backfill_points(), [event.event_id])
+
+        self.answers.clear()
+        self._pull(event)
+        stored = self._stored(event)
+        assert stored is not None
+        self.assertTrue(stored.internal_metadata.is_outlier())
+        self.assertIsNone(stored.rejected_reason)
+        self.assertFalse(self._in_timeline(event))
+        messages = self.make_request(
+            "GET",
+            f"/rooms/{self.room_id}/messages?dir=b&limit=100",
+            access_token=self.tok,
+        ).json_body["chunk"]
+        self.assertNotIn(event.event_id, [e["event_id"] for e in messages])
+
+        # It is still a gap, which we back off from and then offer again.
+        self.assertEqual(self._failed_attempts(event), 1)
+        self.assertEqual(self._backfill_points(), [])
+        self.reactor.advance(3 * 60 * 60)
+        self.assertEqual(self._backfill_points(), [event.event_id])
+
+        # The caller's copy must still be usable, so pass the same one again.
+        self.answers[self.THIRD] = self._state_ids()
+        self._pull(event)
+        self.assertTrue(self._in_timeline(event))
+        self.assertEqual(self._failed_attempts(event), 0)
+        self.assertNotIn(event.event_id, self._backfill_points())
+        self.assertIn("$gap", self._backfill_points())
+
+    def test_servers_are_not_asked_again_immediately(self) -> None:
+        self.answers[self.THIRD] = HttpResponseException(500, "Oops", b"{}")
+        self._pull(self._event(["$gap"]))
+        self.assertEqual(self.asked.count(self.THIRD), 1)
+        self._pull(self._event(["$gap"], depth=13))
+        self.assertEqual(self.asked.count(self.THIRD), 1)
+
+    def test_event_which_fails_auth_is_not_kept(self) -> None:
+        power_levels = self.state[("m.room.power_levels", "")]
+        for auth_events in ([power_levels], [power_levels, "$unknown"]):
+            event = self._event(["$gap"], auth_events=auth_events)
+            self._pull(event)
+            self.assertIsNone(self._stored(event))
+            self.assertEqual(self._failed_attempts(event), 1)
+
+    def test_event_acting_on_another_is_not_kept(self) -> None:
+        """A redaction or edit takes effect even if it is stored as an outlier."""
+        target = self.helper.send(self.room_id, "hello", tok=self.tok)["event_id"]
+        redaction = self._event(
+            ["$gap"], type="m.room.redaction", content={"redacts": target}
+        )
+        edit = self._event(
+            ["$gap"],
+            content={
+                "body": "*",
+                "msgtype": "m.text",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+            },
+        )
+        for event in (redaction, edit):
+            self._pull(event)
+            self.assertIsNone(self._stored(event))
+            self.assertEqual(self._failed_attempts(event), 1)
+
+    @parameterized.expand([(RoomVersions.V10, False), (RoomVersions.V12, True)])
+    def test_server_order(self, version: RoomVersion, has_co_creators: bool) -> None:
+        create = mock.Mock(
+            sender="@a:creator",
+            room_version=version,
+            content={"additional_creators": ["@b:cocreator", "@c:gone"]},
+        )
+        event = mock.Mock(room_id=self.room_id, sender="@d:sender")
+        # Longest in the room first.
+        hosts = ("old", "test", "dest", "sender", "cocreator", "creator", self.NOTARY)
+        with (
+            mock.patch.object(
+                self.store,
+                "get_create_event_for_room",
+                new=mock.AsyncMock(return_value=create),
+            ),
+            mock.patch.object(
+                self.store,
+                "get_current_hosts_in_room_ordered",
+                new=mock.AsyncMock(return_value=hosts),
+            ),
+        ):
+            servers = self.get_success(
+                self.handler._get_state_fallback_servers("dest", event)
+            )
+        expected = [self.NOTARY, "creator"]
+        expected += ["cocreator", "sender"] if has_co_creators else ["sender", "old"]
+        self.assertEqual(servers, expected)
 
 
 class IsStateDagConnectedTests(unittest.TestCase):

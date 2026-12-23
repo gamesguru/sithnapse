@@ -70,7 +70,11 @@ class TransportLayerClient:
         self.client.shutdown()
 
     async def get_room_state_ids(
-        self, destination: str, room_id: str, event_id: str
+        self,
+        destination: str,
+        room_id: str,
+        event_id: str,
+        timeout: int | None = None,
     ) -> JsonDict:
         """Requests the IDs of all state for a given room at the given event.
 
@@ -79,6 +83,7 @@ class TransportLayerClient:
                 to get the state from.
             room_id: the room we want the state of
             event_id: The event we want the context at.
+            timeout: How long to wait for each request, in ms. None for the default.
 
         Returns:
             Results in a dict received from the remote homeserver.
@@ -90,6 +95,7 @@ class TransportLayerClient:
             destination,
             path=path,
             args={"event_id": event_id},
+            timeout=timeout,
             try_trailing_slash_on_400=True,
         )
 
