@@ -1962,7 +1962,6 @@ class FederationEventHandler:
             first_context = await self._compute_event_context_with_maybe_missing_prevs(
                 origin,
                 first,
-                allow_current_state_fallback=True,
                 require_complete_state=False,
             )
         except Exception:
@@ -2073,7 +2072,6 @@ class FederationEventHandler:
                 context = await self._compute_event_context_with_maybe_missing_prevs(
                     origin,
                     event,
-                    allow_current_state_fallback=backfilled,
                     require_complete_state=False,
                 )
                 await self._process_received_pdu(
@@ -2089,7 +2087,6 @@ class FederationEventHandler:
                 context = await self._compute_event_context_with_maybe_missing_prevs(
                     origin,
                     event,
-                    allow_current_state_fallback=backfilled,
                     require_complete_state=False,
                 )
 
@@ -2137,7 +2134,6 @@ class FederationEventHandler:
         event: EventBase,
         *,
         ignore_pull_backoff: bool = False,
-        allow_current_state_fallback: bool = False,
         require_complete_state: bool = True,
         tolerate_unfetchable_prevs: bool = False,
     ) -> EventContext:
@@ -2254,7 +2250,6 @@ class FederationEventHandler:
 
             # state_maps is a list of mappings from (type, state_key) to event_id
             state_maps: list[StateMap[str]] = []
-            state_fetch_failed = False
 
             # Ask the remote server for the states we don't
             # know about
@@ -2283,7 +2278,6 @@ class FederationEventHandler:
                             dest,
                             known_missing,
                         )
-                        state_fetch_failed = True
                         continue
 
                     # note that if any of the missing prevs share missing state or
@@ -2314,7 +2308,6 @@ class FederationEventHandler:
                             # The caller will authorise against this state, so
                             # a failed lookup must not degrade to partial state.
                             raise
-                        state_fetch_failed = True
                         logger.warning(
                             "_compute_event_context_with_maybe_missing_prevs(event_id=%s): "
                             "failed to fetch state for missing prev_event %s from %s: %s. "
@@ -2349,30 +2342,6 @@ class FederationEventHandler:
                     self._store, self._state_deletion_store
                 ),
             )
-
-            if not state_map:
-                if allow_current_state_fallback and state_fetch_failed:
-                    # This is a backfilled event. The remote has lost the state
-                    # at its prev_events entirely (the lookup failed rather than
-                    # returning a definite state). We cannot drop the event:
-                    # old history which can't describe its state still belongs
-                    # in the timeline. Assume the state did not change between
-                    # the missing prev_events and now. This is only used for
-                    # pulled historical events, never for an event pushed to us
-                    # live, and never when the remote gave us a definite (if
-                    # empty) state.
-                    state_map = dict(
-                        await self._state_storage_controller.get_current_state_ids(
-                            room_id, await_full_state=False
-                        )
-                    )
-                    logger.warning(
-                        "_compute_event_context_with_maybe_missing_prevs(event_id=%s): "
-                        "could not fetch the state before the event; falling back to "
-                        "the room's current state (%d events)",
-                        event_id,
-                        len(state_map),
-                    )
 
             if not state_map:
                 # We could not establish any state before the event (for
