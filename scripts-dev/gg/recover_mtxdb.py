@@ -46,6 +46,7 @@ import subprocess
 import sys
 import zlib
 from pathlib import Path
+from typing import Mapping
 
 MAGIC = b"MTXVERS2"
 POOLS = (("state", "mtpl-state"), ("events", "mtpl-event"))
@@ -83,12 +84,18 @@ def wal_header(mtxdb: str, root: Path) -> tuple[int, dict[str, int]]:
         sys.exit(f"{root}/wal.bin: not an mtxdb shared WAL")
     base_lsn = struct.unpack("<Q", header[0x14:0x1C])[0]
     count = struct.unpack("<I", header[0x1C:0x20])[0]
-    marks = [
-        struct.unpack("<Q", header[0x20 + 8 * i : 0x28 + 8 * i])[0]
-        for i in range(count)
-    ]
+
+    marks = []
+    for i in range(count):
+        _from = 0x20 + 8 * i
+        _stop = 0x28 + 8 * i
+        marks.append(struct.unpack("<Q", header[_from:_stop])[0])
+
     report = subprocess.run(
-        [mtxdb, "-d", str(root), "meta", "wal"], capture_output=True, text=True
+        [mtxdb, "-d", str(root), "meta", "wal"],
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout
     match = re.search(r"base_lsn=(\d+)", report)
     if not match or int(match.group(1)) != base_lsn:
@@ -108,7 +115,10 @@ def wal_group_count(mtxdb: str, root: Path) -> int:
     per-pool count cannot hide pending shared-WAL data.
     """
     report = subprocess.run(
-        [mtxdb, "-d", str(root), "meta", "wal"], capture_output=True, text=True
+        [mtxdb, "-d", str(root), "meta", "wal"],
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout
     shared_wal = (root / "wal.bin").resolve()
     for line in report.splitlines():
@@ -150,7 +160,61 @@ def deleted_collections(root: Path, directory: str) -> set[str]:
     data = path.read_bytes()
     if len(data) % 16:
         sys.exit(f"{path}: malformed deleted.collections (not 16-byte ids)")
-    return {"0x" + data[start : start + 16].hex() for start in range(0, len(data), 16)}
+
+    results = set()
+    for start in range(0, len(data), 16):
+        _end = start + 16
+        results.add("0x" + data[start:_end].hex())
+    return results
+
+
+def _pack_frames(
+    mtxdb: str, root: Path, pool: str, pack: Path
+) -> dict[tuple[str, str], tuple[str, bool]]:
+    """Map each frame key in one pack to `(value digest, removed marker)`."""
+    pack_id = pack.stem.removeprefix("pack_")
+    out = subprocess.run(
+        [
+            mtxdb,
+            "-d",
+            str(root),
+            "-t",
+            pool,
+            "packs",
+            "dump",
+            "--pack",
+            f"0x{pack_id}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    latest: dict[tuple[str, str], tuple[str, bool]] = {}
+    with open(pack, "rb") as pack_file:
+        for line in out.splitlines():
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            offset = int(rec["offset"])
+            # Frame layout: u32 length, then the flags byte.
+            pack_file.seek(offset + 4)
+            flags = pack_file.read(1)
+            if not flags:
+                sys.exit(f"{pack}: truncated frame at offset {offset}")
+            digest = hashlib.sha256(
+                (
+                    rec.get("payload_base64", "")
+                    # `{}` and `null` both mean "no metadata" (a repack rewrites
+                    # one as the other); anything else is part of the value.
+                    + json.dumps(rec.get("metadata") or {}, sort_keys=True)
+                ).encode()
+            ).hexdigest()
+            latest[(rec["collection_id"], rec["node_id"])] = (
+                digest,
+                bool(flags[0] & _FLAG_REMOVED),
+            )
+    return latest
 
 
 def record_latest(
@@ -173,47 +237,7 @@ def record_latest(
         key=_pack_order_key,
     )
     for pack in packs:
-        pack_id = pack.stem.removeprefix("pack_")
-        out = subprocess.run(
-            [
-                mtxdb,
-                "-d",
-                str(root),
-                "-t",
-                pool,
-                "packs",
-                "dump",
-                "--pack",
-                f"0x{pack_id}",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        with open(pack, "rb") as pack_file:
-            for line in out.splitlines():
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                offset = int(rec["offset"])
-                # Frame layout: u32 length, then the flags byte.
-                pack_file.seek(offset + 4)
-                flags = pack_file.read(1)
-                if not flags:
-                    sys.exit(f"{pack}: truncated frame at offset {offset}")
-                digest = hashlib.sha256(
-                    (
-                        rec.get("payload_base64", "")
-                        # `{}` and `null` both mean "no metadata" (a repack rewrites
-                        # one as the other); anything else is part of the value.
-                        + json.dumps(rec.get("metadata") or {}, sort_keys=True)
-                    ).encode()
-                ).hexdigest()
-                latest[(rec["collection_id"], rec["node_id"])] = (
-                    digest,
-                    bool(flags[0] & _FLAG_REMOVED),
-                )
+        latest.update(_pack_frames(mtxdb, root, pool, pack))
     live_latest = {
         key: digest for key, (digest, removed) in latest.items() if not removed
     }
@@ -245,10 +269,17 @@ def read_versions(path: Path) -> set[bytes]:
         return set()
     if zlib.crc32(data[:-4]) & 0xFFFFFFFF != struct.unpack("<I", data[-4:])[0]:
         return set()
-    return {data[20 + 24 * i : 36 + 24 * i] for i in range(count)}
+
+    results = set()
+    for i in range(count):
+        _from = 20 + 24 * i
+        _stop = 36 + 24 * i
+        results.add(data[_from:_stop])
+    return results
 
 
 def write_versions(path: Path, ids: set[bytes], lsn: int) -> None:
+    """Atomically write a conservative `index.versions` baseline."""
     body = (
         MAGIC
         + struct.pack("<Q", lsn)
@@ -260,8 +291,9 @@ def write_versions(path: Path, ids: set[bytes], lsn: int) -> None:
     tmp.replace(path)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def _parse_args() -> argparse.Namespace:
+    """Parse the recovery command line."""
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n", maxsplit=1)[0])
     ap.add_argument("--broken", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument(
@@ -279,17 +311,14 @@ def main() -> int:
         type=Path,
         help="a frozen copy of the newer root in service; refuse if it differs",
     )
-    args = ap.parse_args()
+    return ap.parse_args()
 
-    broken_root = args.broken.resolve()
-    output_path = args.out.resolve()
-    if output_path == broken_root or broken_root in output_path.parents:
-        sys.exit(f"refusing output destination inside broken root: {args.out}")
-    if args.out.exists():
-        sys.exit(f"refusing to overwrite {args.out}")
 
-    base_lsn, marks = wal_header(args.mtxdb, args.broken)
-    lsns = {}
+def _resolve_lsns(
+    base_lsn: int, marks: Mapping[str, int], args: argparse.Namespace
+) -> dict[str, int]:
+    """Apply and bounds-check the per-pool baseline LSN overrides."""
+    lsns: dict[str, int] = {}
     for pool, override in (("state", args.state_lsn), ("events", args.events_lsn)):
         mark = marks.get(pool, 0)
         lsn = override if override is not None else mark
@@ -300,6 +329,111 @@ def main() -> int:
                 "skip retained WAL groups."
             )
         lsns[pool] = lsn
+    return lsns
+
+
+def _compare_against_active(mtxdb: str, active_root: Path, recovered: Path) -> int:
+    """Count logical records where `recovered` differs from the active root."""
+    problems = 0
+    for pool, directory in POOLS:
+        if not ((recovered / directory).is_dir() or (active_root / directory).is_dir()):
+            continue
+        ours = record_latest(mtxdb, recovered, pool, directory)
+        theirs = record_latest(mtxdb, active_root, pool, directory)
+        new = len(theirs.keys() - ours.keys())
+        gone = len(ours.keys() - theirs.keys())
+        changed = sum(1 for k in ours.keys() & theirs.keys() if ours[k] != theirs[k])
+        print(
+            f"{pool}: active vs recovered -> new {new}, missing {gone}, "
+            f"changed value {changed}"
+        )
+        problems += new + gone + changed
+    return problems
+
+
+def _check_active_wal(mtxdb: str, broken_root: Path, active_root: Path) -> int:
+    """Refuse pending active WAL; return the broken root's retained WAL groups."""
+    groups = wal_group_count(mtxdb, active_root)
+    if groups:
+        sys.exit(
+            f"the active root's WAL still holds {groups} group(s) that a pack "
+            "scan cannot see; this script does not merge them. Refusing."
+        )
+    broken_wal_groups = wal_group_count(mtxdb, broken_root)
+    if not broken_wal_groups:
+        # No retained WAL mutations to replay, so the physical packs are the
+        # post-replay contents.
+        if _compare_against_active(mtxdb, active_root, broken_root):
+            sys.exit(
+                "the active root differs from the broken one; this script does "
+                "not merge. Refusing."
+            )
+    else:
+        print(
+            f"broken root retains {broken_wal_groups} WAL group(s); comparing "
+            "after replaying the recovered copy"
+        )
+    return broken_wal_groups
+
+
+def _write_baselines(
+    args: argparse.Namespace,
+    frames: Mapping[str, Mapping[tuple[str, str], str]],
+    lsns: Mapping[str, int],
+) -> None:
+    """Write each existing pool's conservative baseline into the output copy."""
+    out = args.out
+    for pool, directory in POOLS:
+        pool_dir = out / directory
+        if not pool_dir.is_dir():
+            continue
+        path = pool_dir / "index.versions"
+        # Enumerate from the physical pack frames; the index-based report is
+        # only added to, never relied on: a collection missing from the baseline
+        # would restart at version 0.
+        ids = read_versions(path) | collection_ids(args.mtxdb, out, pool)
+        ids |= {
+            bytes.fromhex(collection[2:]) for collection, _node in frames.get(pool, {})
+        }
+        for other in args.also_ids:
+            ids |= collection_ids(args.mtxdb, other, pool)
+        write_versions(path, ids, lsns[pool])
+        print(f"{pool}: {len(ids)} collections, baseline LSN {lsns[pool]}")
+
+
+def _replay_and_compare(mtxdb: str, out: Path, active_root: Path) -> None:
+    """Replay the retained WAL into the copy, then compare it with active."""
+    result = subprocess.run(
+        [mtxdb, "-d", str(out), "reclaim-wal"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        sys.exit(
+            f"failed to replay/checkpoint the recovered copy: "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    if _compare_against_active(mtxdb, active_root, out):
+        sys.exit(
+            "the active root differs from the replayed recovery; this script "
+            "does not merge. Refusing."
+        )
+
+
+def main() -> int:
+    """Recover a copy of the broken root and write its version baselines."""
+    args = _parse_args()
+
+    broken_root = args.broken.resolve()
+    output_path = args.out.resolve()
+    if output_path == broken_root or broken_root in output_path.parents:
+        sys.exit(f"refusing output destination inside broken root: {args.out}")
+    if args.out.exists():
+        sys.exit(f"refusing to overwrite {args.out}")
+
+    base_lsn, marks = wal_header(args.mtxdb, args.broken)
+    lsns = _resolve_lsns(base_lsn, marks, args)
     print(f"WAL base_lsn {base_lsn}; marks {marks}; using {lsns}")
 
     frames = {
@@ -309,91 +443,18 @@ def main() -> int:
     }
 
     active_root = args.active
-
-    def compare_against_active(recovered: Path) -> int:
-        """Count logical records where `recovered` differs from the active root."""
-        assert active_root is not None
-        problems = 0
-        for pool, directory in POOLS:
-            if not (
-                (recovered / directory).is_dir() or (active_root / directory).is_dir()
-            ):
-                continue
-            ours = record_latest(args.mtxdb, recovered, pool, directory)
-            theirs = record_latest(args.mtxdb, active_root, pool, directory)
-            new = len(theirs.keys() - ours.keys())
-            gone = len(ours.keys() - theirs.keys())
-            changed = sum(
-                1 for k in ours.keys() & theirs.keys() if ours[k] != theirs[k]
-            )
-            print(
-                f"{pool}: active vs recovered -> new {new}, missing {gone}, "
-                f"changed value {changed}"
-            )
-            problems += new + gone + changed
-        return problems
-
     broken_wal_groups = 0
-    if args.active:
-        groups = wal_group_count(args.mtxdb, args.active)
-        if groups:
-            sys.exit(
-                f"the active root's WAL still holds {groups} group(s) that a pack "
-                "scan cannot see; this script does not merge them. Refusing."
-            )
-        broken_wal_groups = wal_group_count(args.mtxdb, args.broken)
-        if not broken_wal_groups:
-            # No retained WAL mutations to replay, so the physical packs are the
-            # post-replay contents.
-            if compare_against_active(args.broken):
-                sys.exit(
-                    "the active root differs from the broken one; this script does "
-                    "not merge. Refusing."
-                )
-        else:
-            print(
-                f"broken root retains {broken_wal_groups} WAL group(s); comparing "
-                "after replaying the recovered copy"
-            )
+    if active_root:
+        broken_wal_groups = _check_active_wal(args.mtxdb, broken_root, active_root)
 
     shutil.copytree(args.broken, args.out, symlinks=False)
+    _write_baselines(args, frames, lsns)
 
-    for pool, directory in POOLS:
-        pool_dir = args.out / directory
-        if not pool_dir.is_dir():
-            continue
-        path = pool_dir / "index.versions"
-        # Enumerate from the physical pack frames; the index-based report is
-        # only added to, never relied on: a collection missing from the baseline
-        # would restart at version 0.
-        ids = read_versions(path) | collection_ids(args.mtxdb, args.out, pool)
-        ids |= {
-            bytes.fromhex(collection[2:]) for collection, _node in frames.get(pool, {})
-        }
-        for other in args.also_ids:
-            ids |= collection_ids(args.mtxdb, other, pool)
-        write_versions(path, ids, lsns[pool])
-        print(f"{pool}: {len(ids)} collections, baseline LSN {lsns[pool]}")
-
-    if args.active and broken_wal_groups:
+    if active_root and broken_wal_groups:
         # The baseline now lets the recovered copy open and replay its retained
         # WAL. Materialize that replay into the copy so the comparison sees the
         # same post-replay contents the server will.
-        result = subprocess.run(
-            [args.mtxdb, "-d", str(args.out), "reclaim-wal"],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            sys.exit(
-                f"failed to replay/checkpoint the recovered copy: "
-                f"{result.stderr.strip() or result.stdout.strip()}"
-            )
-        if compare_against_active(args.out):
-            sys.exit(
-                "the active root differs from the replayed recovery; this script "
-                "does not merge. Refusing."
-            )
+        _replay_and_compare(args.mtxdb, output_path, active_root)
 
     print(f"wrote {args.out}")
     return 0
