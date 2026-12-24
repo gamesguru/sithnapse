@@ -3692,6 +3692,8 @@ pub struct PyMtxdbTransaction {
     /// Timeline rows buffered by `event_timeline_put`, staged at commit under
     /// the timeline lock (see `embedded_timeline`).
     timeline_rows: Mutex<Vec<embedded_timeline::TimelineRow>>,
+    /// Event to state group changes, staged when this transaction commits.
+    state_group_changes: Mutex<Vec<(String, Option<i64>)>>,
 }
 
 impl PyMtxdbTransaction {
@@ -3703,6 +3705,16 @@ impl PyMtxdbTransaction {
     }
 
     /// Take the buffered timeline rows, leaving the buffer empty.
+    /// Stage the buffered state group changes. The counts they move are shared
+    /// with other writers, so they are read as late as possible.
+    fn stage_state_group_changes(&self) -> Result<(), StorageError> {
+        let changes =
+            std::mem::take(&mut *self.state_group_changes.lock().map_err(|_| {
+                StorageError::Io(std::io::Error::other("state group buffer poisoned"))
+            })?);
+        stage_event_state_groups(&self.inner, &last_state_group_changes(changes)).map(|_| ())
+    }
+
     fn take_timeline_rows(&self) -> Result<Vec<embedded_timeline::TimelineRow>, StorageError> {
         self.timeline_rows
             .lock()
@@ -3988,6 +4000,16 @@ impl PyMtxdbTransaction {
         Ok(())
     }
 
+    /// Buffer what the direct `set_event_state_groups` would write. The changes
+    /// are staged, with the counts they move, when this transaction commits.
+    fn set_event_state_groups(&self, changes: Vec<(String, Option<i64>)>) -> PyResult<()> {
+        self.state_group_changes
+            .lock()
+            .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("state group buffer poisoned"))?
+            .extend(changes);
+        Ok(())
+    }
+
     /// Publish every staged write as one group. After an error, the writes may
     /// or may not have been published, so the transaction must not be aborted.
     ///
@@ -3996,6 +4018,8 @@ impl PyMtxdbTransaction {
     pub fn commit(&self, py: Python<'_>) -> PyResult<f64> {
         py.detach(|| {
             let started = std::time::Instant::now();
+            self.stage_state_group_changes()
+                .map_err(|e| map_transaction_error("stage state groups", e))?;
             let rows = self
                 .take_timeline_rows()
                 .map_err(|e| map_transaction_error("commit", e))?;
@@ -4013,6 +4037,8 @@ impl PyMtxdbTransaction {
     pub fn commit_retryable(&self, py: Python<'_>) -> PyResult<f64> {
         py.detach(|| {
             let started = std::time::Instant::now();
+            self.stage_state_group_changes()
+                .map_err(|e| map_transaction_error("stage state groups", e))?;
             let rows = self
                 .take_timeline_rows()
                 .map_err(|e| map_transaction_error("commit", e))?;
@@ -4100,6 +4126,7 @@ pub fn begin_transaction() -> PyResult<Option<PyMtxdbTransaction>> {
             _database: database,
             finished: AtomicBool::new(false),
             timeline_rows: Mutex::new(Vec::new()),
+            state_group_changes: Mutex::new(Vec::new()),
         }
     }))
 }
@@ -4155,8 +4182,12 @@ pub fn event_json_get(py: Python<'_>, event_ids: Vec<String>) -> PyResult<Vec<Ev
     })
 }
 
-/// Tombstone event records in their room collection and room-only locators in
-/// the State locator collections. Locator-driven: no room_id needed.
+/// Tombstone event records in their room collection. No room id is needed: the
+/// room comes from each event's locator.
+///
+/// The locators are kept. A purged event is still named by the events after it,
+/// and finding those (to backfill the purged history) needs its room. With no
+/// record behind it, the event itself reads as missing.
 #[pyfunction]
 pub fn event_json_delete(py: Python<'_>, event_ids: Vec<String>) -> PyResult<()> {
     assert_writable()?;
@@ -4164,38 +4195,21 @@ pub fn event_json_delete(py: Python<'_>, event_ids: Vec<String>) -> PyResult<()>
         let _guard = EVENT_LOCATOR_WRITE_LOCK.lock().map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err("event locator lock poisoned")
         })?;
-        let state_engine = state_db()?;
         let dag_engine = event_dag_db()?;
-        let node_ids: Vec<NodeId> = event_ids.iter().map(|id| event_node_id(id)).collect();
+        let state_engine = state_db()?;
         let room_collections = resolve_state_events_rooms(&state_engine, &event_ids)?;
 
-        let mut locator_tombs: HashMap<[u8; 16], Vec<(NodeId, NodeData)>> = HashMap::new();
-        let mut dag_tombs: HashMap<[u8; 16], Vec<(NodeId, NodeData)>> = HashMap::new();
-        for (position, room_collection) in room_collections.iter().enumerate() {
-            let identity = node_ids[position];
-            let locator_collection = event_locator_collection_id(&identity);
-            locator_tombs
-                .entry(locator_collection)
-                .or_default()
-                .push((identity, NodeData::new(bytes::Bytes::new())));
+        let mut tombstones: HashMap<[u8; 16], Vec<(NodeId, NodeData)>> = HashMap::new();
+        for (event_id, room_collection) in event_ids.iter().zip(room_collections) {
             if let Some(room_collection) = room_collection {
-                dag_tombs
-                    .entry(*room_collection)
+                tombstones
+                    .entry(room_collection)
                     .or_default()
-                    .push((identity, NodeData::new(bytes::Bytes::new())));
+                    .push((event_node_id(event_id), NodeData::new(bytes::Bytes::new())));
             }
         }
-        // Tombstone the room-local record before its locator. The locator is
-        // the only thing that can find that record again, so removing it first
-        // would strand an unreadable body if the process stopped between the
-        // two writes and the delete was retried.
-        for (collection, pairs) in dag_tombs {
+        for (collection, pairs) in tombstones {
             dag_engine.put_many(&collection, &pairs).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb put error: {e}"))
-            })?;
-        }
-        for (collection, pairs) in locator_tombs {
-            state_engine.put_many(&collection, &pairs).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb put error: {e}"))
             })?;
         }
@@ -4204,12 +4218,9 @@ pub fn event_json_delete(py: Python<'_>, event_ids: Vec<String>) -> PyResult<()>
 }
 
 /// Whole-room purge of the event mirror: drops the room's EventDag collection
-/// outright with `delete_collection`. Locator entries for the room's events
-/// live in the bucketed locator collections and are NOT enumerated here --
-/// `purge_events.py`'s room purge still runs `event_json_delete` over the
-/// room's known event ids first, which tombstones those; any locator left
-/// behind resolves to a now-empty collection and its read falls back to SQL,
-/// so it is never served stale data.
+/// outright with `delete_collection`. The events' locators live in the State
+/// pool and are kept. They then lead to an empty collection, so the events read
+/// as missing.
 #[pyfunction]
 pub fn event_json_purge_room(py: Python<'_>, room_id: String) -> PyResult<()> {
     assert_writable()?;
@@ -4358,6 +4369,15 @@ pub fn get_state_group_refcounts(py: Python<'_>, state_groups: Vec<i64>) -> PyRe
     })
 }
 
+/// One change per event, by record id. If an event is listed twice, the last wins.
+fn last_state_group_changes(changes: Vec<(String, Option<i64>)>) -> Vec<(NodeId, Option<i64>)> {
+    let wanted: BTreeMap<NodeId, Option<i64>> = changes
+        .into_iter()
+        .map(|(event_id, group)| (event_node_id(&event_id), group))
+        .collect();
+    wanted.into_iter().collect()
+}
+
 /// Point events at state groups (`None` removes the mapping) and move the
 /// state groups' reference counts with them.
 ///
@@ -4380,11 +4400,7 @@ pub fn set_event_state_groups(py: Python<'_>, changes: Vec<(String, Option<i64>)
                 "mtxdb state group writes require the shared WAL opened by open_client",
             )
         })?;
-        let wanted: BTreeMap<NodeId, Option<i64>> = changes
-            .into_iter()
-            .map(|(event_id, group)| (event_node_id(&event_id), group))
-            .collect();
-        let wanted: Vec<_> = wanted.into_iter().collect();
+        let wanted = last_state_group_changes(changes);
 
         // A racing writer can make several consecutive reads stale before
         // either side gets a quiet commit window. Each retry is cheap, so keep
@@ -4412,10 +4428,41 @@ fn set_event_state_groups_once(
     database: &Database,
     wanted: &[(NodeId, Option<i64>)],
 ) -> Result<(), StorageError> {
+    let txn = database.begin_transaction();
+    if !stage_event_state_groups(&txn, wanted)? {
+        return txn.abort();
+    }
+
+    #[cfg(test)]
+    {
+        // Only consume a hook meant for one of these events: unrelated writes
+        // must not swallow the test's rendezvous.
+        let hook = STATE_GROUP_TEST_HOOK.lock().ok().and_then(|mut slot| {
+            slot.take_if(|hook| wanted.iter().any(|(node, _)| *node == hook.event))
+        });
+        if let Some(hook) = hook {
+            // Channels, not barriers: if the test side is gone, neither call
+            // can block forever.
+            let _ = hook.staged.send(());
+            let _ = hook.resume.recv();
+        }
+    }
+    txn.commit()
+}
+
+/// Stage mapping changes and the count changes they cause, each expecting the
+/// record it was made from. Call it once per transaction: it does not see
+/// changes already staged. Returns whether anything changed.
+fn stage_event_state_groups(
+    txn: &DatabaseTransaction<'_>,
+    wanted: &[(NodeId, Option<i64>)],
+) -> Result<bool, StorageError> {
+    if wanted.is_empty() {
+        return Ok(false);
+    }
     let state = ShardType::State;
     let mappings = event_state_group_runs().collection_id;
     let counters = kv_room_id();
-    let txn = database.begin_transaction();
 
     let nodes: Vec<NodeId> = wanted.iter().map(|(node, _)| *node).collect();
     let (records, versions) = txn.get_with_record_versions(state, &mappings, &nodes)?;
@@ -4443,7 +4490,7 @@ fn set_event_state_groups_once(
         }
     }
     if deltas.is_empty() {
-        return txn.abort();
+        return Ok(false);
     }
     txn.remove_many(state, mappings, &removed)
         .map_err(StorageError::Io)?;
@@ -4483,22 +4530,7 @@ fn set_event_state_groups_once(
         }
         .map_err(StorageError::Io)?;
     }
-
-    #[cfg(test)]
-    {
-        // Only consume a hook meant for one of these events: unrelated writes
-        // must not swallow the test's rendezvous.
-        let hook = STATE_GROUP_TEST_HOOK.lock().ok().and_then(|mut slot| {
-            slot.take_if(|hook| wanted.iter().any(|(node, _)| *node == hook.event))
-        });
-        if let Some(hook) = hook {
-            // Channels, not barriers: if the test side is gone, neither call
-            // can block forever.
-            let _ = hook.staged.send(());
-            let _ = hook.resume.recv();
-        }
-    }
-    txn.commit()
+    Ok(true)
 }
 
 pub type PySelectiveQuery = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<(String, String)>);
@@ -5763,6 +5795,47 @@ pub(crate) mod test_store {
         set_groups(&[(a, None), (c, None)]).expect("remove all");
         assert_eq!(groups(&[a, b, c]), [None, None, None]);
         assert_eq!(counts(&[71, 72]), [0, 0]);
+    }
+
+    #[test]
+    fn a_transaction_publishes_or_drops_its_state_groups() {
+        ensure_open();
+        let [a, b] = ["$sg-txn-a", "$sg-txn-b"];
+        let begin = || begin_transaction().expect("begin").expect("shared WAL");
+        let row = |id: &str, group| vec![(id.to_owned(), Some(group))];
+
+        let dropped = begin();
+        dropped.set_event_state_groups(row(a, 171)).expect("buffer");
+        dropped.abort().expect("abort");
+        assert_eq!(groups(&[a]), [None]);
+        assert_eq!(counts(&[171]), [0]);
+
+        // Two calls, as when one persist also de-outliers an event.
+        let kept = begin();
+        kept.set_event_state_groups(row(a, 171)).expect("buffer");
+        kept.set_event_state_groups(row(b, 171)).expect("buffer");
+        assert_eq!(groups(&[a, b]), [None, None]);
+        pyo3::Python::attach(|py| kept.commit(py)).expect("commit");
+        assert_eq!(groups(&[a, b]), [Some(171), Some(171)]);
+        assert_eq!(counts(&[171]), [2]);
+
+        // An unchanged mapping must not stop the rest of the transaction.
+        let repeat = begin();
+        repeat.set_event_state_groups(row(a, 171)).expect("buffer");
+        let (key, value) = (vec![0xA7; 16], NodeData::from_slice(b"kept"));
+        let node = parse_node_ids(vec![key]).expect("node id")[0];
+        let collection = [0xA7; 16];
+        repeat
+            .inner
+            .put(ShardType::State, collection, node, &value)
+            .expect("stage");
+        pyo3::Python::attach(|py| repeat.commit_retryable(py)).expect("commit");
+        assert_eq!(counts(&[171]), [2]);
+        let read = state_db()
+            .expect("state db")
+            .get_read_committed(&collection, &[node])
+            .expect("read");
+        assert!(read[0].is_some());
     }
 
     #[test]

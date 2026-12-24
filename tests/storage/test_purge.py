@@ -163,6 +163,13 @@ class PurgeTests(HomeserverTestCase):
         self.get_failure(self.store.get_event(third["event_id"]), NotFoundError)
         self.get_success(self.store.get_event(last["event_id"]))
 
+        # The purged history can be fetched again from other servers, starting
+        # from the newest purged event.
+        points = self.get_success(
+            self.store.get_backfill_points_in_room(self.room_id, 1000, limit=10)
+        )
+        self.assertEqual([event_id for event_id, _ in points], [third["event_id"]])
+
     def test_purge_history_in_unsupported_room_version(self) -> None:
         """History of a room whose version we no longer support can be purged."""
         self.helper.send(self.room_id, body="old")

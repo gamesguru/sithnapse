@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import TYPE_CHECKING
 
 from synapse.storage.databases.embedded_engine import get_embedded_engine
 from synapse.storage.databases.main import state_group_trace
@@ -50,15 +51,23 @@ from synapse.storage.databases.main.embedded_common import (
     retry_on_contention,
 )
 
+if TYPE_CHECKING:
+    from synapse.synapse_rust.mtxdb_engine import MtxdbTransaction
+
 logger = logging.getLogger(__name__)
 
 
 def put_event_to_state_group_batch(
-    engine_name: str | None, rows: list[tuple[str, int]]
+    engine_name: str | None,
+    rows: list[tuple[str, int]],
+    transaction: "MtxdbTransaction | None" = None,
 ) -> None:
     """Point each `(event_id, state_group)`'s event at that state group.
 
     An event that already had another state group moves to the new one.
+
+    With a `transaction` the change is published, or dropped, with its other
+    writes. No reader sees it until then, this caller included.
 
     Does not sync() the embedded engine itself: the caller must arrange
     durability for the State pool.
@@ -67,7 +76,10 @@ def put_event_to_state_group_batch(
         return
     with mirror_timing("put_event_to_state_group"):
         _et = time.monotonic()
-        get_embedded_engine(engine_name).set_event_state_groups(rows)
+        if transaction is not None:
+            transaction.set_event_state_groups(rows)
+        else:
+            get_embedded_engine(engine_name).set_event_state_groups(rows)
         ffi_timing("ffi_set_event_state_groups", time.monotonic() - _et)
 
 

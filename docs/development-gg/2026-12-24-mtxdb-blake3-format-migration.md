@@ -71,8 +71,9 @@ the room's CSR adjacency:
   build a room-local reverse map from CSR `auth` rows on demand.
 - Closures are computed from CSR `auth` rows, keyed by room-local CSR short ids.
   Complete closures of state events are stored in their event records (tag
-  `0x12`) and kept in a bounded byte-aware cache. Missing ancestry is an error after migration and is never cached as a partial
-  answer. State-resolution sets stay bitmaps.
+  `0x12`) and kept in a bounded byte-aware cache. Missing ancestry is an error
+  after migration and is never cached as a partial answer. State-resolution sets
+  stay bitmaps.
 - The migration validates the old `AUTH` collection's counter, forward/reverse
   short ids, edge rows and children rows against body-derived auth edges and
   short ids before dropping it. It converts no AUTH records.
@@ -143,15 +144,19 @@ cost of point reads in a sealed segment, not multi-megabyte readahead.
   `migrate-format`, which recounts the refcounts from the mappings. The `mtxdb`
   CLI commands that write to a single pool (`put`, `repack`, `sync`, deletes)
   refuse the State pool for now.
-- Auth closures in event records: built in mtxdb, sithnapse and `migrate-format`,
-  which checks each one against a separate walk of the event bodies. Body
-  rewrites keep the closure. Dropping a room's edges removes its closures first,
-  because its short ids are then handed out again.
+- Auth closures in event records: built in mtxdb, sithnapse and
+  `migrate-format`, which checks each one against a separate walk of the event
+  bodies. Body rewrites keep the closure. Dropping a room's edges removes its
+  closures first, because its short ids are then handed out again.
+- An event's room locator outlives the event. Backfill finds the events after a
+  gap through the missing event's locator, so a history purge keeps it, and
+  `migrate-format` writes one for every previous event that is named but not
+  stored.
 - Measured through the server's own lookup path (synthetic rooms, warm): at the
-  end of a 300-event power-level chain, one closure takes under 0.1 ms stored and
-  10-14 ms walked. For thousands of events at once, loading every record costs
-  more than reading their edges, so batches over 500 read edges for the first
-  step and use stored closures only for shared ancestors.
+  end of a 300-event power-level chain, one closure takes under 0.1 ms stored
+  and 10-14 ms walked. For thousands of events at once, loading every record
+  costs more than reading their edges, so batches over 500 read edges for the
+  first step and use stored closures only for shared ancestors.
 
 ## Remaining before prod use
 

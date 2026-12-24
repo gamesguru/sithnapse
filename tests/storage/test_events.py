@@ -55,6 +55,7 @@ from synapse.storage.databases.main.embedded_event_edges import (
     put_event_edges_batch,
 )
 from synapse.storage.databases.main.embedded_event_status import get_event_statuses
+from synapse.synapse_rust import mtxdb_engine
 from synapse.types import JsonDict, StateMap
 from synapse.util.clock import Clock
 
@@ -621,6 +622,59 @@ class EventsTestCase(HomeserverTestCase):
                 self.get_failure(deferred, RuntimeError)
             else:
                 self.get_success(deferred)
+
+    @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
+    def test_failed_persist_leaves_no_state_group_mapping(self) -> None:
+        """A persist that fails after writing the event's state group must leave
+        neither the mapping nor a reference to the state group."""
+        persist_store = self.hs.get_datastores().persist_events
+        assert persist_store is not None
+        user_id = self.register_user("rollback", "pass")
+        token = self.login("rollback", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=token)
+
+        attempts: list[tuple[str, int]] = []
+        real_store_mappings = persist_store._store_event_state_mappings_txn
+
+        def store_mappings(*args: Any, **kwargs: Any) -> None:
+            self.assertIsNotNone(kwargs["mtxdb_txn"])
+            ((event, context),) = args[1]
+            assert context.state_group is not None
+            attempts.append((event.event_id, context.state_group))
+            real_store_mappings(*args, **kwargs)
+
+        def fail_edges(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("simulated persist failure")
+
+        def count(state_group: int) -> int:
+            return mtxdb_engine.get_state_group_refcounts([state_group])[0]
+
+        with (
+            mock.patch.object(
+                embedded_common, "publishes_at_commit", return_value=True
+            ),
+            mock.patch.object(
+                persist_store, "_store_event_state_mappings_txn", store_mappings
+            ),
+        ):
+            if embedded_common.begin_embedded_transaction() is None:
+                self.skipTest("needs the shared WAL")
+            self.helper.send(room_id, "before", tok=token)
+            _, state_group = attempts[-1]
+            before = count(state_group)
+
+            with mock.patch.object(
+                persist_store, "_persist_event_edges_txn", fail_edges
+            ):
+                self.helper.send(room_id, "fails", tok=token, expect_code=500)
+            failed_id, failed_group = attempts[-1]
+            self.assertEqual(failed_group, state_group)
+            self.assertEqual(mtxdb_engine.get_event_state_groups([failed_id]), [None])
+            self.assertEqual(count(state_group), before)
+
+            sent = self.helper.send(room_id, "works", tok=token)["event_id"]
+            self.assertEqual(mtxdb_engine.get_event_state_groups([sent]), [state_group])
+            self.assertEqual(count(state_group), before + 1)
 
     def _json_present(self, event_id: str) -> bool:
         persist_store = self.hs.get_datastores().persist_events

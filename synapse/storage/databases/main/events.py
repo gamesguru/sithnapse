@@ -1115,8 +1115,8 @@ class PersistEventsStore:
         sticky_events_to_un_soft_fail: Set[str] = frozenset(),
         newly_joined_servers: Set[str] = frozenset(),
     ) -> None:
-        """Persist events, staging embedded event-JSON and (with the shared
-        WAL) edge writes in one mtxdb transaction that commits before SQL.
+        """Persist events, staging embedded event-JSON, state-group mappings and
+        (with the shared WAL) edge writes in one mtxdb transaction that commits before SQL.
 
         The staged writes are invisible to every reader until `commit()`. They
         are committed here, at the end of the body and before the SQL COMMIT,
@@ -1126,7 +1126,8 @@ class PersistEventsStore:
         so a failed or retried attempt leaves nothing behind. The one window
         left is the SQL COMMIT itself failing after mtxdb committed: that
         leaves JSON with no row, which no reader asks for, because reads only
-        look up ids discovered from committed SQL rows.
+        look up ids discovered from committed SQL rows. It also leaves a
+        state-group mapping, which only keeps that state group from being purged.
 
         This must not move to `txn.call_after`: after-commit callbacks
         accumulate across retried attempts and all run on the final success, so
@@ -1311,7 +1312,7 @@ class PersistEventsStore:
         # de-outliered: those are removed from the list but still wrote embedded
         # state-group mappings, so the barrier below must consider them too.
         events_and_contexts, de_outliered_events = self._update_outliers_txn(
-            txn, events_and_contexts=events_and_contexts
+            txn, events_and_contexts=events_and_contexts, mtxdb_txn=mtxdb_txn
         )
 
         if de_outliered_events:
@@ -1435,7 +1436,9 @@ class PersistEventsStore:
         self._persist_transaction_ids_txn(txn, events_and_contexts)
 
         # Insert into event_to_state_groups.
-        self._store_event_state_mappings_txn(txn, events_and_contexts)
+        self._store_event_state_mappings_txn(
+            txn, events_and_contexts, mtxdb_txn=mtxdb_txn
+        )
 
         self._persist_event_edges_txn(
             txn,
@@ -2778,6 +2781,7 @@ class PersistEventsStore:
         self,
         txn: LoggingTransaction,
         events_and_contexts: list[EventPersistencePair],
+        mtxdb_txn: "MtxdbTransaction | None" = None,
     ) -> tuple[list[EventPersistencePair], list[EventPersistencePair]]:
         """Update any outliers with new event info.
 
@@ -2858,7 +2862,9 @@ class PersistEventsStore:
 
                 # insert into event_to_state_groups.
                 try:
-                    self._store_event_state_mappings_txn(txn, ((event, context),))
+                    self._store_event_state_mappings_txn(
+                        txn, ((event, context),), mtxdb_txn=mtxdb_txn
+                    )
                 except Exception:
                     logger.exception("")
                     raise
@@ -4065,8 +4071,12 @@ class PersistEventsStore:
         self,
         txn: LoggingTransaction,
         events_and_contexts: Collection[EventPersistencePair],
+        mtxdb_txn: "MtxdbTransaction | None" = None,
     ) -> None:
         """
+        With `mtxdb_txn`, the mappings are published only if it commits, so a
+        persist that fails before then leaves none behind.
+
         Raises:
             PartialStateConflictError: if attempting to persist a partial state event in
                 a room that has been un-partial stated.
@@ -4155,6 +4165,7 @@ class PersistEventsStore:
             put_event_to_state_group_batch(
                 self._embedded_db_engine,
                 list(non_null_state_groups.items()),
+                transaction=mtxdb_txn,
             )
             if state_group_trace.enabled:
                 state_group_trace.trace_events(

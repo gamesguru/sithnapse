@@ -138,6 +138,9 @@ class MtxdbTransaction:
     def event_closures_put(
         self, room_id: str, rows: list[tuple[str, bytes]]
     ) -> None: ...
+    def set_event_state_groups(
+        self, changes: Sequence[tuple[str, int | None]]
+    ) -> None: ...
     def event_timeline_put(
         self, rows: list[tuple[str, str, int, int, int]]
     ) -> None: ...
