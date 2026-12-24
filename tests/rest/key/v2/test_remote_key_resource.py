@@ -200,7 +200,10 @@ class EndToEndPerspectivesTests(BaseRemoteKeyResourceTestCase):
         # wire up outbound POST /key/v2/query requests from hs2 so that they
         # will be forwarded to hs1
         async def post_json(
-            destination: str, path: str, data: JsonDict | None = None
+            destination: str,
+            path: str,
+            data: JsonDict | None = None,
+            **kwargs: Any,
         ) -> JsonDict | list:
             self.assertEqual(destination, self.hs.hostname)
             self.assertEqual(

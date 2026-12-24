@@ -24,12 +24,13 @@ from signedjson.key import (
     get_verify_key,
 )
 from signedjson.sign import sign_json
+from unpaddedbase64 import encode_base64
 
 from twisted.internet.defer import ensureDeferred
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.errors import SynapseError
-from synapse.crypto.keyring import ServerKeyFetcher
+from synapse.crypto.keyring import KeyLookupError, ServerKeyFetcher
 from synapse.server import HomeServer
 from synapse.types import JsonDict
 from synapse.util.clock import Clock
@@ -268,6 +269,49 @@ class MSC4499KeyTestCase(HomeserverTestCase):
                 self.store.get_live_server_keys(ORIGIN, self.clock.time_msec())
             ),
             {},
+        )
+
+    def test_every_active_key_must_sign(self) -> None:
+        """A server may not list an active key without proving that it holds it."""
+        first, second = generate_signing_key("a"), generate_signing_key("b")
+        self.origin_response = self._response([first, second], self.now + DAY_MS)
+        self._learn(self.origin_response)
+        self.assertTrue(self._authenticates(first))
+        self.assertTrue(self._authenticates(second))
+
+        # Whichever key's signature is missing or invalid, reject the whole response.
+        for bad in (first, second):
+            for signature in (None, encode_base64(bytes(64))):
+                response = self._response([first, second], self.now + DAY_MS)
+                if signature is None:
+                    del response["signatures"][ORIGIN][_key_id(bad)]
+                else:
+                    response["signatures"][ORIGIN][_key_id(bad)] = signature
+                failure = self.get_failure(
+                    self.fetcher.process_v2_response(ORIGIN, response, self.now),
+                    KeyLookupError,
+                )
+                self.assertIn(ORIGIN, str(failure.value))
+                self.assertIn(_key_id(bad), str(failure.value))
+
+    def test_unsupported_active_key_is_ignored(self) -> None:
+        """We can't check its signature, but it mustn't cost us the other keys."""
+        key = generate_signing_key("k")
+        response = self._response([], self.now + DAY_MS)
+        response["verify_keys"] = {
+            "future:1": {"key": "AAAA"},
+            _key_id(key): {"key": _public(key)},
+        }
+        self.origin_response = sign_json(response, ORIGIN, key)
+        self._learn(self.origin_response)
+        self.assertTrue(self._authenticates(key))
+
+        # There must be at least one which we can check, though.
+        response = self._response([], self.now + DAY_MS)
+        response["verify_keys"] = {"future:1": {"key": "AAAA"}}
+        self.get_failure(
+            self.fetcher.process_v2_response(ORIGIN, response, self.now),
+            KeyLookupError,
         )
 
     def test_retirement_cannot_be_undone(self) -> None:

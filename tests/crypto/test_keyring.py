@@ -18,6 +18,7 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
+import json
 import time
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -26,18 +27,20 @@ import attr
 import canonicaljson
 import signedjson.key
 import signedjson.sign
+from parameterized import parameterized
 from signedjson.key import (
     decode_verify_key_bytes,
     encode_verify_key_base64,
     get_verify_key,
 )
 from signedjson.types import SigningKey, VerifyKey
+from unpaddedbase64 import encode_base64
 
 from twisted.internet import defer
 from twisted.internet.defer import Deferred, ensureDeferred
 from twisted.internet.testing import MemoryReactor
 
-from synapse.api.errors import HttpResponseException, SynapseError
+from synapse.api.errors import HttpResponseException, RequestSendFailed, SynapseError
 from synapse.config.key import TrustedKeyServer
 from synapse.crypto import keyring
 from synapse.crypto.keyring import (
@@ -45,6 +48,7 @@ from synapse.crypto.keyring import (
     PerspectivesKeyFetcher,
     ServerKeyFetcher,
     StoreKeyFetcher,
+    _FetchKeyRequest,
 )
 from synapse.logging.context import (
     ContextRequest,
@@ -1344,6 +1348,124 @@ class PerspectivesKeyFetcherTestCase(unittest.HomeserverTestCase):
         del response["signatures"][SERVER_NAME]
         keys = get_key_from_perspectives(response)
         self.assertEqual(keys, {}, "Expected empty dict with missing origin server sig")
+
+    def _query_notary(self, raw_response: str, *server_names: str) -> dict:
+        """Have the notary reply with the given raw JSON to a single batched query.
+
+        Returns the fetched key IDs for each server.
+        """
+
+        async def post_json(
+            destination: str, path: str, data: JsonDict, parser: Any, **kwargs: Any
+        ) -> JsonDict:
+            parser.write(raw_response.encode())
+            try:
+                return parser.finish()
+            except ValueError as e:
+                # As the real client does.
+                raise RequestSendFailed(e, can_retry=False) from e
+
+        self.http_client.post_json.side_effect = post_json
+        fetcher = PerspectivesKeyFetcher(self.hs)
+        result = self.get_success(
+            fetcher._fetch_keys(
+                [_FetchKeyRequest(name, 0, ["ed25519:good"]) for name in server_names]
+            )
+        )
+        return {name: set(keys) for name, keys in result.items()}
+
+    def _build_malformed_payload(self, kind: str, server_name: str) -> str:
+        """Build a payload listing `ed25519:bad`, which must not be admitted."""
+        notary = self.mock_perspective_server
+        key = signedjson.key.generate_signing_key("bad")
+        payload = self.build_perspectives_response(server_name, key, 200 * 1000)
+
+        if kind == "not_an_object":
+            return "[]"
+        elif kind == "duplicate_server_name":
+            return '{"server_name":"other",' + json.dumps(payload)[1:]
+        elif kind == "nested_duplicate":
+            raw = json.dumps(payload)
+            duplicated = raw.replace('{"key":', '{"key":"x","key":')
+            self.assertNotEqual(raw, duplicated)
+            return duplicated
+        elif kind == "invalid_origin_signature":
+            payload["signatures"][server_name]["ed25519:bad"] = encode_base64(bytes(64))
+            return json.dumps(payload)
+        elif kind == "invalid_notary_signature":
+            for key_id in payload["signatures"][notary.server_name]:
+                payload["signatures"][notary.server_name][key_id] = encode_base64(
+                    bytes(64)
+                )
+            return json.dumps(payload)
+
+        # The rest are correctly signed by `ed25519:bad`.
+        if kind == "wrong_key_length":
+            payload["verify_keys"]["ed25519:short"] = {"key": encode_base64(b"short")}
+        elif kind == "unsigned_active_key":
+            unsigned = signedjson.key.generate_signing_key("unsigned")
+            payload["verify_keys"]["ed25519:unsigned"] = {
+                "key": encode_verify_key_base64(get_verify_key(unsigned))
+            }
+        elif kind == "non_object_verify_keys":
+            payload["verify_keys"] = []
+        else:
+            del payload[kind.removeprefix("missing_")]
+        del payload["signatures"]
+        signedjson.sign.sign_json(payload, server_name, key)
+        notary.sign_response(payload)
+        return json.dumps(payload)
+
+    @parameterized.expand(
+        [
+            ("not_an_object",),
+            ("duplicate_server_name",),
+            ("nested_duplicate",),
+            ("invalid_origin_signature",),
+            ("invalid_notary_signature",),
+            ("unsigned_active_key",),
+            ("wrong_key_length",),
+            ("non_object_verify_keys",),
+            ("missing_verify_keys",),
+            ("missing_valid_until_ts",),
+            ("missing_server_name",),
+        ]
+    )
+    def test_malformed_payload_does_not_affect_others(self, kind: str) -> None:
+        """A malformed payload is ignored, wherever it is in the notary's response,
+        without losing keys for the same server or for others in the batch."""
+        self.reactor.advance(100)
+
+        for order in ("first", "last"):
+            same, other = f"same-{order}", f"other-{order}"
+            good = [
+                json.dumps(
+                    self.build_perspectives_response(
+                        name, signedjson.key.generate_signing_key("good"), 200 * 1000
+                    )
+                )
+                for name in (same, other)
+            ]
+            bad = [self._build_malformed_payload(kind, same)]
+            payloads = bad + good if order == "first" else good + bad
+
+            keys = self._query_notary(
+                '{"server_keys":[%s]}' % ",".join(payloads), same, other
+            )
+            self.assertEqual(
+                keys, {same: {"ed25519:good"}, other: {"ed25519:good"}}, order
+            )
+
+    def test_ambiguous_notary_response_is_rejected(self) -> None:
+        """If `server_keys` is repeated, we can't tell which one is meant."""
+        self.reactor.advance(100)
+        payload = json.dumps(
+            self.build_perspectives_response(
+                "server2", signedjson.key.generate_signing_key("good"), 200 * 1000
+            )
+        )
+        response = '{"server_keys":[],"server_keys":[%s]}' % payload
+        self.assertEqual(self._query_notary(response, "server2"), {})
 
 
 def get_key_id(key: SigningKey | VerifyKey) -> str:

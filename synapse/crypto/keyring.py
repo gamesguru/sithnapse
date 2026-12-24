@@ -48,7 +48,7 @@ from synapse.api.errors import (
 )
 from synapse.config.key import TrustedKeyServer
 from synapse.events import EventBase
-from synapse.http.matrixfederationclient import StrictJsonParser
+from synapse.http.matrixfederationclient import NotaryKeysParser, StrictJsonParser
 from synapse.logging.context import (
     PreserveLoggingContext,
     make_deferred_yieldable,
@@ -67,6 +67,7 @@ from synapse.util.async_helpers import (
 )
 from synapse.util.batching_queue import BatchingQueue
 from synapse.util.clock import Clock
+from synapse.util.json import contains_duplicate_keys
 from synapse.util.retryutils import NotRetryingDestination
 
 if TYPE_CHECKING:
@@ -1030,7 +1031,7 @@ class BaseV2KeyFetcher(KeyFetcher):
         GET /_matrix/key/v2/server, or a single entry from the list returned by
         POST /_matrix/key/v2/query.
 
-        Validates an origin-server signature using a supported active key.
+        Checks that every active key with a supported algorithm signed the response.
         Rejects responses with more than 50 active or 3,000 retired keys, or
         different active and retired key bodies for the same ID.
 
@@ -1052,9 +1053,10 @@ class BaseV2KeyFetcher(KeyFetcher):
 
         Raises:
             KeyLookupError: If key-count limits are exceeded, active and retired
-                key bodies conflict, or no usable origin signature is present.
-            SignatureVerifyException: If the selected origin signature is invalid.
-                Key decoding and storage errors also propagate.
+                key bodies conflict, there are no supported active keys, or any
+                of them did not validly sign the response.
+            Exception: Errors from malformed fields, key decoding and storage also
+                propagate.
         """
         processing_started = time.perf_counter()
         # MSC4499: cap how long we rely on this response. The response itself is
@@ -1108,26 +1110,24 @@ class BaseV2KeyFetcher(KeyFetcher):
                 )
 
         server_name = response_json["server_name"]
-        verified = False
-        for key_id in response_json["signatures"].get(server_name, {}):
-            key = verify_keys.get(key_id)
-            if not key:
-                # the key may not be present in verify_keys if:
-                #  * we got the key from the notary server, and:
-                #  * the key belongs to the notary server, and:
-                #  * the notary server is using a different key to sign notary
-                #    responses.
-                continue
-
-            verify_signed_json(response_json, server_name, key.verify_key)
-            verified = True
-            break
-
-        if not verified:
+        if not verify_keys:
             raise KeyLookupError(
-                "Key response for %s is not signed by the origin server"
-                % (server_name,)
+                "Key response for %s has no active keys we support" % (server_name,)
             )
+
+        # MSC4499: every active key must sign the response, to prove that the origin
+        # holds its private key. We can't check keys whose algorithm we don't
+        # support, but nor do we use them, so they don't invalidate the others.
+        #
+        # Signatures by keys which aren't in `verify_keys` are ignored.
+        for key_id, key in verify_keys.items():
+            try:
+                verify_signed_json(response_json, server_name, key.verify_key)
+            except SignatureVerifyException as e:
+                raise KeyLookupError(
+                    "Key response for %s is not validly signed by its active key %s: %s"
+                    % (server_name, key_id, e)
+                ) from e
 
         for key_id, key_data in response_json.get("old_verify_keys", {}).items():
             if is_signing_algorithm_supported(key_id):
@@ -1421,6 +1421,9 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
                 destination=perspective_name,
                 path="/_matrix/key/v2/query",
                 data={"server_keys": request},
+                # MSC4499: duplicate JSON object keys make a payload malformed,
+                # but must not affect the other payloads in the response.
+                parser=NotaryKeysParser(),
             )
         except (NotRetryingDestination, RequestSendFailed) as e:
             # these both have str() representations which we can't really improve upon
@@ -1437,23 +1440,33 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
 
         time_now_ms = self.clock.time_msec()
 
-        assert isinstance(query_response, dict)
-        for response in query_response["server_keys"]:
-            # do this first, so that we can give useful errors thereafter
-            server_name = response.get("server_name")
-            if not isinstance(server_name, str):
-                raise KeyLookupError(
-                    "Malformed response from key notary server %s: invalid server_name"
-                    % (perspective_name,)
-                )
+        payloads = query_response.get("server_keys")
+        if not isinstance(payloads, list):
+            raise KeyLookupError(
+                "Malformed response from key notary server %s: invalid server_keys"
+                % (perspective_name,)
+            )
 
+        for response in payloads:
+            # MSC4499: a malformed payload must not prevent the others in the same
+            # response from being processed, so nothing may escape this block.
+            server_name = None
             try:
+                if not isinstance(response, dict):
+                    raise KeyLookupError("payload is not an object")
+                if contains_duplicate_keys(response):
+                    raise KeyLookupError("payload contains duplicate JSON keys")
+
+                server_name = response.get("server_name")
+                if not isinstance(server_name, str):
+                    raise KeyLookupError("invalid server_name")
+
                 self._validate_perspectives_response(key_server, response)
 
                 processed_response = await self.process_v2_response(
                     perspective_name, response, time_added_ms=time_now_ms
                 )
-            except KeyLookupError as e:
+            except (KeyLookupError, SignatureVerifyException) as e:
                 logger.warning(
                     "Error processing response from key notary server %s for origin "
                     "server %s: %s",
@@ -1461,7 +1474,16 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
                     server_name,
                     e,
                 )
-                # we continue to process the rest of the response
+                continue
+            except Exception:
+                # Either the payload is malformed in some other way, or we failed
+                # to store it.
+                logger.exception(
+                    "Unexpected error processing response from key notary server %s "
+                    "for origin server %s",
+                    perspective_name,
+                    server_name,
+                )
                 continue
 
             for key_id, key in processed_response.items():

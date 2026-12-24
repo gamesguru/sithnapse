@@ -87,7 +87,12 @@ from synapse.metrics import SERVER_NAME_LABEL
 from synapse.types import JsonDict
 from synapse.util.async_helpers import AwakenableSleeper, Linearizer, timeout_deferred
 from synapse.util.clock import Clock
-from synapse.util.json import json_decoder, strict_json_decoder
+from synapse.util.json import (
+    duplicate_marking_json_decoder,
+    is_duplicate_keys_object,
+    json_decoder,
+    strict_json_decoder,
+)
 from synapse.util.metrics import Measure
 from synapse.util.stringutils import parse_and_validate_server_name
 
@@ -265,6 +270,31 @@ class StrictJsonParser(JsonParser):
             raise ValueError(
                 f"Received incorrect JSON value: {result.__class__.__name__}"
             )
+        return cast(JsonDict, result)
+
+
+class NotaryKeysParser(JsonParser):
+    """A `JsonParser` for notary responses, which hold several key payloads.
+
+    Rejects a response whose outermost object has duplicate keys. Duplicate keys
+    further in are only marked, as they must not affect the other payloads: check
+    each payload with `contains_duplicate_keys`.
+    """
+
+    def finish(self) -> JsonDict:
+        """Decode the buffered response as a JSON object.
+
+        Raises:
+            ValueError: If the JSON is malformed, is not an object, or is an object
+                with duplicate keys.
+        """
+        result = duplicate_marking_json_decoder.decode(self._buffer.getvalue())
+        if not self._validate(result):
+            raise ValueError(
+                f"Received incorrect JSON value: {result.__class__.__name__}"
+            )
+        if is_duplicate_keys_object(result):
+            raise ValueError("Duplicate key in outermost JSON object")
         return cast(JsonDict, result)
 
 
@@ -1184,6 +1214,7 @@ class MatrixFederationHttpClient:
 
         return body
 
+    @overload
     async def post_json(
         self,
         destination: str,
@@ -1193,7 +1224,33 @@ class MatrixFederationHttpClient:
         timeout: int | None = None,
         ignore_backoff: bool = False,
         args: QueryParams | None = None,
-    ) -> JsonDict:
+        parser: Literal[None] = None,
+    ) -> JsonDict: ...
+
+    @overload
+    async def post_json(
+        self,
+        destination: str,
+        path: str,
+        data: JsonDict | None = ...,
+        long_retries: bool = ...,
+        timeout: int | None = ...,
+        ignore_backoff: bool = ...,
+        args: QueryParams | None = ...,
+        parser: ByteParser[T] = ...,
+    ) -> T: ...
+
+    async def post_json(
+        self,
+        destination: str,
+        path: str,
+        data: JsonDict | None = None,
+        long_retries: bool = False,
+        timeout: int | None = None,
+        ignore_backoff: bool = False,
+        args: QueryParams | None = None,
+        parser: ByteParser[T] | None = None,
+    ) -> JsonDict | T:
         """Sends the specified json data using POST
 
         Args:
@@ -1219,6 +1276,10 @@ class MatrixFederationHttpClient:
                 try the request anyway.
 
             args: query params
+
+            parser: The parser to use to decode the response. Defaults to
+                parsing as JSON.
+
         Returns:
             Succeeds when we get a 2xx HTTP response. The result will be the decoded JSON body.
 
@@ -1251,6 +1312,9 @@ class MatrixFederationHttpClient:
         else:
             _sec_timeout = self.default_timeout_seconds
 
+        if parser is None:
+            parser = cast(ByteParser[T], JsonParser())
+
         body = await _handle_response_with_backoff(
             self.hs,
             self.clock,
@@ -1259,7 +1323,7 @@ class MatrixFederationHttpClient:
             request,
             response,
             start_ms,
-            parser=JsonParser(),
+            parser=parser,
             ignore_backoff=ignore_backoff,
         )
         return body
