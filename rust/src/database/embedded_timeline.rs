@@ -664,7 +664,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use super::*;
-    use crate::database::mtxdb_syn::auth_chain_closure_tests::ensure_open;
+    use crate::database::mtxdb_syn::test_store::ensure_open;
 
     fn row(room: &str, n: i64, topo: i64, ts: i64, stream: i64) -> TimelineRow {
         (

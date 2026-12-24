@@ -12,19 +12,26 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 
-"""Event DAG adjacency (`prev_events`) in mtxdb's CSR store.
+"""Event graph edges (`prev_events` and `auth_events`) in mtxdb's CSR store.
 
 mtxdb keeps one `CsrAdjacency` per room, addressed by the room's event
-collection id, with two maintained families:
+collection id, with three maintained families:
 
 - backward: `event_id -> prev_event_ids`, written with the event;
 - forward: `prev_event_id -> child_event_ids`, a reverse row maintained by the
-  same write.
+  same write;
+- auth: `event_id -> auth_event_ids`, written with the event and read through
+  `embedded_event_auth_chains`. There is no reverse row for these.
+
+Every event has an auth row, rejected ones included, because a rejected event can
+sit in an accepted event's auth chain. A rejected event has no `prev` row, and
+must not be given an empty one: rows never change, so an empty row would collide
+if the event were later stored with its real edges (a de-outliered event).
 
 There are no per-edge records and no namespace salt: an event's id is its
 address (`blake3(event_id)[..16]`), and the room comes from the event
 record/locator. `adjacency_put` publishes the event's own room, plus a provisional
-room for a reference to an event whose body has not arrived yet. The
+room for a `prev` reference to an event whose body has not arrived yet. The
 authoritative State-pool event locator is published by `event_json_put`; a reference
 never overrides an event's own room.
 
@@ -51,6 +58,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 
 from prometheus_client import Counter
 
+from synapse.events.py_protocol import supports_msc4242_state_dag
 from synapse.metrics import SERVER_NAME_LABEL, LaterGauge
 from synapse.storage.databases.main.embedded_common import (
     Pool,
@@ -63,14 +71,16 @@ from synapse.storage.databases.main.embedded_common import (
 )
 
 if TYPE_CHECKING:
+    from synapse.events import EventBase
     from synapse.server import HomeServer
     from synapse.synapse_rust.mtxdb_engine import MtxdbTransaction
 
 logger = logging.getLogger(__name__)
 
-# `(room_id, event_id, prev_event_id)`; `prev_event_id` is `None` for an event
-# with no predecessor, which still needs its adjacency row recorded.
-EdgeRow = tuple[str, str, str | None]
+# `(room_id, event_id, prev_event_ids, auth_event_ids)`. `prev_event_ids` is
+# `None` for a rejected event, whose `prev` edges are not recorded; an accepted
+# event with no predecessor has an empty list.
+EdgeRow = tuple[str, str, list[str] | None, list[str]]
 
 
 class EventEdgesBackfillIncompleteError(Exception):
@@ -108,6 +118,27 @@ async def check_backfill(hs: "HomeServer") -> None:
         )
 
 
+def edge_row(event: "EventBase", rejected: bool) -> EdgeRow | None:
+    """The row to record for an event, or `None` if its auth events are unknown.
+
+    That is only so for a state DAG (MSC4242) event rejected before its auth events
+    were calculated. Nothing can cite it as an auth event, and an empty row would
+    collide if it were accepted later.
+    """
+    if (
+        rejected
+        and supports_msc4242_state_dag(event)
+        and not getattr(event.internal_metadata, "calculated_auth_event_ids", None)
+    ):
+        return None
+    return (
+        event.room_id,
+        event.event_id,
+        None if rejected else list(event.prev_event_ids()),
+        list(event.auth_event_ids()),
+    )
+
+
 def put_event_edges_batch(
     rows: Iterable[EdgeRow],
     *,
@@ -115,9 +146,8 @@ def put_event_edges_batch(
     durable: bool = True,
     transaction: "MtxdbTransaction | None" = None,
 ) -> None:
-    """Record `prev_events` adjacency for a batch of events.
-
-    `rows`: `(room_id, event_id, prev_event_id)`.
+    """Record the `prev_events` and `auth_events` of a batch of events, one
+    `EdgeRow` per event.
 
     Called from event persistence before the SQL COMMIT. `transaction` is
     accepted for call-site compatibility and ignored: the CSR append is
@@ -128,20 +158,9 @@ def put_event_edges_batch(
     `sync` issues an immediate barrier for both the EVENT_DAG records and the
     State-pool event locators after the write.
     """
-    by_event: dict[tuple[str, str], list[str]] = {}
-    for room_id, event_id, prev_event_id in rows:
-        prevs = by_event.setdefault((room_id, event_id), [])
-        if prev_event_id is not None:
-            prevs.append(prev_event_id)
-    if not by_event:
+    put_rows = list(rows)
+    if not put_rows:
         return
-
-    # `adjacency_put` takes one record per event: (room, event, prev, auth).
-    # Auth edges stay in the AUTH collection for now, so only `prev` is fed.
-    put_rows: list[tuple[str, str, list[str], list[str]]] = [
-        (room_id, event_id, prevs, [])
-        for (room_id, event_id), prevs in by_event.items()
-    ]
 
     with mirror_timing("event_edges_put"):
         from synapse.synapse_rust.mtxdb_engine import adjacency_put

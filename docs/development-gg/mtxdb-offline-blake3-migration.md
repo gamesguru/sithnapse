@@ -43,11 +43,12 @@ reader needs:
 - state-group mappings, refcounts, roots and room-index records;
 - event adjacency and other event-key-indexed structures.
 
-HAMT node records and auth-chain collections whose physical identities are
-already independent of the namespace should be copied or retained without
-re-keying, after verification confirms their contract. Collection/member IDs and
-record IDs are distinct: changing an event record ID must not accidentally
-change a collection ID.
+HAMT node records, whose physical identities are already independent of the
+namespace, should be copied without re-keying, after verification confirms their
+contract. Auth-chain collections are checked against the event bodies and then
+dropped: auth edges move to the CSR adjacency. Collection/member IDs and record
+IDs are distinct: changing an event record ID must not accidentally change a
+collection ID.
 
 ## Event identity and self-contained scanning
 

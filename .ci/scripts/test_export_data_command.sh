@@ -50,9 +50,8 @@ uv run update_synapse_database --database-config "$SQLITE_EXPORT_CONFIG" --run-b
 echo "--- Prepare the mtxdb fixture for export"
 
 # The fixture predates embedded state and event adjacency. Backfill state HAMT
-# roots, migrate SQL auth edges, and import prev-event adjacency explicitly.
+# roots, migrate SQL auth edges, then rebuild all edges from the event bodies.
 uv run synapse_auth_edges_migrate --config "$SQLITE_EXPORT_CONFIG"
-uv run python .ci/scripts/prepare_export_data_mtxdb.py --config "$SQLITE_EXPORT_CONFIG"
 uv run python scripts-dev/mtxdb/mtxdb_edges_rebuild.py \
   --config "$SQLITE_EXPORT_CONFIG" --rekey-complete
 

@@ -43,9 +43,7 @@ from synapse.storage.databases.main import (
 )
 from synapse.storage.databases.main.embedded_common import Pool, SyncTier
 from synapse.storage.databases.main.embedded_event_auth_chains import (
-    get_embedded_auth_edges_batch,
-    get_or_create_short_ids,
-    resolve_short_ids_to_event_ids,
+    get_auth_event_ids_batch,
 )
 from synapse.storage.databases.main.embedded_event_status import get_event_statuses
 from synapse.types import StateMap
@@ -152,13 +150,10 @@ class EventsTestCase(HomeserverTestCase):
         self.assertEqual(sql_rows, [])
 
         # The mtxdb outbound edges carry the same direct auth events.
-        short_id = get_or_create_short_ids(engine, room_id, [state_event_id])[0]
-        edges = get_embedded_auth_edges_batch(engine, room_id, [short_id])[short_id]
-        self.assertIsNotNone(edges)
-        resolved = resolve_short_ids_to_event_ids(engine, room_id, list(edges or []))
-        self.assertEqual(
-            {event_id for event_id in resolved if event_id}, expected_auth_ids
-        )
+        actual_auth_ids = get_auth_event_ids_batch(
+            engine, room_id, [state_event_id]
+        ).get(state_event_id)
+        self.assertEqual(actual_auth_ids, expected_auth_ids)
 
     def _check_de_outlier_state_barrier(self, *, publish_at_commit: bool) -> None:
         """De-outliering an already-persisted outlier must schedule an immediate

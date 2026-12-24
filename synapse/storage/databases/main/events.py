@@ -78,7 +78,11 @@ from synapse.storage.databases.main.embedded_common import (
     publishes_at_commit,
     record_commit_phases,
 )
+from synapse.storage.databases.main.embedded_event_auth_chains import (
+    get_auth_event_ids_batch,
+)
 from synapse.storage.databases.main.embedded_event_edges import (
+    edge_row,
     embedded_event_edges_is_writable,
     get_event_edges_backward_batch,
     get_event_edges_forward_batch,
@@ -1404,15 +1408,15 @@ class PersistEventsStore:
             )
             put_timeline_rows(timeline_rows, mtxdb_txn)
 
-        # De-outliered events were not passed to _store_event_txn, so their
-        # edges have not been written to SQL event_edges or the embedded engine.
-        # Record and publish their edges now.
+        # A de-outliered event may have been stored as rejected, without `prev`
+        # edges. Record them now; edges it already has are left as they are.
         if de_outliered_events:
-            self._handle_mult_prev_events(
+            self._persist_event_edges_txn(
                 txn,
-                events=[ev for ev, _ in de_outliered_events],
-                update_backward_extremities=False,
-                mtxdb_txn=mtxdb_txn,
+                [ev for ev, _ in de_outliered_events],
+                rejected_event_ids={
+                    ev.event_id for ev, ctx in de_outliered_events if ctx.rejected
+                },
             )
 
         if new_forward_extremities:
@@ -1433,10 +1437,12 @@ class PersistEventsStore:
         # Insert into event_to_state_groups.
         self._store_event_state_mappings_txn(txn, events_and_contexts)
 
-        self._persist_event_auth_chain_txn(
+        self._persist_event_edges_txn(
             txn,
             [e for e, _ in events_and_contexts],
-            mtxdb_txn=mtxdb_txn,
+            rejected_event_ids={
+                e.event_id for e, ctx in events_and_contexts if ctx.rejected
+            },
         )
 
         # _store_rejected_events_txn filters out any events which were
@@ -1508,10 +1514,10 @@ class PersistEventsStore:
         # the response that depends on them is returned. Backfilled events are
         # skipped -- no live request waits on them.
         if self._embedded_db_engine:
-            # Every persisted state event owns an outbound auth-edge record in
-            # mtxdb, including leaves and backfilled events. Those edges have
-            # no SQL fallback, so make them durable before the response that
-            # depends on them is returned.
+            # A persisted state event's auth edges are only in mtxdb, for
+            # leaves and backfilled events too. They have no SQL fallback, so
+            # make them durable before the response that depends on them is
+            # returned.
             needs_auth_chain_barrier = any(
                 ev.is_state() for ev, _ in all_events_and_contexts
             )
@@ -1607,78 +1613,54 @@ class PersistEventsStore:
                     maybe_sync(SyncTier.DURABLE, pools=[Pool.EVENT_DAG])
                 txn.call_after(mark_dirty, Pool.STATE)
 
-    def _persist_event_auth_chain_txn(
+    def _persist_event_edges_txn(
         self,
         txn: LoggingTransaction,
         events: list[EventBase],
-        mtxdb_txn: "MtxdbTransaction | None" = None,
+        rejected_event_ids: Collection[str] = (),
     ) -> None:
-        # We only care about state events, so this if there are no state events.
-        state_events = [event for event in events if event.is_state()]
-        if not state_events:
+        """Record the events' `prev_events` and `auth_events`.
+
+        Rejected events get auth edges only: they can appear in an accepted
+        event's auth chain, but are not part of the room's event DAG.
+        """
+        if not events:
             return
 
-        # Exactly one auth-edge store is written: mtxdb when the embedded
-        # engine is configured, SQL otherwise. Never both.
-        from synapse.storage.databases.main.embedded_event_auth_chains import (
-            embed_auth_edges_batch,
-            get_or_create_short_ids,
-        )
+        # Write the edges before the SQL COMMIT, never from a post-commit
+        # callback: a callback could be lost to a crash or fail without
+        # aborting the persist, leaving a committed event with no edges. A
+        # SQL rollback can leave orphan edges (of an event no reader can
+        # see), but a committed event cannot lack them.
+        #
+        # Only `sync_mode: always` fsyncs per append. `interval` and `off`
+        # defer: the event body this describes is only durable at the next
+        # WAL group commit anyway, and the interval flush
+        # (`request_durable`) syncs the deferred CSR tails with it.
+        rows = []
+        for event in events:
+            row = edge_row(event, rejected=event.event_id in rejected_event_ids)
+            if row is None:
+                continue
+            if supports_msc4242_state_dag(event):
+                # These auth events were calculated here, not named by the event, so
+                # an event we store again may get a different list. Edges never
+                # change: keep the first ones.
+                recorded = get_auth_event_ids_batch(
+                    self._embedded_db_engine, event.room_id, [event.event_id]
+                ).get(event.event_id)
+                if recorded is not None:
+                    row = (*row[:3], sorted(recorded))
+            rows.append(row)
 
-        if getattr(self, "_embedded_db_engine", None) is not None:
-            # Auth edges are durable, not a cache: write them before the SQL
-            # COMMIT rather than from a post-commit callback, which could be
-            # lost to a crash or fail without aborting the persist. A SQL
-            # rollback can leave orphan edges, the same trade-off event JSON
-            # and the event DAG already make; a committed event cannot lack
-            # them.
-            room_id = state_events[0].room_id
-            event_ids = [event.event_id for event in state_events]
-            auth_ids = list(
-                dict.fromkeys(
-                    auth_id
-                    for event in state_events
-                    for auth_id in event.auth_event_ids()
-                )
-            )
-            short_ids = get_or_create_short_ids(
-                self._embedded_db_engine,
-                room_id,
-                event_ids + auth_ids,
-            )
-            short_id_of = dict(zip(event_ids + auth_ids, short_ids))
-            rows = [
-                (
-                    short_id_of[event.event_id],
-                    [short_id_of[auth_id] for auth_id in event.auth_event_ids()],
-                )
-                for event in state_events
-            ]
-            embed_auth_edges_batch(
-                self._embedded_db_engine,
-                room_id,
-                rows,
-                transaction=mtxdb_txn,
-            )
-            txn.call_after(mark_dirty, Pool.STATE)
-            return
-
-        # We want to store event_auth mappings for rejected events, as they're
-        # used in state res v2.
-        # This is only necessary if the rejected event appears in an accepted
-        # event's auth chain, but its easier for now just to store them (and
-        # it doesn't take much storage compared to storing the entire event
-        # anyway).
-        self.db_pool.simple_insert_many_txn(
-            txn,
-            table="event_auth",
-            keys=("event_id", "room_id", "auth_id"),
-            values=[
-                (event.event_id, event.room_id, auth_id)
-                for event in state_events
-                for auth_id in event.auth_event_ids()
-            ],
+        sync_mode = self.hs.config.database.embedded_db_sync_mode
+        put_event_edges_batch(
+            rows,
+            durable=sync_mode == "always"
+            and not self.hs.config.database.embedded_db_no_sync,
         )
+        txn.call_after(mark_dirty, Pool.EVENT_DAG)
+        txn.call_after(mark_dirty, Pool.STATE)
 
     def _persist_transaction_ids_txn(
         self,
@@ -3399,12 +3381,8 @@ class PersistEventsStore:
                 # Remove from relations table.
                 self._handle_redact_relations(txn, event.room_id, event.redacts)
 
-        # Update the event_forward_extremities, event_backward_extremities and
-        # event_edges tables.
-        self._handle_mult_prev_events(
-            txn,
-            events=[event for event, _ in events_and_contexts],
-            mtxdb_txn=mtxdb_txn,
+        self._update_backward_extremeties(
+            txn, [event for event, _ in events_and_contexts]
         )
 
         for event, _ in events_and_contexts:
@@ -4227,48 +4205,6 @@ class PersistEventsStore:
             keyvalues={"room_id": room_id},
             values={"min_depth": depth},
         )
-
-    def _handle_mult_prev_events(
-        self,
-        txn: LoggingTransaction,
-        events: list[EventBase],
-        update_backward_extremities: bool = True,
-        mtxdb_txn: "MtxdbTransaction | None" = None,
-    ) -> None:
-        """
-        For the given event, update the event edges table and forward and
-        backward extremities tables.
-        """
-        if self._embedded_event_edges_writable:
-            edge_rows = [
-                (ev.room_id, ev.event_id, e_id)
-                for ev in events
-                for e_id in ev.prev_event_ids()
-            ]
-            if edge_rows:
-                # Write adjacency before the SQL COMMIT, never from a
-                # post-commit callback: a callback could be lost to a crash or
-                # fail without aborting the persist, leaving a committed event
-                # with no adjacency. The append is written before COMMIT, so a
-                # SQL rollback can leave orphan adjacency (an event no reader
-                # can see), but a committed event cannot lack it in the page
-                # cache; fsync timing follows the sync mode below.
-                #
-                # Only `sync_mode: always` fsyncs per append. `interval` and
-                # `off` defer: the event body this describes is only durable at
-                # the next WAL group commit anyway, and the interval flush
-                # (`request_durable`) syncs the deferred CSR tails with it.
-                sync_mode = self.hs.config.database.embedded_db_sync_mode
-                put_event_edges_batch(
-                    edge_rows,
-                    durable=sync_mode == "always"
-                    and not self.hs.config.database.embedded_db_no_sync,
-                    transaction=mtxdb_txn,
-                )
-                txn.call_after(mark_dirty, Pool.EVENT_DAG)
-
-        if update_backward_extremities:
-            self._update_backward_extremeties(txn, events)
 
     def _update_backward_extremeties(
         self, txn: LoggingTransaction, events: list[EventBase]

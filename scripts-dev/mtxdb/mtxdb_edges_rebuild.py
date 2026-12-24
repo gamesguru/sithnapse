@@ -12,7 +12,10 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 
-"""Rebuild mtxdb CSR event adjacency from SQL edges or event JSON.
+"""Rebuild mtxdb CSR event adjacency (`prev` and `auth` edges) from event bodies.
+
+`--source sql-edges` also compares the bodies with the old SQL `event_edges`.
+Rejected events get auth edges only, as when Synapse persists them.
 
 Run with every Synapse process stopped, after the embedded-store key rekey.
 The event-JSON source requires the current unsalted event locator to be
@@ -22,20 +25,31 @@ readable. The tool validates the full source before changing any CSR room.
 import argparse
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict, cast
 
 import yaml
 
 from twisted.internet import defer, reactor as reactor_
 
+from synapse.api.room_versions import (
+    KNOWN_ROOM_VERSIONS,
+    EventFormatVersions,
+    RoomVersion,
+    RoomVersions,
+)
 from synapse.config.homeserver import HomeServerConfig
+from synapse.events import make_event_from_dict
 from synapse.server import HomeServer
 from synapse.storage import DataStore
 from synapse.storage.database import LoggingTransaction, make_in_list_sql_clause
 from synapse.storage.databases.main.embedded_common import Pool, sync_now
+from synapse.storage.databases.main.embedded_event_auth_chains import (
+    get_auth_event_ids_batch,
+)
 from synapse.storage.databases.main.embedded_event_edges import (
     EdgeRow,
+    edge_row,
     get_event_edges_backward_batch,
     get_event_edges_forward_batch,
     purge_event_edges_room,
@@ -47,6 +61,10 @@ from synapse.types import ISynapseReactor
 
 reactor = cast(ISynapseReactor, reactor_)
 logger = logging.getLogger("synapse_mtxdb_edges_rebuild")
+
+
+# An event as stored: `(internal_metadata, json, format_version)`.
+EventRecord = tuple[str, str, int | None]
 
 
 class RebuildStats(TypedDict):
@@ -119,16 +137,22 @@ def _room_ids_txn(txn: LoggingTransaction, requested: Sequence[str]) -> list[str
 
 def _event_ids_txn(
     txn: LoggingTransaction, room_id: str, after: str, limit: int
-) -> list[str]:
-    # Runtime persistence deliberately skips adjacency writes for rejected
-    # events; keep the rebuild's source set consistent with that contract.
+) -> dict[str, bool]:
+    """The next events of the room, in order, and whether each was rejected."""
     txn.execute(
-        "SELECT event_id FROM events e WHERE room_id = ? AND event_id > ? "
-        "AND NOT EXISTS (SELECT 1 FROM rejections r WHERE r.event_id = e.event_id) "
-        "ORDER BY event_id LIMIT ?",
+        "SELECT e.event_id, r.event_id IS NOT NULL FROM events e "
+        "LEFT JOIN rejections r ON r.event_id = e.event_id "
+        "WHERE e.room_id = ? AND e.event_id > ? "
+        "ORDER BY e.event_id LIMIT ?",
         (room_id, after, limit),
     )
-    return [str(row[0]) for row in txn.fetchall()]
+    return {str(event_id): bool(rejected) for event_id, rejected in txn.fetchall()}
+
+
+def _room_version_id_txn(txn: LoggingTransaction, room_id: str) -> str | None:
+    txn.execute("SELECT room_version FROM rooms WHERE room_id = ?", (room_id,))
+    row = txn.fetchone()
+    return row[0] if row else None
 
 
 def _sql_edge_rows_txn(
@@ -150,34 +174,55 @@ def _sql_edge_rows_txn(
 
 def _sql_event_json_txn(
     txn: LoggingTransaction, event_ids: Sequence[str]
-) -> dict[str, str]:
+) -> dict[str, EventRecord]:
     if not event_ids:
         return {}
     clause, args = make_in_list_sql_clause(txn.database_engine, "event_id", event_ids)
     txn.execute(
-        f"SELECT event_id, json FROM event_json WHERE {clause}",
+        "SELECT event_id, internal_metadata, json, format_version "
+        f"FROM event_json WHERE {clause}",
         args,
     )
-    return {str(event_id): str(event_json) for event_id, event_json in txn.fetchall()}
+    return {str(row[0]): (row[1], row[2], row[3]) for row in txn.fetchall()}
 
 
-def _normalise_prev_events(event_json: str, event_id: str) -> list[str]:
+def _room_version(
+    room_version_id: str | None, format_version: int | None
+) -> RoomVersion:
+    if room_version_id:
+        room_version = KNOWN_ROOM_VERSIONS.get(room_version_id)
+        if room_version is None:
+            raise RuntimeError(f"unknown room version {room_version_id}")
+        return room_version
+    # Some rooms only have old out-of-band memberships and no recorded version. Any
+    # version with the event's format reads its edges the same way.
+    if format_version is None or format_version == EventFormatVersions.ROOM_V1_V2:
+        return RoomVersions.V1
+    if format_version == EventFormatVersions.ROOM_V3:
+        return RoomVersions.V3
+    if format_version == EventFormatVersions.ROOM_V4_PLUS:
+        return RoomVersions.V5
+    raise RuntimeError(f"no room version recorded for event format {format_version}")
+
+
+def _row_from_record(
+    event_id: str, room_version_id: str | None, record: EventRecord, rejected: bool
+) -> EdgeRow | None:
+    """The event's row, read from its body as Synapse itself reads it.
+
+    That includes auth events the body leaves out: the create event in rooms whose
+    ID is derived from it, and the calculated auth events of state DAG rooms.
+    """
+    internal_metadata, event_json, format_version = record
     try:
-        body = json.loads(event_json)
-    except (TypeError, ValueError) as e:
-        raise RuntimeError(f"invalid event JSON for {event_id}: {e}") from e
-    prev_events = body.get("prev_events")
-    if not isinstance(prev_events, list):
-        raise RuntimeError(f"event {event_id} has no prev_events list")
-    result: list[str] = []
-    for prev in prev_events:
-        # Older room versions encode [event_id, hashes]; newer versions encode
-        # just the event ID. Both forms are present in persisted event JSON.
-        prev_id = prev[0] if isinstance(prev, list) and prev else prev
-        if not isinstance(prev_id, str):
-            raise RuntimeError(f"event {event_id} has malformed prev_events")
-        result.append(prev_id)
-    return result
+        event = make_event_from_dict(
+            json.loads(event_json),
+            _room_version(room_version_id, format_version),
+            json.loads(internal_metadata),
+        )
+        return edge_row(event, rejected)
+    except Exception as e:
+        raise RuntimeError(f"cannot read the edges of event {event_id}: {e}") from e
 
 
 async def _source_rows(
@@ -185,82 +230,79 @@ async def _source_rows(
     engine_name: str,
     source: str,
     room_id: str,
-    event_ids: Sequence[str],
+    events: Mapping[str, bool],
     allow_missing_bodies: bool,
-) -> list[EdgeRow]:
-    sql_prevs: dict[str, list[str]] = {}
-    if source == "sql-edges":
-        sql_prevs = await store.db_pool.runInteraction(
-            "mtxdb_edges_rebuild_sql_edges",
-            _sql_edge_rows_txn,
-            event_ids,
-        )
-
-    embedded = get_event_json_batch(engine_name, list(event_ids))
-    missing_ids = [event_id for event_id in event_ids if event_id not in embedded]
-    sql_json = await store.db_pool.runInteraction(
-        "mtxdb_edges_rebuild_sql_event_json",
-        _sql_event_json_txn,
-        missing_ids,
+) -> tuple[list[EdgeRow], int]:
+    """The edges each event should have, and how many events have no readable body.
+    Those are left out, or fail the run unless `allow_missing_bodies` is set."""
+    event_ids = list(events)
+    room_version_id = await store.db_pool.runInteraction(
+        "mtxdb_edges_rebuild_room_version", _room_version_id_txn, room_id
     )
-    body_prevs: dict[str, list[str]] = {}
-    missing: list[str] = []
-    for event_id in event_ids:
-        embedded_row = embedded.get(event_id)
-        event_json = (
-            embedded_row[1] if embedded_row is not None else sql_json.get(event_id)
+    records = get_event_json_batch(engine_name, event_ids)
+    records.update(
+        await store.db_pool.runInteraction(
+            "mtxdb_edges_rebuild_sql_event_json",
+            _sql_event_json_txn,
+            [event_id for event_id in event_ids if event_id not in records],
         )
-        if event_json is None:
-            sql_prev_ids = sql_prevs.get(event_id)
-            if source == "sql-edges" and sql_prev_ids is not None:
-                body_prevs[event_id] = sql_prev_ids
-            else:
-                missing.append(event_id)
-            continue
-        body_prevs[event_id] = _normalise_prev_events(event_json, event_id)
+    )
+    missing = [event_id for event_id in event_ids if event_id not in records]
     if missing:
-        if source == "event-json" and allow_missing_bodies:
-            logger.warning(
-                "skipping %d events without readable bodies in room %s: %s%s",
-                len(missing),
-                room_id,
-                ", ".join(missing[:10]),
-                " ..." if len(missing) > 10 else "",
-            )
-        elif source == "event-json":
-            detail = "event JSON source is incomplete"
-        else:
-            detail = "SQL edge rows are absent and event JSON fallback is unavailable"
-        if not (source == "event-json" and allow_missing_bodies):
-            raise RuntimeError(
-                detail
-                + "; missing bodies for "
-                + ", ".join(missing[:10])
-                + (" ..." if len(missing) > 10 else "")
-            )
+        listed = ", ".join(missing[:10]) + (" ..." if len(missing) > 10 else "")
+        if not allow_missing_bodies:
+            raise RuntimeError(f"missing event bodies for {listed}")
+        logger.warning(
+            "skipping %d events without readable bodies in room %s: %s",
+            len(missing),
+            room_id,
+            listed,
+        )
+
+    rows: list[EdgeRow] = []
+    for event_id, rejected in events.items():
+        record = records.get(event_id)
+        if record is None:
+            continue
+        row = _row_from_record(event_id, room_version_id, record, rejected)
+        if row is not None:
+            rows.append(row)
 
     if source == "sql-edges":
-        # Event bodies are the completeness check and fallback: an absent SQL
-        # row is never interpreted as a parentless event. A discrepant SQL
-        # source is reported, while the body remains authoritative.
-        for event_id in event_ids:
+        # A discrepant SQL source is reported, while the body remains
+        # authoritative.
+        sql_prevs = await store.db_pool.runInteraction(
+            "mtxdb_edges_rebuild_sql_edges", _sql_edge_rows_txn, event_ids
+        )
+        for _, event_id, prev, _ in rows:
             sql_ids = sql_prevs.get(event_id)
-            body_ids = body_prevs[event_id]
-            if sql_ids is not None and set(sql_ids) != set(body_ids):
+            if prev is not None and sql_ids is not None and set(sql_ids) != set(prev):
                 logger.warning(
                     "SQL event_edges disagree with event body for %s; using body",
                     event_id,
                 )
+    return rows, len(missing)
 
-    rows: list[EdgeRow] = []
-    for event_id in event_ids:
-        prev_ids = body_prevs.get(event_id)
-        if prev_ids is None:
-            continue
-        rows.extend((room_id, event_id, prev_id) for prev_id in prev_ids)
-        if not prev_ids:
-            rows.append((room_id, event_id, None))
-    return rows
+
+def _mismatches(
+    engine_name: str, room_id: str, expected_rows: Sequence[EdgeRow]
+) -> list[str]:
+    """The events whose stored edges are not the expected ones."""
+    event_ids = [row[1] for row in expected_rows]
+    stored_prev = get_event_edges_backward_batch(event_ids)
+    stored_auth = get_auth_event_ids_batch(engine_name, room_id, event_ids)
+    result = []
+    for _, event_id, prev, auth in expected_rows:
+        actual_prev = stored_prev.get(event_id)
+        if prev is None:
+            # A rejected outlier that was later de-outliered does have `prev`
+            # edges, so any that are stored are not an error.
+            prev_matches = True
+        else:
+            prev_matches = actual_prev is not None and set(actual_prev) == set(prev)
+        if not prev_matches or stored_auth.get(event_id) != set(auth):
+            result.append(event_id)
+    return result
 
 
 def _is_marked_complete_txn(txn: LoggingTransaction) -> bool:
@@ -336,7 +378,7 @@ async def rebuild(
             )
             if not event_ids:
                 break
-            rows = await _source_rows(
+            rows, skipped = await _source_rows(
                 store,
                 engine_name,
                 source,
@@ -344,25 +386,15 @@ async def rebuild(
                 event_ids,
                 allow_missing_bodies,
             )
-            readable = {event_id for _, event_id, _ in rows}
-            skipped = len(event_ids) - len(readable)
             stats["events_without_body"] += skipped
             room_skipped += skipped
-            expected: dict[str, set[str]] = {event_id: set() for event_id in readable}
-            for _, event_id, prev_id in rows:
-                if prev_id is not None:
-                    expected[event_id].add(prev_id)
-            actual = get_event_edges_backward_batch(sorted(readable))
             # An unreadable event has no expected value, so it is never a
             # mismatch: it cannot be compared, and must not look parentless.
-            mismatch_count = sum(
-                set(actual.get(event_id, [])) != expected[event_id]
-                for event_id in readable
-            )
+            mismatch_count = len(_mismatches(engine_name, room_id, rows))
             stats["events_scanned"] += len(event_ids)
             room_mismatch_count += mismatch_count
             stats["events_needing_rebuild"] += mismatch_count
-            after = event_ids[-1]
+            after = list(event_ids)[-1]
         if room_mismatch_count and room_skipped:
             # Rebuilding resets the room, which would drop the existing
             # adjacency of the events whose bodies cannot be read.
@@ -405,7 +437,7 @@ async def rebuild(
             )
             if not event_ids:
                 break
-            rows = await _source_rows(
+            rows, _ = await _source_rows(
                 store,
                 engine_name,
                 source,
@@ -414,8 +446,8 @@ async def rebuild(
                 allow_missing_bodies,
             )
             put_event_edges_batch(rows)
-            stats["written"] += len(event_ids)
-            after = event_ids[-1]
+            stats["written"] += len(rows)
+            after = list(event_ids)[-1]
         sync_now(pools=[Pool.EVENT_DAG, Pool.STATE])
         after = ""
         while True:
@@ -428,7 +460,7 @@ async def rebuild(
             )
             if not event_ids:
                 break
-            expected_rows = await _source_rows(
+            expected_rows, _ = await _source_rows(
                 store,
                 engine_name,
                 source,
@@ -436,18 +468,7 @@ async def rebuild(
                 event_ids,
                 allow_missing_bodies,
             )
-            expected_by_event: dict[str, set[str]] = {
-                event_id: set() for event_id in event_ids
-            }
-            for _, event_id, prev_id in expected_rows:
-                if prev_id is not None:
-                    expected_by_event[event_id].add(prev_id)
-            actual = get_event_edges_backward_batch(event_ids)
-            mismatches = [
-                event_id
-                for event_id in event_ids
-                if set(actual.get(event_id, [])) != expected_by_event[event_id]
-            ]
+            mismatches = _mismatches(engine_name, room_id, expected_rows)
             if mismatches:
                 stats["mismatches_after_write"] += len(mismatches)
                 raise RuntimeError(
@@ -455,8 +476,8 @@ async def rebuild(
                     + ", ".join(mismatches[:10])
                 )
             expected_children: dict[str, set[str]] = {}
-            for event_id, prev_ids in expected_by_event.items():
-                for prev_id in prev_ids:
+            for _, event_id, prev_ids, _ in expected_rows:
+                for prev_id in prev_ids or ():
                     expected_children.setdefault(prev_id, set()).add(event_id)
             actual_children = get_event_edges_forward_batch(list(expected_children))
             reverse_mismatches = [
@@ -470,7 +491,7 @@ async def rebuild(
                     f"CSR reverse verification failed for room {room_id}; first parents: "
                     + ", ".join(reverse_mismatches[:10])
                 )
-            after = event_ids[-1]
+            after = list(event_ids)[-1]
         logger.info("rebuilt CSR adjacency for room %s", room_id)
 
     checked_everything = (

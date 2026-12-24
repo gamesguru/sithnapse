@@ -1,9 +1,9 @@
 # Auth-chain cutover: mtxdb is authoritative
 
-Status: implemented. With `embedded_db.engine` configured, mtxdb owns direct
-auth edges and all runtime auth-chain queries. Runtime auth-chain queries do not
-read SQL `event_auth`; room purge still deletes from that table in every backend
-mode.
+Status: implemented. mtxdb owns auth edges and all auth-chain queries, and
+Synapse does not start without it. Nothing at runtime writes SQL `event_auth` or
+reads auth edges from it. Room purge still deletes a room's old rows, and the
+offline import below reads them.
 
 Related documents:
 
@@ -13,24 +13,27 @@ Related documents:
 
 ## End state
 
-mtxdb holds:
+Auth edges are stored once, in the room's CSR adjacency, beside `prev_events`:
 
-- per-room short ids (`event_id <-> u32`);
-- direct outbound auth edges (`auth_chain_edges_get` / `_put`), keyed by the
-  child event's short id;
-- inbound child edges, derived from the outbound writes;
-- explicit empty outbound records for leaves (e.g. the create event);
-- no durable transitive closure; the ancestor closure is a RAM-only
-  `ClosureCache` derived from the direct edges;
-- the v2.1 forward-reachability BFS over inbound child edges.
+- every event has an `auth` row: message events and rejected events too. An
+  event with no auth events (the create event) has an empty row;
+- a rejected event has no `prev` row, so it can still get its real one if it is
+  accepted later;
+- there are no stored reverse edges. State resolution v2.1 inverts the direct
+  edges of the events it is looking at, and `synapse_state_repair` scans the
+  room;
+- there is no stored closure. `ClosureCache` computes closures in memory, keeps
+  only complete ones, and is bounded by bytes (64 MiB per process).
 
-The persist path stages direct edges in the same mtxdb transaction as event JSON
-and event-DAG edges. If the persist aborts before the embedded transaction
-commits, the staged edges are discarded. Once the embedded transaction has
-committed, a later SQL commit failure does not remove the published edges, and
-the direct (non-staged) write path can likewise leave edges after a SQL
-rollback. Such leftover edges are harmless: they are idempotent and describe
-events that a retry persists again.
+The first auth-chain query in a room after a restart reads the auth rows of the
+whole chain it walks, one layer at a time. Later queries reuse the closures. On
+the scratch data (4 TB hard drive, cold), 64 scattered rows took 12.6 ms and
+read 282 KB; all rows of a 100,000-event room took 86 ms and read 10.6 MB.
+Reading layer by layer could therefore cost more than reading the whole room
+when a chain is deep. That has not been measured on a real room.
+
+The persist path writes the edges before the SQL COMMIT. A rollback can leave
+edges of an event nobody can see; a retry writes the same edges again.
 
 There is no runtime SQL fallback, no lazy cold import, and no dual write. If the
 graph is missing an event, `IncompleteAuthGraph` is a data-corruption error and
@@ -63,20 +66,14 @@ declaration that mtxdb owns auth chains.
 `synapse_auth_edges_migrate --config ... [--batch-size ...]` is an offline
 operation. Stop every Synapse process first.
 
-For each room the command:
+For each room the command reads the union of `state_events` and `event_auth`,
+writes auth-only CSR rows (no `prev`), reads them back and compares them with
+SQL. It rejects any `event_auth.auth_id` that has no edges of its own, and only
+then flips `auth_chain_backend` to `mtxdb`, once for the whole database.
+Recording the same edges twice changes nothing, so a run can be repeated.
 
-1. bumps the in-process generation and purges the room's mtxdb auth-chain
-   collections, so an interrupted run can be repeated without stale children;
-2. reads the union of `state_events` and `event_auth`, guaranteeing both real
-   edges and explicit empty records for zero-auth state events and rejected
-   state events;
-3. allocates short ids and writes outbound + inbound edges in batches;
-4. verifies every imported outbound edge, and rejects any `event_auth.auth_id`
-   that has no outbound record;
-
-After every room has been imported, the command verifies every SQL inbound edge
-and only then flips `auth_chain_backend` to `mtxdb`, as a single migration-wide
-step.
+`scripts-dev/mtxdb/mtxdb_edges_rebuild.py` then adds `prev` edges, and auth
+edges for message events, from the event bodies.
 
 If the marker already says `mtxdb`, the command returns immediately. A failed or
 interrupted run leaves the marker at `sql`, so the server keeps refusing to boot
@@ -84,28 +81,11 @@ in mtxdb mode until a complete run succeeds.
 
 ## Invariants
 
-1. **One owner.** Configuring `embedded_db.engine` selects mtxdb for auth edges.
-   No runtime path writes SQL `event_auth` and mtxdb edges together.
-2. **Every embedded event has a record.** Each event that would have an
-   `event_auth` row has either a non-empty outbound list or an explicit empty
-   list. `None` is corruption after migration.
-3. **Both directions agree.** Every outbound edge `A -> B` appears in `B`'s
-   inbound child list. `embed_auth_edges_batch` is the only writer of either
-   direction.
-4. **Durability matches event JSON.** Edges share the persist transaction when
-   the shared WAL is available; otherwise they are written before the SQL
-   COMMIT.
-5. **Rejected state events are included.** State res v2 needs their auth edges.
-6. **Purge wins.** `bump_room_generation` runs before deleting the room's short
-   ids, outbound edges, and inbound children, so no cached closure survives.
-7. **Gaps are explicit.** `IncompleteAuthGraph` has one meaning: genuine missing
-   data. It never triggers a SQL fallback.
-8. **Idempotence.** Persist writes, retries, and migration re-application are
-   safe; short-id allocation and edge writes are idempotent.
-
-## SQL backend
-
-Without `embedded_db.engine`, the direct SQL `event_auth` graph remains the
-backend. State res v2.1 computes forward reachability with a bounded SQL BFS; it
-does not need the retired chain-cover index. This compatibility mode is not the
-mtxdb performance path.
+1. **One owner.** Auth edges are written only to mtxdb.
+2. **Every stored event has an auth row**, possibly empty. A missing row for an
+   event whose body is stored is corruption, and raises `IncompleteAuthGraph`. A
+   state set can also name an event that was never stored; that one counts as
+   having no auth events.
+3. **Edges never change.** Recording different edges for an event is an error.
+4. **Purge wins.** `bump_room_generation` runs before and after the room's edges
+   are deleted, so no cached closure survives in that process.

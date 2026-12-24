@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -257,7 +257,7 @@ fn check_already_open(path: &str) -> PyResult<bool> {
 
 /// Serialize all read-modify-write cycles through the embedded engine.
 /// The mtxdb `StorageEngine` trait has no atomic increment or transaction API,
-/// so we hold this across get→put_many for counters and auth-chain manifests.
+/// so we hold this across get→put_many for counters.
 /// Only one SQL transaction runs at a time via the DB pool, so contention is
 /// negligible.
 pub(crate) static RMW_LOCK: Mutex<()> = Mutex::new(());
@@ -1035,7 +1035,7 @@ pub fn get_state_hamt_roots_for_room(
         let engine = state_db()?;
         // Read-only workers hold an open-time collection index; refresh on a
         // miss so a state group root the writer appended after this worker
-        // opened is visible (same pattern as `auth_chain_edges_get`).
+        // opened is visible.
         follow_root_pointers(&engine, &room_id, &state_groups)
     })
 }
@@ -1687,7 +1687,7 @@ mod room_index {
 
         #[test]
         fn shared_handle_is_reused_across_state_groups() {
-            super::super::auth_chain_closure_tests::ensure_open();
+            super::super::test_store::ensure_open();
             let base = 1_000_000i64;
             let prefix: Vec<u8> = b"ROOM1ABC".to_vec();
             put(&[(base, prefix.clone())]).expect("put kept");
@@ -1714,7 +1714,7 @@ mod room_index {
 
         #[test]
         fn read_handle_does_not_poison_later_write() {
-            super::super::auth_chain_closure_tests::ensure_open();
+            super::super::test_store::ensure_open();
 
             put(&[(2_000_001, b"ROOM4GHI".to_vec())]).expect("initial put");
             *HANDLES.lock().expect("no poison") = None;
@@ -1738,7 +1738,7 @@ mod room_index {
         fn backward_scan_returns_newest_nonzero_prefix_across_chunks() {
             use std::io::Write as _;
 
-            super::super::auth_chain_closure_tests::ensure_open();
+            super::super::test_store::ensure_open();
 
             // More records than one scan chunk in a single shard. Step by the
             // shard count so every group lands in the same shard instead of
@@ -1831,7 +1831,7 @@ mod room_index {
 
         #[test]
         fn sync_only_touches_dirty_shards_and_is_idempotent() {
-            super::super::auth_chain_closure_tests::ensure_open();
+            super::super::test_store::ensure_open();
             put(&[(4_000_001, b"ROOM3DEF".to_vec())]).expect("put");
 
             sync().expect("sync after write");
@@ -1969,190 +1969,6 @@ impl NodeStore for MtxdbStore {
         }
         Ok(results)
     }
-}
-
-// -----------------------------------------------------------------------------
-// Auth Chain Closures (short event ids + direct auth edges)
-// -----------------------------------------------------------------------------
-//
-// See docs/docs/auth-chain-closures-plan.md (mdb repo) for the full design.
-// Every key family here lives in one mtxdb collection derived from
-// the room's group identity, so `auth_chain_purge_room` can drop exactly
-// one room's data with a single `delete_collection` call.
-
-/// A room-scoped collection id for the short-id/edge closure skeleton,
-/// derived as the member collection with the `AUTH` tag under the room's group identity.
-pub(crate) fn auth_chain_closure_room_id(room_id: &str) -> [u8; 16] {
-    let group_digest = group_full_logical_id(room_id.as_bytes());
-    member_collection_id(*b"AUTH", &group_digest)
-}
-
-/// Distinct tag prefixes keep the counter, forward mapping, reverse
-/// mapping, and edge-list key spaces from colliding within one room's
-/// collection (all four share the same 16-byte `NodeId` space there).
-fn short_id_counter_node_id() -> NodeId {
-    blake3_node_id(b"authchain:counter")
-}
-
-fn short_id_forward_node_id(event_id: &str) -> NodeId {
-    let mut buf = Vec::with_capacity(b"authchain:fwd:".len() + event_id.len());
-    buf.extend_from_slice(b"authchain:fwd:");
-    buf.extend_from_slice(event_id.as_bytes());
-    blake3_node_id(&buf)
-}
-
-fn short_id_reverse_node_id(short_id: u32) -> NodeId {
-    let mut buf = Vec::with_capacity(b"authchain:rev:".len() + 4);
-    buf.extend_from_slice(b"authchain:rev:");
-    buf.extend_from_slice(&short_id.to_be_bytes());
-    blake3_node_id(&buf)
-}
-
-fn auth_chain_edge_node_id(short_id: u32) -> NodeId {
-    let mut buf = Vec::with_capacity(b"authchain:edges:".len() + 4);
-    buf.extend_from_slice(b"authchain:edges:");
-    buf.extend_from_slice(&short_id.to_be_bytes());
-    blake3_node_id(&buf)
-}
-
-/// Inbound direction of the same graph `auth_chain_edge_node_id` stores
-/// outbound: for parent short id `P`, the set of child short ids that
-/// directly name `P` as one of their auth events. Needed for the V2.1
-/// conflicted-subgraph algorithm's forward-reachability walk (see
-/// `docs/docs/auth-chain-closures-plan.md`'s V2.1 addendum) -- ancestor
-/// bitmaps alone can't answer "what's reachable *from* this event",
-/// only "what's reachable *to* it."
-fn auth_chain_child_node_id(short_id: u32) -> NodeId {
-    let mut buf = Vec::with_capacity(b"authchain:children:".len() + 4);
-    buf.extend_from_slice(b"authchain:children:");
-    buf.extend_from_slice(&short_id.to_be_bytes());
-    blake3_node_id(&buf)
-}
-
-/// Short ids are `u32`, per room (see plan §1) -- chosen so the Python-side
-/// closure cache can use 32-bit `pyroaring.BitMap` rather than `BitMap64`.
-/// 0 is never assigned (the counter starts at 0 meaning "none allocated
-/// yet" and is pre-incremented before use), so it stays free as a sentinel
-/// if ever needed.
-const AUTH_CHAIN_SHORT_ID_MAX: u64 = u32::MAX as u64;
-
-const AUTH_CHAIN_EDGE_ENCODING_VERSION: u8 = 1;
-
-/// `[u8 version][u32 count]` + `count` x `u32` auth short ids. `count = 0`
-/// is still 5 real bytes -- mtxdb treats an empty value as absent/tombstone
-/// (see `get_raw`), so a genuinely-leaf event (zero auth events) must not
-/// be stored as an empty value, or it becomes indistinguishable from
-/// "edge data missing, fall back to SQL."
-fn encode_auth_edges(auth_short_ids: &[u32]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(5 + auth_short_ids.len() * 4);
-    buf.push(AUTH_CHAIN_EDGE_ENCODING_VERSION);
-    buf.extend_from_slice(&(auth_short_ids.len() as u32).to_be_bytes());
-    for &id in auth_short_ids {
-        buf.extend_from_slice(&id.to_be_bytes());
-    }
-    buf
-}
-
-fn decode_auth_edges(bytes: &[u8]) -> PyResult<Vec<u32>> {
-    if bytes.len() < 5 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "corrupt auth-chain edge record (too short)",
-        ));
-    }
-    if bytes[0] != AUTH_CHAIN_EDGE_ENCODING_VERSION {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "unsupported auth-chain edge record version: {}",
-            bytes[0]
-        )));
-    }
-    let count = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
-    let expected_len = 5 + count * 4;
-    if bytes.len() != expected_len {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "corrupt auth-chain edge record (length mismatch)",
-        ));
-    }
-    let mut out = Vec::with_capacity(count);
-    let mut offset = 5;
-    for _ in 0..count {
-        out.push(u32::from_be_bytes(
-            bytes[offset..offset + 4].try_into().unwrap(),
-        ));
-        offset += 4;
-    }
-    Ok(out)
-}
-
-/// Stage the outbound auth edges and their derived inbound child edges in an
-/// existing persistence transaction. The child records use a collection
-/// version expectation so concurrent event persists cannot lose each other's
-/// appends.
-fn stage_auth_chain_edges(
-    txn: &DatabaseTransaction<'_>,
-    room_id: &str,
-    rows: &[(u32, Vec<u32>)],
-) -> PyResult<()> {
-    let collection = auth_chain_closure_room_id(room_id);
-    let mut children_by_parent: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-
-    for (event_short_id, auth_short_ids) in rows {
-        txn.put(
-            ShardType::State,
-            collection,
-            auth_chain_edge_node_id(*event_short_id),
-            &NodeData::new(bytes::Bytes::from(encode_auth_edges(auth_short_ids))),
-        )
-        .map_err(|error| map_transaction_io_error("stage auth-chain edges", error))?;
-
-        for auth_short_id in auth_short_ids {
-            children_by_parent
-                .entry(*auth_short_id)
-                .or_default()
-                .push(*event_short_id);
-        }
-    }
-
-    if children_by_parent.is_empty() {
-        return Ok(());
-    }
-
-    let parent_ids: Vec<u32> = children_by_parent.keys().copied().collect();
-    let node_ids: Vec<NodeId> = parent_ids
-        .iter()
-        .map(|short_id| auth_chain_child_node_id(*short_id))
-        .collect();
-    let (existing_records, collection_version) = txn
-        .get_with_collection_version(ShardType::State, &collection, &node_ids)
-        .map_err(|error| map_transaction_error("read auth-chain children", error))?;
-    txn.expect_collection_version(ShardType::State, collection, collection_version)
-        .map_err(|error| map_transaction_io_error("guard auth-chain children", error))?;
-
-    for ((parent_id, mut new_children), (node_id, existing)) in children_by_parent
-        .into_iter()
-        .zip(node_ids.into_iter().zip(existing_records))
-    {
-        let mut children = match existing {
-            Some(data) => decode_auth_edges(&data.bytes)?,
-            None => Vec::new(),
-        };
-        let mut seen: HashSet<u32> = children.iter().copied().collect();
-        for child in new_children.drain(..) {
-            if seen.insert(child) {
-                children.push(child);
-            }
-        }
-        txn.put(
-            ShardType::State,
-            collection,
-            node_id,
-            &NodeData::new(bytes::Bytes::from(encode_auth_edges(&children))),
-        )
-        .map_err(|error| {
-            map_transaction_io_error(&format!("stage auth-chain children of {parent_id}"), error)
-        })?;
-    }
-
-    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -2308,9 +2124,9 @@ pub fn open_client(py: Python<'_>, path: String) -> PyResult<()> {
         // one ordered-index entry. On rotational media the kernel's sequential
         // readahead turns a single cold ~200 KB page fault into tens of
         // megabytes of physical reads (measured ~36 MB), because the file is
-        // read far ahead of the one page the caller touched. Serve point reads
-        // from mtxdb's separate `MADV_RANDOM` mapping; scans and batch reads
-        // keep the normal mapping, so sequential paths retain readahead.
+        // read far ahead of the one page the caller touched. Serve point and
+        // batch lookups from mtxdb's separate `MADV_RANDOM` mapping; scans keep
+        // the normal mapping, so sequential paths retain readahead.
         for store in [&state, &event_dag, &server_info] {
             store.set_refresh_on_miss(false);
             store.set_point_random_mmap(true);
@@ -2463,7 +2279,7 @@ pub fn open_client_read_only(py: Python<'_>, path: String) -> PyResult<()> {
         // bodies, HAMT nodes, ordered-index entries) as the writer. Use the
         // separate `MADV_RANDOM` point mapping so one cold page doesn't pull
         // tens of megabytes through the kernel's sequential readahead on
-        // rotational media; batch and scan paths keep the normal mapping.
+        // rotational media; batch lookups use it too, scans do not.
         for store in [&state, &event_dag, &server_info] {
             store.set_point_random_mmap(true);
         }
@@ -2668,413 +2484,6 @@ pub fn put_state_hamt_nodes(
     }
 
     Ok(())
-}
-
-/// Room-scoped: for each `event_id`, returns its `u32` short id, allocating
-/// one if it doesn't exist yet. See plan §0(1) for the recovery protocol
-/// this implements -- the counter, forward mapping, and reverse mapping
-/// are a single three-record invariant maintained here, not sequenced from
-/// Python.
-///
-/// Crash-induced inconsistencies this tolerates (both self-healing):
-///   - counter incremented, forward write never happened: the short id is
-///     just never assigned to anything (ids need not be dense).
-///   - forward written, reverse write never happened: repaired the next
-///     time *any* caller resolves this same event id through this
-///     function (see the "verify and restore reverse" branch below) --
-///     not only when the forward mapping happened to be absent.
-/// No ordering can produce a reverse mapping without a matching forward
-/// one, which is the only inconsistency this design cannot tolerate.
-#[pyfunction]
-pub fn get_or_create_short_ids(room_id: String, event_ids: Vec<String>) -> PyResult<Vec<u32>> {
-    assert_writable()?;
-    Python::attach(|py| {
-        py.detach(|| {
-            let _guard = RMW_LOCK.lock().map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("lock poison: {e}"))
-            })?;
-            let engine = db_for_shard_type(ShardType::State)?;
-            let collection = auth_chain_closure_room_id(&room_id);
-
-            let mut out = Vec::with_capacity(event_ids.len());
-            let mut counter_value: Option<u64> = None;
-
-            for event_id in event_ids {
-                let fwd_id = short_id_forward_node_id(&event_id);
-                let existing = engine.get(&collection, &fwd_id).map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb get error: {e}"))
-                })?;
-
-                if let Some(data) = existing {
-                    if data.bytes.len() != 4 {
-                        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                            "corrupt auth-chain short-id forward record",
-                        ));
-                    }
-                    let short_id = u32::from_be_bytes(data.bytes.as_ref().try_into().unwrap());
-
-                    // Verify + repair the reverse mapping even though the forward
-                    // mapping already exists (see docstring above).
-                    let rev_id = short_id_reverse_node_id(short_id);
-                    let rev_present = engine.get(&collection, &rev_id).map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb get error: {e}"))
-                    })?;
-                    if rev_present.is_none() {
-                        engine
-                            .put(
-                                &collection,
-                                &rev_id,
-                                &NodeData::new(bytes::Bytes::from(event_id.into_bytes())),
-                            )
-                            .map_err(|e| {
-                                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                    "mtxdb put error repairing reverse mapping: {e}"
-                                ))
-                            })?;
-                    }
-                    out.push(short_id);
-                    continue;
-                }
-
-                let counter_id = short_id_counter_node_id();
-                let current = match counter_value {
-                    Some(v) => v,
-                    None => match engine.get(&collection, &counter_id) {
-                        Ok(Some(data)) if data.bytes.len() == 8 => {
-                            u64::from_be_bytes(data.bytes.as_ref().try_into().unwrap())
-                        }
-                        Ok(None) => 0,
-                        Ok(Some(_)) => {
-                            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                                "corrupt auth-chain short-id counter record",
-                            ));
-                        }
-                        Err(e) => {
-                            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "mtxdb get error reading counter: {e}"
-                            )))
-                        }
-                    },
-                };
-                let next = current.checked_add(1).ok_or_else(|| {
-                    pyo3::exceptions::PyRuntimeError::new_err(
-                        "auth-chain short-id space exhausted for room",
-                    )
-                })?;
-                if next > AUTH_CHAIN_SHORT_ID_MAX {
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                        "auth-chain short-id space exhausted for room",
-                    ));
-                }
-                let short_id = next as u32;
-                counter_value = Some(next);
-
-                engine
-                    .put(
-                        &collection,
-                        &counter_id,
-                        &NodeData::new(bytes::Bytes::copy_from_slice(&next.to_be_bytes())),
-                    )
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "mtxdb put error updating counter: {e}"
-                        ))
-                    })?;
-
-                // Forward mapping first (authoritative), then reverse -- see
-                // docstring above for why this order matters for crash recovery.
-                engine
-                    .put(
-                        &collection,
-                        &fwd_id,
-                        &NodeData::new(bytes::Bytes::copy_from_slice(&short_id.to_be_bytes())),
-                    )
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "mtxdb put error writing forward mapping: {e}"
-                        ))
-                    })?;
-
-                let rev_id = short_id_reverse_node_id(short_id);
-                engine
-                    .put(
-                        &collection,
-                        &rev_id,
-                        &NodeData::new(bytes::Bytes::from(event_id.into_bytes())),
-                    )
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "mtxdb put error writing reverse mapping: {e}"
-                        ))
-                    })?;
-
-                out.push(short_id);
-            }
-
-            Ok(out)
-        })
-    })
-}
-
-/// Read existing room-scoped `event_id -> short_id` mappings without
-/// allocating. This is the reader-worker path after the auth-chain backend
-/// cutover; missing mappings are reported as `None` and treated as an
-/// incomplete graph by the caller.
-#[pyfunction]
-pub fn resolve_event_ids_to_short_ids(
-    py: Python<'_>,
-    room_id: String,
-    event_ids: Vec<String>,
-) -> PyResult<Vec<Option<u32>>> {
-    py.detach(|| {
-        let engine = db_for_shard_type(ShardType::State)?;
-        let collection = auth_chain_closure_room_id(&room_id);
-        let node_ids: Vec<NodeId> = event_ids
-            .iter()
-            .map(|event_id| short_id_forward_node_id(event_id))
-            .collect();
-        let records = engine
-            .get_read_committed(&collection, &node_ids)
-            .map_err(map_read_storage_error)?;
-        records
-            .into_iter()
-            .map(|record| match record {
-                Some(data) if data.bytes.len() == 4 => Ok(Some(u32::from_be_bytes(
-                    data.bytes.as_ref().try_into().unwrap(),
-                ))),
-                Some(_) => Err(pyo3::exceptions::PyRuntimeError::new_err(
-                    "corrupt auth-chain short-id forward record",
-                )),
-                None => Ok(None),
-            })
-            .collect()
-    })
-}
-
-/// Room-scoped batch reverse lookup: `short_id -> event_id`, `None` for an
-/// unresolved/dangling short id (never an error -- see plan §4, downstream
-/// consumers must filter these, matching congruent's own precedent).
-#[pyfunction]
-pub fn resolve_short_ids_to_event_ids(
-    py: Python<'_>,
-    room_id: String,
-    short_ids: Vec<u32>,
-) -> PyResult<Vec<Option<String>>> {
-    py.detach(|| {
-        let engine = db_for_shard_type(ShardType::State)?;
-        let collection = auth_chain_closure_room_id(&room_id);
-        let node_ids: Vec<NodeId> = short_ids
-            .iter()
-            .map(|&s| short_id_reverse_node_id(s))
-            .collect();
-        // Refresh on a miss so ids the writer appended after this worker
-        // opened are resolved instead of reported absent.
-        let results = engine
-            .get_read_committed(&collection, &node_ids)
-            .map_err(map_read_storage_error)?;
-        results
-            .into_iter()
-            .map(|opt| match opt {
-                Some(data) => String::from_utf8(data.bytes.to_vec())
-                    .map(Some)
-                    .map_err(|_| {
-                        pyo3::exceptions::PyRuntimeError::new_err(
-                            "corrupt auth-chain reverse mapping (invalid utf8)",
-                        )
-                    }),
-                None => Ok(None),
-            })
-            .collect()
-    })
-}
-
-/// Room-scoped batch read of direct auth-edge lists, keyed by
-/// `event_short_id`. `None` means "not embedded yet, go fetch SQL"
-/// (plan §2/§3's cold-import signal); `Some(vec![])` means "genuinely a
-/// leaf event with zero auth events, stop here."
-#[pyfunction]
-pub fn auth_chain_edges_get(
-    py: Python<'_>,
-    room_id: String,
-    short_ids: Vec<u32>,
-) -> PyResult<Vec<Option<Vec<u32>>>> {
-    py.detach(|| {
-        let engine = db_for_shard_type(ShardType::State)?;
-        let collection = auth_chain_closure_room_id(&room_id);
-        let node_ids: Vec<NodeId> = short_ids
-            .iter()
-            .map(|&s| auth_chain_edge_node_id(s))
-            .collect();
-        let results = engine
-            .get_read_committed(&collection, &node_ids)
-            .map_err(map_read_storage_error)?;
-
-        results
-            .into_iter()
-            .map(|opt| match opt {
-                Some(data) => decode_auth_edges(&data.bytes).map(Some),
-                None => Ok(None),
-            })
-            .collect()
-    })
-}
-
-/// Room-scoped batch write of direct auth-edge lists. `rows`:
-/// `(event_short_id, [auth_short_id, ...])`. Idempotent -- writing the same
-/// key with the same value again is a no-op in effect, so a dropped/retried
-/// post-commit dual-write (plan §2) is always safe to redo.
-#[pyfunction]
-pub fn auth_chain_edges_put(
-    py: Python<'_>,
-    room_id: String,
-    rows: Vec<(u32, Vec<u32>)>,
-) -> PyResult<()> {
-    assert_writable()?;
-    py.detach(|| {
-        let engine = db_for_shard_type(ShardType::State)?;
-        let collection = auth_chain_closure_room_id(&room_id);
-        let pairs: Vec<(NodeId, NodeData)> = rows
-            .into_iter()
-            .map(|(short_id, auth_short_ids)| {
-                let node_id = auth_chain_edge_node_id(short_id);
-                let bytes = encode_auth_edges(&auth_short_ids);
-                (node_id, NodeData::new(bytes::Bytes::from(bytes)))
-            })
-            .collect();
-        let committed = engine.put_many(&collection, &pairs).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb put error: {e}"))
-        })?;
-        if committed != pairs.len() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "mtxdb put_many committed {} of {} entries",
-                committed,
-                pairs.len()
-            )));
-        }
-        Ok(())
-    })
-}
-
-/// Room-scoped batch read of inbound (child) edge lists, keyed by
-/// `parent_short_id`. `None` means "no known children recorded yet" --
-/// unlike the outbound `auth_chain_edges_get`, this is *not* a cold-import
-/// signal: a parent can validly have zero known children forever (a
-/// forward extremity), and children are appended incrementally as they're
-/// each persisted, so "not found" here just means "none seen so far",
-/// same information as `Some(vec![])` would carry. Both are treated
-/// identically by callers.
-#[pyfunction]
-pub fn auth_chain_children_get(
-    py: Python<'_>,
-    room_id: String,
-    short_ids: Vec<u32>,
-) -> PyResult<Vec<Option<Vec<u32>>>> {
-    py.detach(|| {
-        let engine = db_for_shard_type(ShardType::State)?;
-        let collection = auth_chain_closure_room_id(&room_id);
-        let node_ids: Vec<NodeId> = short_ids
-            .iter()
-            .map(|&s| auth_chain_child_node_id(s))
-            .collect();
-        // Refresh on a miss so auth-chain children the writer appended after
-        // this worker opened are visible (see `auth_chain_edges_get`).
-        let results = engine
-            .get_read_committed(&collection, &node_ids)
-            .map_err(map_read_storage_error)?;
-        results
-            .into_iter()
-            .map(|opt| match opt {
-                Some(data) => decode_auth_edges(&data.bytes).map(Some),
-                None => Ok(None),
-            })
-            .collect()
-    })
-}
-
-/// Room-scoped, idempotent, deduplicating append of new children to each
-/// listed parent's inbound edge list. `rows`: `(parent_short_id,
-/// [new_child_short_id, ...])`. Unlike `auth_chain_edges_put` (one
-/// full overwrite per event, written once), a parent's child list grows
-/// incrementally as new children are persisted over the room's lifetime,
-/// so this must read-modify-write and dedupe.
-#[pyfunction]
-pub fn auth_chain_children_append(room_id: String, rows: Vec<(u32, Vec<u32>)>) -> PyResult<()> {
-    assert_writable()?;
-    Python::attach(|py| {
-        py.detach(|| {
-            let _guard = RMW_LOCK.lock().map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("lock poison: {e}"))
-            })?;
-            let engine = db_for_shard_type(ShardType::State)?;
-            let collection = auth_chain_closure_room_id(&room_id);
-
-            // Aggregate by parent first: the batched put below only applies at the
-            // end, so two rows for the same parent in one call would otherwise each
-            // read the same *un-put* state and both emit a put for the same key --
-            // last-write-wins silently dropping the first row's children.
-            let mut by_parent: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-            for (parent_short_id, new_children) in rows {
-                if new_children.is_empty() {
-                    continue;
-                }
-                by_parent
-                    .entry(parent_short_id)
-                    .or_default()
-                    .extend(new_children);
-            }
-
-            let mut pairs_to_put = Vec::with_capacity(by_parent.len());
-            for (parent_short_id, new_children) in by_parent {
-                let node_id = auth_chain_child_node_id(parent_short_id);
-                let mut children = match engine.get(&collection, &node_id) {
-                    Ok(Some(data)) => decode_auth_edges(&data.bytes)?,
-                    Ok(None) => Vec::new(),
-                    Err(e) => {
-                        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "mtxdb get error reading children of {parent_short_id}: {e}"
-                        )))
-                    }
-                };
-                let mut seen: HashSet<u32> = children.iter().copied().collect();
-                let mut changed = false;
-                for child in new_children {
-                    if seen.insert(child) {
-                        children.push(child);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    let bytes = encode_auth_edges(&children);
-                    pairs_to_put.push((node_id, NodeData::new(bytes::Bytes::from(bytes))));
-                }
-            }
-
-            if !pairs_to_put.is_empty() {
-                engine.put_many(&collection, &pairs_to_put).map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb put error: {e}"))
-                })?;
-            }
-            Ok(())
-        })
-    })
-}
-
-/// Room-scoped full purge of the closure skeleton (counter, forward/reverse
-/// short-id mappings, and edge lists) for one room -- everything written
-/// under `auth_chain_closure_room_id(namespace, room_id)`. Does *not*
-/// manage any cache-generation record: RAM-closure invalidation is handled
-/// purely in-process on the Python side (plan §3/§4), and the caller must
-/// bump that generation *before* calling this, not after.
-#[pyfunction]
-pub fn auth_chain_purge_room(py: Python<'_>, room_id: String) -> PyResult<()> {
-    assert_writable()?;
-    py.detach(|| {
-        let engine = db_for_shard_type(ShardType::State)?;
-        let collection = auth_chain_closure_room_id(&room_id);
-        engine.delete_collection(&collection).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb delete_collection error: {e}"))
-        })
-    })
 }
 
 // -----------------------------------------------------------------------------
@@ -3512,7 +2921,7 @@ pub(crate) fn event_body_rooms(event_ids: &[String]) -> PyResult<Vec<Option<[u8;
 /// 128-bit identity for an event inside the mirror: the first 16 bytes of
 /// BLAKE3 over the complete event id, with no prefix or namespace salt. This
 /// matches mtxdb's `event_record_id` and every other storage `NodeId` here
-/// (see `kv_node_id`, `root_node_id`, and the auth-chain helpers).
+/// (see `kv_node_id` and `root_node_id`).
 ///
 /// No u64 truncation of the event id anywhere; the id is hashed in full.
 pub(crate) fn event_node_id(event_id: &str) -> NodeId {
@@ -3610,23 +3019,6 @@ pub(crate) fn event_dag_metadata(room_id: &str) -> CollectionMetadata {
         extension: None,
         role: Some("event_dag".to_owned()),
         schema: Some("sithnapse.event-dag.v1".to_owned()),
-    }
-}
-
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn auth_chain_metadata(room_id: &str) -> CollectionMetadata {
-    CollectionMetadata {
-        member_namespace: Some(*b"AUTH"),
-        collection_canonical_id: room_id.as_bytes().to_vec(),
-        record_id_rule: RecordIdentityRule {
-            policy: FrameIdPolicy::ExternalCanonicalIdToCrosscheck,
-            digest_algorithm: DigestAlgorithm::Blake3,
-        },
-        payload: PayloadPolicy::Source,
-        extension: None,
-        role: Some("auth_chain".to_owned()),
-        schema: Some("sithnapse.auth-chain.v1".to_owned()),
     }
 }
 
@@ -4322,12 +3714,12 @@ impl PyMtxdbTransaction {
         }
         for (collection, entries) in grouped {
             let nodes: Vec<NodeId> = entries.iter().map(|entry| entry.1).collect();
-            let (records, versions) = self
+            let (records, versions, staged) = self
                 .inner
-                .get_with_record_versions(ShardType::EventDag, &collection, &nodes)
+                .get_with_record_versions_and_staged(ShardType::EventDag, &collection, &nodes)
                 .map_err(|e| map_transaction_error("read staged event status", e))?;
-            for (((_event_id, node, mask, values), record), version) in
-                entries.iter().zip(records).zip(versions)
+            for ((((_event_id, node, mask, values), record), version), staged) in
+                entries.iter().zip(records).zip(versions).zip(staged)
             {
                 let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
                     continue;
@@ -4336,9 +3728,13 @@ impl PyMtxdbTransaction {
                 let mut metadata = parsed.entries;
                 patch_event_record_status(&mut metadata, *mask, *values)?;
                 let value = encode_event_record(parsed.format_version, metadata, parsed.body)?;
-                self.inner
-                    .expect_record_version(ShardType::EventDag, collection, *node, version)
-                    .map_err(|e| map_transaction_io_error("expect event status", e))?;
+                // This transaction may already have replaced the record, as when an
+                // event is de-outliered. Its own write has no version to check.
+                if !staged {
+                    self.inner
+                        .expect_record_version(ShardType::EventDag, collection, *node, version)
+                        .map_err(|e| map_transaction_io_error("expect event status", e))?;
+                }
                 self.inner
                     .put(
                         ShardType::EventDag,
@@ -4350,17 +3746,6 @@ impl PyMtxdbTransaction {
             }
         }
         Ok(())
-    }
-
-    /// Stage outbound auth edges and their inbound child index in the
-    /// persistence transaction that stages the event JSON and DAG edges.
-    fn auth_chain_edges_put(
-        &self,
-        py: Python<'_>,
-        room_id: String,
-        rows: Vec<(u32, Vec<u32>)>,
-    ) -> PyResult<()> {
-        py.detach(|| stage_auth_chain_edges(&self.inner, &room_id, &rows))
     }
 
     /// Buffer room timeline rows for non-outlier events:
@@ -5712,14 +5097,6 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(close_client, m)?)?;
     m.add_function(wrap_pyfunction!(put_state_hamt_nodes, m)?)?;
     m.add_function(wrap_pyfunction!(get_state_hamt_nodes_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(get_or_create_short_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(resolve_event_ids_to_short_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(resolve_short_ids_to_event_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(auth_chain_edges_get, m)?)?;
-    m.add_function(wrap_pyfunction!(auth_chain_edges_put, m)?)?;
-    m.add_function(wrap_pyfunction!(auth_chain_children_get, m)?)?;
-    m.add_function(wrap_pyfunction!(auth_chain_children_append, m)?)?;
-    m.add_function(wrap_pyfunction!(auth_chain_purge_room, m)?)?;
     m.add_function(wrap_pyfunction!(format_marker_get, m)?)?;
     m.add_function(wrap_pyfunction!(format_marker_put, m)?)?;
     m.add_function(wrap_pyfunction!(batch_get, m)?)?;
@@ -5776,7 +5153,7 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[cfg(test)]
-pub(crate) mod auth_chain_closure_tests {
+pub(crate) mod test_store {
     //! `DBS` is a process-global `OnceCell` (see `open_client`): only the
     //! first call in this test binary actually opens a store, and every
     //! test after that silently reuses it. Isolation between tests
@@ -5818,22 +5195,6 @@ pub(crate) mod auth_chain_closure_tests {
                 "{name} point reads must use the separate MADV_RANDOM mapping"
             );
         }
-    }
-
-    #[test]
-    fn edge_collection_derivation_is_tag_separated_from_state() {
-        // Edges share the State pool now. The guarantee is domain separation
-        // by member tag, not a lucky digest: for one fixed room, each family
-        // must derive from exactly its own tag and differ from the others.
-        let room = "!edge-domain-separation:example.org";
-        let group = group_full_logical_id(room.as_bytes());
-        let state = member_collection_id(*b"STAT", &group);
-        let auth = member_collection_id(*b"AUTH", &group);
-
-        assert_eq!(state, state_hamt_room_id(room));
-        assert_eq!(auth, auth_chain_closure_room_id(room));
-
-        assert_ne!(auth, state, "AUTH must not reuse the STAT tag");
     }
 
     fn test_root_value(room_id: &str, root_byte: u8, lattice_byte: u8) -> Vec<u8> {
@@ -6279,7 +5640,7 @@ pub(crate) mod auth_chain_closure_tests {
 
 #[cfg(test)]
 mod hamt_node_batch_tests {
-    use super::auth_chain_closure_tests::ensure_open;
+    use super::test_store::ensure_open;
     use super::*;
     use crate::database::hamt_store::node_key;
     use crate::state_hamt::room_hamt_prefix_raw;

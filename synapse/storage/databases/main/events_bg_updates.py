@@ -1062,39 +1062,28 @@ class EventsBackgroundUpdatesStore(
         return num_rows
 
     async def _rejected_events_metadata(self, progress: dict, batch_size: int) -> int:
-        """Adds rejected events to the `state_events` and `event_auth` metadata
-        tables.
-        """
+        """Adds rejected events to the `state_events` table."""
 
         last_event_id = progress.get("last_event_id", "")
 
         def get_rejected_events(
             txn: Cursor,
-        ) -> list[tuple[str, str, JsonDict, bool, bool]]:
+        ) -> list[tuple[str, str, JsonDict, bool]]:
             # Fetch rejected event json, their room version and whether we have
-            # inserted them into the state_events or auth_events tables.
+            # inserted them into the state_events table.
             #
             # Note we can assume that events that don't have a corresponding
             # room version are V1 rooms.
-            has_mtxdb_auth_edges = bool(self._embedded_db_engine)
-            auth_join = (
-                "" if has_mtxdb_auth_edges else "LEFT JOIN event_auth USING (event_id)"
-            )
-            has_event_auth = (
-                "TRUE" if has_mtxdb_auth_edges else "event_auth.event_id IS NOT NULL"
-            )
-            sql = f"""
+            sql = """
                 SELECT DISTINCT
                     event_id,
                     COALESCE(room_version, '1'),
                     json,
-                    state_events.event_id IS NOT NULL,
-                    {has_event_auth}
+                    state_events.event_id IS NOT NULL
                 FROM rejections
                 LEFT JOIN event_json USING (event_id)
                 LEFT JOIN rooms USING (room_id)
                 LEFT JOIN state_events USING (event_id)
-                {auth_join}
                 WHERE event_id > ?
                 ORDER BY event_id
                 LIMIT ?
@@ -1131,9 +1120,7 @@ class EventsBackgroundUpdatesStore(
                     raw_json = json_by_id.get(row[0])
                 if not raw_json:
                     continue
-                results_list.append(
-                    (row[0], row[1], db_to_json(raw_json), row[3], row[4])
-                )
+                results_list.append((row[0], row[1], db_to_json(raw_json), row[3]))
 
             return results_list
 
@@ -1148,11 +1135,10 @@ class EventsBackgroundUpdatesStore(
             return 0
 
         state_events = []
-        auth_events = []
-        for event_id, room_version, event_json, has_state, has_event_auth in results:
+        for event_id, room_version, event_json, has_state in results:
             last_event_id = event_id
 
-            if has_state and has_event_auth:
+            if has_state:
                 continue
 
             room_version_obj = KNOWN_ROOM_VERSIONS.get(room_version)
@@ -1171,16 +1157,9 @@ class EventsBackgroundUpdatesStore(
             if not event.is_state():
                 continue
 
-            if not has_state:
-                state_events.append(
-                    (event.event_id, event.room_id, event.type, event.state_key)
-                )
-
-            if not has_event_auth:
-                # Old, dodgy, events may have duplicate auth events, which we
-                # need to deduplicate as we have a unique constraint.
-                for auth_id in set(event.auth_event_ids()):
-                    auth_events.append((event.event_id, event.room_id, auth_id))
+            state_events.append(
+                (event.event_id, event.room_id, event.type, event.state_key)
+            )
 
         if state_events:
             await self.db_pool.simple_insert_many(
@@ -1188,14 +1167,6 @@ class EventsBackgroundUpdatesStore(
                 keys=("event_id", "room_id", "type", "state_key"),
                 values=state_events,
                 desc="_rejected_events_metadata_state_events",
-            )
-
-        if auth_events and not self._embedded_db_engine:
-            await self.db_pool.simple_insert_many(
-                table="event_auth",
-                keys=("event_id", "room_id", "auth_id"),
-                values=auth_events,
-                desc="_rejected_events_metadata_event_auth",
             )
 
         await self.db_pool.updates._background_update_progress(

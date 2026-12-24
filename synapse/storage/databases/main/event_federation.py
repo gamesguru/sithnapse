@@ -36,6 +36,7 @@ from typing import (
 
 import attr
 from prometheus_client import Counter, Gauge
+from pyroaring import BitMap
 
 from synapse.api.constants import MAX_DEPTH
 from synapse.api.errors import StoreError
@@ -54,15 +55,14 @@ from synapse.storage.database import (
 )
 from synapse.storage.databases.main.cache import CacheInvalidationWorkerStore
 from synapse.storage.databases.main.embedded_common import ffi_count, ffi_timing
+from synapse.storage.databases.main.embedded_event_json import get_event_json_batch
 from synapse.storage.databases.main.events_worker import EventsWorkerStore
 from synapse.storage.databases.main.signatures import SignatureWorkerStore
 from synapse.storage.engines import PostgresEngine
 from synapse.types import JsonDict, StrCollection
 from synapse.util.caches.descriptors import cached
-from synapse.util.caches.lrucache import LruCache
 from synapse.util.cancellation import cancellable
 from synapse.util.duration import Duration
-from synapse.util.iterutils import batch_iter
 from synapse.util.json import json_encoder
 
 if TYPE_CHECKING:
@@ -123,13 +123,13 @@ _MAX_WARNED_UNEMBEDDED = 10_000
 
 
 def _note_unembedded_state_members(room_id: str, event_ids: Collection[str]) -> None:
-    """Log state-set members that have no auth-graph entry at all.
+    """Log state-set members whose auth events were never recorded.
 
     A state group can name an event we never persisted, e.g. one dropped because an
-    auth event's signature could not be verified. Such an event has no short id and
-    no edges, so there is nothing to walk. Stock Synapse tolerates this, so the
-    closure code treats it as an edge-less leaf. This is distinct from an event that
-    *has* a short id but no edge record, which is genuine corruption and still raises
+    auth event's signature could not be verified. Such an event has no auth edges, so
+    there is nothing to walk. Stock Synapse tolerates this, so the closure code treats
+    it as an edge-less leaf. This is distinct from an event that we *did* store but
+    whose edges are missing, which is genuine corruption and still raises
     `IncompleteAuthGraph`.
     """
     for event_id in event_ids:
@@ -204,15 +204,6 @@ class EventFederationWorkerStore(
                 self._delete_old_forward_extrem_cache, Duration(hours=1)
             )
 
-        # Cache of event ID to list of auth event IDs and their depths.
-        self._event_auth_cache: LruCache[str, list[tuple[str, int]]] = LruCache(
-            max_size=500000,
-            clock=self.hs.get_clock(),
-            server_name=self.server_name,
-            cache_name="_event_auth_cache",
-            size_callback=len,
-        )
-
         # RAM-only ancestor-closure cache for the embedded (mtxdb) auth-chain
         # path -- see embedded_event_auth_chains.py. Lives here (not module
         # level) so each store/worker gets its own bounded LRU.
@@ -278,38 +269,28 @@ class EventFederationWorkerStore(
             IncompleteAuthGraph,
         )
 
-        if getattr(self, "_embedded_db_engine", None) is not None:
-            assert self._embedded_db_engine is not None
-            _auth_coverage("get_auth_chain_ids", "embedded_attempt", len(event_ids))
-            try:
-                result = await self._run_embedded_off_reactor(
-                    "get_auth_chain_ids_embedded",
-                    self._get_auth_chain_ids_using_embedded_closures,
-                    room_id,
-                    event_ids,
-                    include_given,
-                )
-            except IncompleteAuthGraph as e:
-                missing = await self._describe_incomplete_auth_graph(room_id, e)
-                raise RuntimeError(
-                    "Auth-chain graph is incomplete after the mtxdb cutover; "
-                    f"missing event or auth edge: {missing}"
-                ) from None
-            _auth_coverage(
-                "get_auth_chain_ids",
-                "embedded_complete",
-                len(event_ids),
-                len(result),
+        _auth_coverage("get_auth_chain_ids", "embedded_attempt", len(event_ids))
+        try:
+            result = await self._run_embedded_off_reactor(
+                "get_auth_chain_ids_embedded",
+                self._get_auth_chain_ids_using_embedded_closures,
+                room_id,
+                event_ids,
+                include_given,
             )
-            return result
-
-        _auth_coverage("get_auth_chain_ids", "sql_only", len(event_ids))
-        return await self.db_pool.runInteraction(
+        except IncompleteAuthGraph as e:
+            missing = await self._describe_incomplete_auth_graph(room_id, e)
+            raise RuntimeError(
+                "Auth-chain graph is incomplete after the mtxdb cutover; "
+                f"missing event or auth edge: {missing}"
+            ) from None
+        _auth_coverage(
             "get_auth_chain_ids",
-            self._get_auth_chain_ids_txn,
-            event_ids,
-            include_given,
+            "embedded_complete",
+            len(event_ids),
+            len(result),
         )
+        return result
 
     async def _run_embedded_off_reactor(
         self, desc: str, func: Callable[..., _T], *args: Any
@@ -352,6 +333,55 @@ class EventFederationWorkerStore(
 
         return str(marker)
 
+    def _get_embedded_auth_closures(
+        self, room_id: str, event_ids: Collection[str]
+    ) -> tuple[dict[str, int], dict[str, BitMap]]:
+        """The auth closures of the given events, for the methods below.
+
+        Returns:
+            The short id of each event that has one, and the closure of each event.
+            An event we never persisted has an empty closure (see
+            `_note_unembedded_state_members`).
+
+        Raises:
+            IncompleteAuthGraph: if the auth edges of a stored event are missing.
+        """
+        from synapse.storage.databases.main.embedded_event_auth_chains import (
+            IncompleteAuthGraph,
+            resolve_event_ids_to_short_ids,
+        )
+
+        engine_name = self._embedded_db_engine
+        unique_ids = list(dict.fromkeys(event_ids))
+        short_id_of = {
+            event_id: short_id
+            for event_id, short_id in zip(
+                unique_ids,
+                resolve_event_ids_to_short_ids(engine_name, room_id, unique_ids),
+            )
+            if short_id is not None
+        }
+        unrecorded: set[int] = set()
+        by_short_id = self._auth_chain_closure_cache.get_closures_batch(
+            engine_name, room_id, list(short_id_of.values()), unrecorded
+        )
+        closures = {
+            event_id: by_short_id[short_id]
+            for event_id, short_id in short_id_of.items()
+            if short_id not in unrecorded
+        }
+
+        # An event also gets a short id by being referenced, so only its body tells
+        # an event we never persisted from one whose edges have been lost.
+        leaves = [event_id for event_id in unique_ids if event_id not in closures]
+        if leaves:
+            stored = get_event_json_batch(engine_name, leaves)
+            if stored:
+                raise IncompleteAuthGraph(min(stored))
+            _note_unembedded_state_members(room_id, leaves)
+            closures.update((event_id, BitMap()) for event_id in leaves)
+        return short_id_of, closures
+
     def _get_auth_chain_ids_using_embedded_closures(
         self,
         room_id: str,
@@ -370,7 +400,6 @@ class EventFederationWorkerStore(
         caller translates that to `RuntimeError`.
         """
         from synapse.storage.databases.main.embedded_event_auth_chains import (
-            resolve_event_ids_to_short_ids,
             resolve_short_ids_to_event_ids,
         )
 
@@ -386,108 +415,18 @@ class EventFederationWorkerStore(
             include_given,
         )
 
-        engine_name = self._embedded_db_engine
-        resolved_short_ids = resolve_event_ids_to_short_ids(
-            engine_name, room_id, initial_events
-        )
-        unembedded = [
+        _, closures = self._get_embedded_auth_closures(room_id, initial_events)
+        ancestors = BitMap.union(*closures.values())
+        result = {
             event_id
-            for event_id, short_id in zip(initial_events, resolved_short_ids)
-            if short_id is None
-        ]
-        _note_unembedded_state_members(room_id, unembedded)
-        short_ids = [
-            short_id for short_id in resolved_short_ids if short_id is not None
-        ]
-        if not short_ids:
-            return set(unembedded) if include_given else set()
-
-        closures = self._auth_chain_closure_cache.get_closures_batch(
-            engine_name,
-            room_id,
-            short_ids,
-        )
-
-        result_short_ids: set[int] = set()
-        for short_id in short_ids:
-            result_short_ids.update(closures[short_id])
-
+            for event_id in resolve_short_ids_to_event_ids(
+                self._embedded_db_engine, room_id, ancestors
+            )
+            if event_id is not None
+        }
         if include_given:
-            result_short_ids.update(short_ids)
-
-        result: set[str] = set(initial_events) if include_given else set()
-        if not result_short_ids:
-            return result
-
-        resolved = resolve_short_ids_to_event_ids(
-            engine_name,
-            room_id,
-            list(result_short_ids),
-        )
-        result.update(event_id for event_id in resolved if event_id is not None)
+            result.update(initial_events)
         return result
-
-    def _get_auth_chain_ids_txn(
-        self, txn: LoggingTransaction, event_ids: Collection[str], include_given: bool
-    ) -> set[str]:
-        """Calculates auth-chain reachability by traversing SQL `event_auth`."""
-        logger.debug(
-            "get_auth_chain_ids: using SQL auth-graph traversal "
-            "for event_ids=%s include_given=%s",
-            list(event_ids),
-            include_given,
-        )
-        if include_given:
-            results = set(event_ids)
-        else:
-            results = set()
-
-        # We pull out the depth simply so that we can populate the
-        # `_event_auth_cache` cache.
-        base_sql = """
-            SELECT a.event_id, auth_id, depth
-            FROM event_auth AS a
-            INNER JOIN events AS e ON (e.event_id = a.auth_id)
-            WHERE
-        """
-
-        front = set(event_ids)
-        while front:
-            new_front: set[str] = set()
-            for chunk in batch_iter(front, 100):
-                # Pull the auth events either from the cache or DB.
-                to_fetch: list[str] = []  # Event IDs to fetch from DB
-                for event_id in chunk:
-                    res = self._event_auth_cache.get(event_id)
-                    if res is None:
-                        to_fetch.append(event_id)
-                    else:
-                        new_front.update(auth_id for auth_id, depth in res)
-
-                if to_fetch:
-                    clause, args = make_in_list_sql_clause(
-                        txn.database_engine, "a.event_id", to_fetch
-                    )
-                    txn.execute(base_sql + clause, args)
-
-                    # Note we need to batch up the results by event ID before
-                    # adding to the cache.
-                    to_cache: dict[str, list[tuple[str, int]]] = {}
-                    for event_id, auth_event_id, auth_event_depth in txn:
-                        to_cache.setdefault(event_id, []).append(
-                            (auth_event_id, auth_event_depth)
-                        )
-                        new_front.add(auth_event_id)
-
-                    for event_id, auth_events in to_cache.items():
-                        self._event_auth_cache.set(event_id, auth_events)
-
-            new_front -= results
-
-            front = new_front
-            results.update(front)
-
-        return results
 
     async def get_auth_chain_difference(
         self,
@@ -531,58 +470,33 @@ class EventFederationWorkerStore(
             IncompleteAuthGraph,
         )
 
-        if getattr(self, "_embedded_db_engine", None) is not None:
-            assert self._embedded_db_engine is not None
-            _auth_coverage(
-                "get_auth_chain_difference",
-                "embedded_attempt",
-                sum(len(state_set) for state_set in state_sets),
-            )
-            try:
-                result = await self._run_embedded_off_reactor(
-                    "get_auth_chain_difference_embedded",
-                    self._get_auth_chain_difference_using_embedded_closures,
-                    room_id,
-                    state_sets,
-                    conflicted_set,
-                    additional_backwards_reachable_conflicted_events,
-                )
-            except IncompleteAuthGraph as e:
-                missing = await self._describe_incomplete_auth_graph(room_id, e)
-                raise RuntimeError(
-                    "Auth-chain graph is incomplete after the mtxdb cutover; "
-                    f"missing event or auth edge: {missing}"
-                ) from None
-            _auth_coverage(
-                "get_auth_chain_difference",
-                "embedded_complete",
-                sum(len(state_set) for state_set in state_sets),
-                len(result.auth_difference),
-            )
-            return result
-
-        # The SQL backend has no chain cover index any more. State res v2.1
-        # computes the conflicted subgraph directly from `event_auth` instead.
-        if conflicted_set is not None:
-            return await self.db_pool.runInteraction(
-                "get_auth_chain_difference_sql_v21",
-                self._get_auth_chain_difference_sql_v21_txn,
+        _auth_coverage(
+            "get_auth_chain_difference",
+            "embedded_attempt",
+            sum(len(state_set) for state_set in state_sets),
+        )
+        try:
+            result = await self._run_embedded_off_reactor(
+                "get_auth_chain_difference_embedded",
+                self._get_auth_chain_difference_using_embedded_closures,
+                room_id,
                 state_sets,
                 conflicted_set,
                 additional_backwards_reachable_conflicted_events,
             )
-
+        except IncompleteAuthGraph as e:
+            missing = await self._describe_incomplete_auth_graph(room_id, e)
+            raise RuntimeError(
+                "Auth-chain graph is incomplete after the mtxdb cutover; "
+                f"missing event or auth edge: {missing}"
+            ) from None
         _auth_coverage(
             "get_auth_chain_difference",
-            "sql_only",
+            "embedded_complete",
             sum(len(state_set) for state_set in state_sets),
+            len(result.auth_difference),
         )
-        auth_diff = await self.db_pool.runInteraction(
-            "get_auth_chain_difference",
-            self._get_auth_chain_difference_txn,
-            state_sets,
-        )
-        return StateDifference(auth_difference=auth_diff, conflicted_subgraph=None)
+        return result
 
     def _get_auth_chain_difference_using_embedded_closures(
         self,
@@ -607,16 +521,14 @@ class EventFederationWorkerStore(
         `conflicted_subgraph` (v2.1 only) is `backwards ∩ forwards`, with both
         sides *inclusive* of the conflicted events. Backwards is the union of the
         conflicted and additional events' inclusive ancestor closures; forwards
-        is the seed-inclusive forward BFS (`get_forward_reachable_short_ids`)
-        *pruned to the backwards set* -- a descendant outside the backwards
-        universe provably can't be in the intersection, which is what bounds
-        the walk (it may not touch data the conflicted-set computation doesn't
-        need). Raises `IncompleteAuthGraph` on a genuine data gap; the caller
+        is the seed-inclusive forward walk (`get_forward_reachable_short_ids`)
+        *within the backwards set* -- a descendant outside it provably can't be
+        in the intersection, so only the direct edges of the backwards set are
+        read. Raises `IncompleteAuthGraph` on a genuine data gap; the caller
         translates that to `RuntimeError`.
         """
         from synapse.storage.databases.main.embedded_event_auth_chains import (
             get_forward_reachable_short_ids,
-            resolve_event_ids_to_short_ids,
             resolve_short_ids_to_event_ids,
         )
 
@@ -643,102 +555,54 @@ class EventFederationWorkerStore(
                 auth_difference=set(), conflicted_subgraph=conflicted_subgraph
             )
 
-        event_ids = list(initial_events)
-        resolved_short_ids = resolve_event_ids_to_short_ids(
-            engine_name, room_id, event_ids
+        # Everything below stays in bitmaps over room short ids. Members that have no
+        # short id cannot be in one, and are added by event id at the end.
+        short_id_of, closures = self._get_embedded_auth_closures(
+            room_id, initial_events
         )
-        unembedded = {
-            event_id
-            for event_id, short_id in zip(event_ids, resolved_short_ids)
-            if short_id is None
-        }
-        _note_unembedded_state_members(room_id, sorted(unembedded))
-        short_id_of = {
-            event_id: short_id
-            for event_id, short_id in zip(event_ids, resolved_short_ids)
-            if short_id is not None
-        }
 
-        # State-set closures: union of each set's members' ancestor closures,
-        # *plus the members themselves* -- auth-chain-difference semantics are
-        # inclusive on the given events, exactly like the cover-index path
-        # (a chain reachable at seq n by one set but un-reachable from another
-        # defaults that set's max to 0, so the gap spans `(0, n]` and pulls the
-        # member's own position into the result) and the legacy BFS (initial
-        # events are seeded into `event_to_missing_sets`).
-        set_closures: list[set[int]] = []
-        for state_set in state_sets:
-            member_short_ids = [
+        def inclusive_closure(event_ids: Collection[str]) -> BitMap:
+            """The events' combined auth chain, including the events themselves:
+            the spec's auth difference is over inclusive chains, and the SQL
+            traversal likewise starts from the given events."""
+            members = BitMap(
                 short_id_of[event_id]
-                for event_id in state_set
+                for event_id in event_ids
                 if event_id in short_id_of
-            ]
-            closures = self._auth_chain_closure_cache.get_closures_batch(
-                engine_name,
-                room_id,
-                member_short_ids,
             )
-            union: set[int] = set(member_short_ids)
-            for closure in closures.values():
-                union.update(closure)
-            set_closures.append(union)
+            return members.union(*(closures[event_id] for event_id in event_ids))
 
-        all_closures = set().union(*set_closures) if set_closures else set()
-        common_closures = set.intersection(*set_closures) if set_closures else set()
-        auth_difference_ids = all_closures - common_closures
+        set_closures = [inclusive_closure(state_set) for state_set in state_sets]
+        auth_difference_ids = BitMap.union(*set_closures) - BitMap.intersection(
+            *set_closures
+        )
 
-        conflicted_subgraph_ids: set[int] = set()
+        conflicted_subgraph_ids = BitMap()
         if is_state_res_v21:
             assert conflicted_set is not None
-            conflicted_short_ids = [
-                short_id_of[event_id]
-                for event_id in conflicted_set
-                if event_id in short_id_of
-            ]
-
-            # Inclusive backwards-reachable universe: the conflicted events
-            # themselves, their ancestor closures, plus the additional
-            # backwards-reachable events and theirs.
-            backwards_ids: set[int] = set(conflicted_short_ids)
-            for closure in self._auth_chain_closure_cache.get_closures_batch(
+            backwards_ids = inclusive_closure(
+                conflicted_set
+                | (additional_backwards_reachable_conflicted_events or set())
+            )
+            conflicted_subgraph_ids = backwards_ids & get_forward_reachable_short_ids(
                 engine_name,
                 room_id,
-                conflicted_short_ids,
-            ).values():
-                backwards_ids.update(closure)
-            if additional_backwards_reachable_conflicted_events:
-                additional_short_ids = [
+                [
                     short_id_of[event_id]
-                    for event_id in additional_backwards_reachable_conflicted_events
+                    for event_id in conflicted_set
                     if event_id in short_id_of
-                ]
-                backwards_ids.update(additional_short_ids)
-                for closure in self._auth_chain_closure_cache.get_closures_batch(
-                    engine_name,
-                    room_id,
-                    additional_short_ids,
-                ).values():
-                    backwards_ids.update(closure)
-
-            # Inclusive forwards (seed-inclusive BFS), pruned to the backwards
-            # universe so the walk cost is bounded by |backwards|, not |room|.
-            forwards_ids = get_forward_reachable_short_ids(
-                engine_name,
-                room_id,
-                conflicted_short_ids,
+                ],
                 candidate_short_ids=backwards_ids,
             )
-            conflicted_subgraph_ids = backwards_ids & forwards_ids
 
-        def resolve(short_id_iter: "Collection[int]") -> set[str]:
-            if not short_id_iter:
-                return set()
-            resolved = resolve_short_ids_to_event_ids(
-                engine_name,
-                room_id,
-                list(short_id_iter),
-            )
-            return {event_id for event_id in resolved if event_id is not None}
+        def resolve(short_ids: BitMap) -> set[str]:
+            return {
+                event_id
+                for event_id in resolve_short_ids_to_event_ids(
+                    engine_name, room_id, short_ids
+                )
+                if event_id is not None
+            }
 
         # A state-set member we never persisted has no auth edges to walk. Like
         # the legacy BFS, treat it as a leaf: it is in the difference when the
@@ -747,13 +611,13 @@ class EventFederationWorkerStore(
         auth_difference = resolve(auth_difference_ids)
         auth_difference.update(
             event_id
-            for event_id in unembedded
+            for event_id in initial_events - short_id_of.keys()
             if not all(event_id in state_set for state_set in state_sets)
         )
         if is_state_res_v21:
             assert conflicted_set is not None
             conflicted_subgraph = resolve(conflicted_subgraph_ids)
-            conflicted_subgraph.update(unembedded & conflicted_set)
+            conflicted_subgraph.update(conflicted_set - short_id_of.keys())
             return StateDifference(
                 auth_difference=auth_difference,
                 conflicted_subgraph=conflicted_subgraph,
@@ -762,220 +626,6 @@ class EventFederationWorkerStore(
             auth_difference=auth_difference,
             conflicted_subgraph=None,
         )
-
-    def _get_auth_chain_difference_sql_v21_txn(
-        self,
-        txn: LoggingTransaction,
-        state_sets: list[set[str]],
-        conflicted_set: set[str],
-        additional_backwards_reachable_conflicted_events: set[str] | None,
-    ) -> StateDifference:
-        """SQL v2.1 auth difference without the retired chain cover.
-
-        Backwards is the inclusive ancestor closure of the conflicted and
-        additional events; forwards is an ephemeral BFS over `event_auth`
-        restricted to that closure. The conflicted subgraph is their
-        intersection, matching the mtxdb closure path.
-        """
-        auth_difference = self._get_auth_chain_difference_txn(txn, state_sets)
-
-        backwards = self._get_auth_chain_ids_txn(
-            txn, conflicted_set, include_given=True
-        )
-        if additional_backwards_reachable_conflicted_events:
-            backwards |= self._get_auth_chain_ids_txn(
-                txn,
-                additional_backwards_reachable_conflicted_events,
-                include_given=True,
-            )
-
-        forwards: set[str] = set(conflicted_set)
-        front = set(conflicted_set)
-        while front:
-            new_front: set[str] = set()
-            for chunk in batch_iter(front, 100):
-                clause, args = make_in_list_sql_clause(
-                    txn.database_engine, "auth_id", chunk
-                )
-                txn.execute(
-                    "SELECT event_id FROM event_auth WHERE " + clause,
-                    args,
-                )
-                new_front.update(
-                    event_id for (event_id,) in txn if event_id in backwards
-                )
-            new_front -= forwards
-            forwards.update(new_front)
-            front = new_front
-
-        return StateDifference(
-            auth_difference=auth_difference,
-            conflicted_subgraph=backwards & forwards,
-        )
-
-    def _get_auth_chain_difference_txn(
-        self, txn: LoggingTransaction, state_sets: list[set[str]]
-    ) -> set[str]:
-        """Calculates auth-chain difference using SQL graph traversals."""
-
-        # Algorithm Description
-        # ~~~~~~~~~~~~~~~~~~~~~
-        #
-        # The idea here is to basically walk the auth graph of each state set in
-        # tandem, keeping track of which auth events are reachable by each state
-        # set. If we reach an auth event we've already visited (via a different
-        # state set) then we mark that auth event and all ancestors as reachable
-        # by the state set. This requires that we keep track of the auth chains
-        # in memory.
-        #
-        # Doing it in a such a way means that we can stop early if all auth
-        # events we're currently walking are reachable by all state sets.
-        #
-        # *Note*: We can't stop walking an event's auth chain if it is reachable
-        # by all state sets. This is because other auth chains we're walking
-        # might be reachable only via the original auth chain. For example,
-        # given the following auth chain:
-        #
-        #       A -> C -> D -> E
-        #           /         /
-        #       B -´---------´
-        #
-        # and state sets {A} and {B} then walking the auth chains of A and B
-        # would immediately show that C is reachable by both. However, if we
-        # stopped at C then we'd only reach E via the auth chain of B and so E
-        # would erroneously get included in the returned difference.
-        #
-        # The other thing that we do is limit the number of auth chains we walk
-        # at once, due to practical limits (i.e. we can only query the database
-        # with a limited set of parameters). We pick the auth chains we walk
-        # each iteration based on their depth, in the hope that events with a
-        # lower depth are likely reachable by those with higher depths.
-        #
-        # We could use any ordering that we believe would give a rough
-        # topological ordering, e.g. origin server timestamp. If the ordering
-        # chosen is not topological then the algorithm still produces the right
-        # result, but perhaps a bit more inefficiently. This is why it is safe
-        # to use "depth" here.
-
-        initial_events = set(state_sets[0]).union(*state_sets[1:])
-
-        # Dict from events in auth chains to which sets *cannot* reach them.
-        # I.e. if the set is empty then all sets can reach the event.
-        event_to_missing_sets = {
-            event_id: {i for i, a in enumerate(state_sets) if event_id not in a}
-            for event_id in initial_events
-        }
-
-        # The sorted list of events whose auth chains we should walk.
-        search: list[tuple[int, str]] = []
-
-        # We need to get the depth of the initial events for sorting purposes.
-        sql = """
-            SELECT depth, event_id FROM events
-            WHERE %s
-        """
-        # the list can be huge, so let's avoid looking them all up in one massive
-        # query.
-        for batch in batch_iter(initial_events, 1000):
-            clause, args = make_in_list_sql_clause(
-                txn.database_engine, "event_id", batch
-            )
-            txn.execute(sql % (clause,), args)
-
-            # I think building a temporary list with fetchall is more efficient than
-            # just `search.extend(txn)`, but this is unconfirmed
-            search.extend(cast(list[tuple[int, str]], txn.fetchall()))
-
-        # sort by depth
-        search.sort()
-
-        # Map from event to its auth events
-        event_to_auth_events: dict[str, set[str]] = {}
-
-        base_sql = """
-            SELECT a.event_id, auth_id, depth
-            FROM event_auth AS a
-            INNER JOIN events AS e ON (e.event_id = a.auth_id)
-            WHERE
-        """
-
-        while search:
-            # Check whether all our current walks are reachable by all state
-            # sets. If so we can bail.
-            if all(not event_to_missing_sets[eid] for _, eid in search):
-                break
-
-            # Fetch the auth events and their depths of the N last events we're
-            # currently walking, either from cache or DB.
-            search, chunk = search[:-100], search[-100:]
-
-            found: list[tuple[str, str, int]] = []  # Results found
-            to_fetch: list[str] = []  # Event IDs to fetch from DB
-            for _, event_id in chunk:
-                res = self._event_auth_cache.get(event_id)
-                if res is None:
-                    to_fetch.append(event_id)
-                else:
-                    found.extend((event_id, auth_id, depth) for auth_id, depth in res)
-
-            if to_fetch:
-                clause, args = make_in_list_sql_clause(
-                    txn.database_engine, "a.event_id", to_fetch
-                )
-                txn.execute(base_sql + clause, args)
-
-                # We parse the results and add the to the `found` set and the
-                # cache (note we need to batch up the results by event ID before
-                # adding to the cache).
-                to_cache: dict[str, list[tuple[str, int]]] = {}
-                for event_id, auth_event_id, auth_event_depth in txn:
-                    to_cache.setdefault(event_id, []).append(
-                        (auth_event_id, auth_event_depth)
-                    )
-                    found.append((event_id, auth_event_id, auth_event_depth))
-
-                for event_id, auth_events in to_cache.items():
-                    self._event_auth_cache.set(event_id, auth_events)
-
-            for event_id, auth_event_id, auth_event_depth in found:
-                event_to_auth_events.setdefault(event_id, set()).add(auth_event_id)
-
-                sets = event_to_missing_sets.get(auth_event_id)
-                if sets is None:
-                    # First time we're seeing this event, so we add it to the
-                    # queue of things to fetch.
-                    search.append((auth_event_depth, auth_event_id))
-
-                    # Assume that this event is unreachable from any of the
-                    # state sets until proven otherwise
-                    sets = event_to_missing_sets[auth_event_id] = set(
-                        range(len(state_sets))
-                    )
-                else:
-                    # We've previously seen this event, so look up its auth
-                    # events and recursively mark all ancestors as reachable
-                    # by the current event's state set.
-                    a_ids = event_to_auth_events.get(auth_event_id)
-                    while a_ids:
-                        new_aids = set()
-                        for a_id in a_ids:
-                            event_to_missing_sets[a_id].intersection_update(
-                                event_to_missing_sets[event_id]
-                            )
-
-                            b = event_to_auth_events.get(a_id)
-                            if b:
-                                new_aids.update(b)
-
-                        a_ids = new_aids
-
-                # Mark that the auth event is reachable by the appropriate sets.
-                sets.intersection_update(event_to_missing_sets[event_id])
-
-            search.sort()
-
-        # Return all events where not all sets can reach them.
-        return {eid for eid, n in event_to_missing_sets.items() if n}
 
     async def get_state_dag(
         self, room_id: str, forward_extrems: set[str]

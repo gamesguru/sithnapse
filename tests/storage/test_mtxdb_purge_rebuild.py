@@ -35,14 +35,13 @@ from synapse.synapse_rust import mtxdb_engine as m
 room = "!purged:test"
 m.open_client(sys.argv[1])
 m.event_json_put([(room, "$old", b"old body")])
-old_id, new_id = m.get_or_create_short_ids(room, ["$old", "$new"])
-m.auth_chain_edges_put(room, [(old_id, [new_id])])
+m.adjacency_put([(room, "$old", ["$older"], ["$create"])])
 m.sync()
 m.event_json_purge_room(room)
-m.auth_chain_purge_room(room)
+m.adjacency_purge_room(room)
 # Writing the room again clears the deletion markers.
 m.event_json_put([(room, "$new", b"new body")])
-m.auth_chain_edges_put(room, [(new_id, [])])
+m.adjacency_put([(room, "$new", [], ["$create"])])
 m.sync()
 m.close_client()
 """
@@ -54,8 +53,10 @@ from synapse.synapse_rust import mtxdb_engine as m
 room = "!purged:test"
 m.open_client(sys.argv[1])
 bodies = dict(m.event_json_get(["$old", "$new"]))
-old_id, new_id = m.get_or_create_short_ids(room, ["$old", "$new"])
-old_edges, new_edges = m.auth_chain_edges_get(room, [old_id, new_id])
+old_edges, new_edges = (
+    None if short_id is None else m.adjacency_get_auth(room, [short_id])[0]
+    for short_id in m.adjacency_short_ids(room, ["$old", "$new"])
+)
 m.close_client()
 print(json.dumps({
     "old_body": None if bodies.get("$old") is None else bodies["$old"].decode(),

@@ -371,7 +371,7 @@ class EventFederationWorkerStoreTestCase(tests.unittest.HomeserverTestCase):
                 cast(EventBase, FakeEvent(event_id, room_id, AUTH_GRAPH[event_id]))
                 for event_id in AUTH_GRAPH
             ]
-            self.persist_events._persist_event_auth_chain_txn(txn, events)
+            self.persist_events._persist_event_edges_txn(txn, events)
 
         self.get_success(
             self.store.db_pool.runInteraction(
@@ -508,9 +508,8 @@ class EventFederationWorkerStoreTestCase(tests.unittest.HomeserverTestCase):
         its own chain's predecessors, which is how the expected sets above
         were computed.
         """
-        from synapse.storage.databases.main.embedded_event_auth_chains import (
-            embed_auth_edges_batch,
-            get_or_create_short_ids,
+        from synapse.storage.databases.main.embedded_event_edges import (
+            put_event_edges_batch,
         )
 
         engine_name = getattr(self.store, "_embedded_db_engine", None)
@@ -539,16 +538,9 @@ class EventFederationWorkerStoreTestCase(tests.unittest.HomeserverTestCase):
             "G1": ["D1", "D2", "D3"],
             "G2": ["G1"],
         }
-        event_ids = list(auth_edges)
-        short_ids = get_or_create_short_ids(engine_name, room_id, event_ids)
-        short_id_of = dict(zip(event_ids, short_ids))
-        embed_auth_edges_batch(
-            engine_name,
-            room_id,
-            [
-                (short_id_of[event_id], [short_id_of[auth_id] for auth_id in auths])
-                for event_id, auths in auth_edges.items()
-            ],
+        # Auth edges only: these synthetic events have no prev graph.
+        put_event_edges_batch(
+            [(room_id, event_id, None, auths) for event_id, auths in auth_edges.items()]
         )
 
         class TestCase(NamedTuple):
@@ -726,8 +718,11 @@ class EventFederationWorkerStoreTestCase(tests.unittest.HomeserverTestCase):
             put_event_edges_batch,
         )
 
+        prev_ids: dict[str, list[str]] = {}
+        for event_id, prev_event_id in edges:
+            prev_ids.setdefault(event_id, []).append(prev_event_id)
         put_event_edges_batch(
-            [(room_id, event_id, prev_event_id) for event_id, prev_event_id in edges],
+            [(room_id, event_id, prevs, []) for event_id, prevs in prev_ids.items()],
             sync=True,
         )
 
@@ -1654,6 +1649,9 @@ class FakeEvent:
     def auth_event_ids(self) -> list[str]:
         return self.auth_events
 
+    def prev_event_ids(self) -> list[str]:
+        return []
+
     def is_state(self) -> bool:
         return True
 
@@ -1698,6 +1696,48 @@ class AuthChainReaderWorkerTestCase(tests.unittest.HomeserverTestCase):
         )
         self.assertEqual(result.auth_difference, {"$e1", "$e2"})
         self.assertEqual(result.conflicted_subgraph, {"$e1", "$e2"})
+
+    @tests.unittest.skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
+    def test_missing_auth_edges_fail_only_for_stored_events(self) -> None:
+        """An event that is only known because another event names it has a short id
+        but no edges, and is a leaf. One whose body we stored must have edges."""
+        from synapse.storage.databases.main.embedded_event_edges import (
+            put_event_edges_batch,
+        )
+        from synapse.storage.databases.main.embedded_event_json import (
+            put_event_json_batch,
+        )
+
+        room_id = "!missing_auth_edges:test"
+        put_event_edges_batch(
+            [
+                (room_id, "$mae_create", [], []),
+                (room_id, "$mae_child", ["$mae_never_stored"], ["$mae_create"]),
+            ]
+        )
+        state_sets = [{"$mae_child"}, {"$mae_never_stored"}]
+        self.assertEqual(
+            self.get_success(self.store.get_auth_chain_difference(room_id, state_sets)),
+            {"$mae_child", "$mae_create", "$mae_never_stored"},
+        )
+        self.assertEqual(
+            self.get_success(
+                self.store.get_auth_chain_ids(
+                    room_id, ["$mae_never_stored"], include_given=True
+                )
+            ),
+            {"$mae_never_stored"},
+        )
+
+        put_event_json_batch(
+            "mtxdb",
+            [("$mae_never_stored", room_id, "{}", "{}", 1)],
+            statuses={"$mae_never_stored": (False, False, False)},
+        )
+        failure = self.get_failure(
+            self.store.get_auth_chain_difference(room_id, state_sets), RuntimeError
+        )
+        self.assertIn("$mae_never_stored", str(failure.value))
 
     @tests.unittest.skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
     def test_non_writer_unpersisted_event_ignores_sql_rows(self) -> None:

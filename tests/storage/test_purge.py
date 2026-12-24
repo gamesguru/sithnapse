@@ -40,9 +40,8 @@ from synapse.server import HomeServer
 from synapse.storage.database import LoggingTransaction
 from synapse.storage.databases.main import purge_events as purge_events_module
 from synapse.storage.databases.main.embedded_event_auth_chains import (
-    embed_auth_edges_batch,
-    get_embedded_auth_edges_batch,
-    get_or_create_short_ids,
+    get_auth_event_ids_batch,
+    resolve_event_ids_to_short_ids,
     resolve_short_ids_to_event_ids,
 )
 from synapse.storage.databases.main.embedded_event_status import get_event_statuses
@@ -612,12 +611,10 @@ class PurgeTests(HomeserverTestCase):
             )
         )
 
-        short_id = get_or_create_short_ids(engine, room_id, [event_id])[0]
-        embed_auth_edges_batch(engine, room_id, [(short_id, [])])
-        self.assertEqual(
-            get_embedded_auth_edges_batch(engine, room_id, [short_id]),
-            {short_id: []},
-        )
+        expected_auth = get_auth_event_ids_batch(engine, room_id, [event_id])
+        self.assertTrue(expected_auth.get(event_id))
+        short_id = resolve_event_ids_to_short_ids(engine, room_id, [event_id])[0]
+        assert short_id is not None
         self.assertEqual(
             resolve_short_ids_to_event_ids(engine, room_id, [short_id]),
             [event_id],
@@ -635,8 +632,8 @@ class PurgeTests(HomeserverTestCase):
         self.assertEqual(sql_auth_rows, [])
 
         self.assertEqual(
-            get_embedded_auth_edges_batch(engine, room_id, [short_id]),
-            {short_id: None},
+            resolve_event_ids_to_short_ids(engine, room_id, [event_id]),
+            [None],
         )
         self.assertEqual(
             resolve_short_ids_to_event_ids(engine, room_id, [short_id]),
@@ -652,9 +649,9 @@ class PurgeTests(HomeserverTestCase):
 
         with (
             patch(
-                "synapse.storage.databases.main.embedded_event_auth_chains.purge_room",
+                "synapse.storage.databases.main.purge_events.purge_event_edges_room",
                 side_effect=[RuntimeError("mtxdb unavailable")] * failures + [None],
-            ) as purge_auth_chains,
+            ) as purge_edges,
             patch.object(
                 self.state_store,
                 "purge_room_state",
@@ -667,7 +664,7 @@ class PurgeTests(HomeserverTestCase):
             else:
                 self.get_failure(purge_events.purge_room(room_id), RuntimeError)
 
-        self.assertEqual(purge_auth_chains.call_count, 2)
+        self.assertEqual(purge_edges.call_count, 2)
         purge_room_state.assert_called_once()
 
     def test_failed_history_cleanup_still_deletes_state_groups(self) -> None:

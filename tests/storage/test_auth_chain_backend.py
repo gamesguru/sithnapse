@@ -28,10 +28,8 @@ from synapse.storage.database import LoggingTransaction
 from synapse.storage.databases.main.embedded_event_auth_chains import (
     AuthChainBackendMismatchError,
     check_backend,
-    get_embedded_auth_edges_batch,
-    get_or_create_short_ids,
+    get_auth_event_ids_batch,
     migrate_auth_chain_edges,
-    resolve_short_ids_to_event_ids,
 )
 from synapse.util.clock import Clock
 
@@ -161,11 +159,6 @@ class AuthChainBackendCheckTestCase(HomeserverTestCase):
 
         engine = self.hs.config.database.embedded_db_engine
         event_ids = list(expected)
-        short_ids = get_or_create_short_ids(engine, room_id, event_ids)
-        edges = get_embedded_auth_edges_batch(engine, room_id, short_ids)
-        for event_id, short_id in zip(event_ids, short_ids):
-            self.assertIsNotNone(edges[short_id])
-            resolved = resolve_short_ids_to_event_ids(
-                engine, room_id, list(edges[short_id] or [])
-            )
-            self.assertEqual(set(resolved), expected[event_id])
+        actual = get_auth_event_ids_batch(engine, room_id, event_ids)
+        for event_id in event_ids:
+            self.assertEqual(actual.get(event_id), expected[event_id])

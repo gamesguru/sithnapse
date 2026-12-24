@@ -24,8 +24,8 @@ Implement items 1–5 as one format change and one mtxdb-only migration:
    - event record / timeline node id: `blake3(event_id)[..16]` (use mtxdb's
      `event_record_id` semantics); no `event:` prefix;
    - flat-KV state-group mapping and refcount keys, HAMT root pointer, semantic
-     root id and refcount id, and auth-chain counter/forward/reverse/edge/child
-     ids: `blake3(<same tagged input>)[..16]`.
+     root id and refcount id: `blake3(<same tagged input>)[..16]`. The
+     auth-chain ids are gone (see "Auth edges in CSR").
    - update the adapter's collection metadata digest algorithm to BLAKE3.
    - Matrix protocol hashes (event IDs, signatures) remain unchanged.
 2. Store event metadata in a binary TLV block inline in the event record:
@@ -56,6 +56,64 @@ Implement items 1–5 as one format change and one mtxdb-only migration:
    migration parts are not built yet, so the format is not final and must not be
    run on prod.
 
+## Auth edges in CSR (2026-12-24)
+
+The approved shape moves auth edges out of the per-room `AUTH` collection into
+the room's CSR adjacency:
+
+- CSR `auth` rows are written for **every** event, rejected and non-state events
+  included. A rejected event gets **no `prev` row at all** (not an empty one):
+  rows never change once written, so an empty `prev` would stop the event being
+  recorded with its real edges if it is later accepted or de-outliered. Readers
+  still see "not recorded", as today. The migration and the live writer must
+  emit identical rows.
+- There is no reverse/citing-events list and no chain-cover index. Consumers
+  that need citing events (`state_repair.py`, MSC4297's conflicted subgraph)
+  build a room-local reverse map from CSR `auth` rows on demand.
+- Closures are computed in memory from CSR `auth` rows, keyed by room-local CSR
+  short ids, in a bounded byte-aware cache that stores only complete results.
+  Missing ancestry is an error after migration and is never cached as a partial
+  answer. State-resolution sets stay bitmaps.
+- The migration validates the old `AUTH` collection's counter, forward/reverse
+  short ids, edge rows and children rows against body-derived auth edges and
+  short ids before dropping it. It converts no AUTH records.
+- A per-state-group **counts** HAMT beside state-group roots is deferred until
+  cold-start resolution on the largest real room justifies it. Per-event or
+  per-state closure bitmaps are not persisted.
+
+Spec: `res/docs/2026-11-27-event-record-format.md` ("Auth edges in CSR").
+
+## Cold-read measurement (2026-12-24)
+
+Scratch data on the 4 TB HDD
+(`/run/media/shane/shane4tb-ent/mtxdb-bench-scratch`),
+`mtxdb/benches/cold_read_measure.rs`, eviction with `posix_fadvise(DONTNEED)` on
+every scratch file while stores were closed (no root; per-process deltas from
+`/proc/self/io` and `/proc/self/stat`).
+
+Pack batch (`get_many`, 40,000 × 4 KiB records, 64 scattered ids, 5 passes,
+median; needed payload 262,144 B):
+
+| path                                  | `point_random_mmap` | median     | best wall  | disk read bytes | major faults |
+| ------------------------------------- | ------------------- | ---------- | ---------- | --------------- | ------------ |
+| main (`Database` pool)                | off                 | 981.6 ms   | 931.6 ms   | 147,357,696     | 23           |
+| main                                  | on                  | 287.1 ms   | 278.7 ms   | 524,288         | 128          |
+| worker (`open_read_committed_shared`) | off                 | 1,451.6 ms | 1,146.1 ms | 161,820,672     | 15           |
+| worker                                | on                  | 305.5 ms   | 295.1 ms   | 524,288         | 128          |
+
+With the point mapping on, the 64 records (which each straddle two 4 KiB pages)
+read 512 KiB from disk instead of 141–154 MiB; the fix is active in sithnapse's
+main and worker opens and was not enabled by env var. Production `4db1a920f`
+does not have the fix.
+
+CSR auth rows (one sealed segment, 100,000 rows × 10 auth edges, 10.6 MB; batch
+of 64 rows, needed edge payload 5,120 B): median 12.6 ms, best 9.9 ms, 282,624
+disk read bytes, 75 read syscalls. One whole-family read (whole room): 86 ms,
+10,604,544 disk read bytes for 6,000,000 edge bytes. CSR uses buffered `read`
+(no mmap), so `majflt` did not count its I/O. Batch reading 64 scattered rows
+touches ~64 pages (~282 KiB), roughly 4–5 KiB per row; that is the granularity
+cost of point reads in a sealed segment, not multi-megabyte readahead.
+
 ## Compatibility / migration
 
 - No dual reader and no old-format fallback for the new build. The shipped
@@ -76,8 +134,9 @@ Implement items 1–5 as one format change and one mtxdb-only migration:
 - mtxdb CLI: `migrate-format --check` and the full offline
   `migrate-format --from <dir> --to <fresh dir> --server-name <name> --rejected <file> --outliers <file>`
   conversion. It reads the source read-only, converts
-  events/locators/flat-KV/STAT/AUTH/room-index, rebuilds CSR adjacency from
-  event bodies, writes the marker last, and verifies the destination read-back.
+  events/locators/flat-KV/STAT/room-index, checks and drops AUTH, rebuilds CSR
+  adjacency (`prev` and `auth`) from event bodies, writes the marker last, and
+  verifies the destination read-back.
 - The old SHA-256 `scripts-dev/gg/migrate_mtxdb.py`,
   `dump_desalt-*`/`restore_desalt-*` and `rehearse_upgrade.sh` flow remain
   historical tooling only; they are not the BLAKE3 migration.

@@ -17,8 +17,12 @@ from synapse.events import EventBase
 from synapse.server import HomeServer
 from synapse.storage import DataStore
 from synapse.storage.database import LoggingTransaction, make_in_list_sql_clause
+from synapse.storage.databases.main.embedded_event_auth_chains import (
+    scan_auth_children,
+)
 from synapse.types import ISynapseReactor
 from synapse.types.state import StateFilter
+from synapse.util.iterutils import batch_iter
 
 reactor = cast(ISynapseReactor, reactor_)
 logger = logging.getLogger("synapse_state_repair")
@@ -592,73 +596,34 @@ def _room_events_from_txn(
     return [(row[0], int(row[1])) for row in txn.fetchall()]
 
 
-def _rejoin_candidates_txn(
-    txn: LoggingTransaction, room_id: str, auth_event_id: str, limit: int
-) -> list[str]:
-    """Events whose stored auth_events name `auth_event_id`."""
-    txn.execute(
-        """
-        SELECT ea.event_id
-        FROM event_auth AS ea
-        JOIN events AS e USING (event_id)
-        WHERE ea.room_id = ? AND ea.auth_id = ? AND e.room_id = ?
-        ORDER BY e.stream_ordering
-        LIMIT ?
-        """,
-        (room_id, auth_event_id, room_id, limit),
-    )
-    return [row[0] for row in txn.fetchall()]
+def _state_events_in_order_txn(
+    txn: LoggingTransaction, room_id: str, event_ids: list[str]
+) -> list[tuple[int, str]]:
+    """The `(stream_ordering, event_id)` of those `event_ids` that are state events."""
+    result: list[tuple[int, str]] = []
+    for batch in batch_iter(event_ids, 1000):
+        clause, args = make_in_list_sql_clause(txn.database_engine, "event_id", batch)
+        txn.execute(
+            "SELECT stream_ordering, event_id FROM events "
+            f"WHERE room_id = ? AND state_key IS NOT NULL AND {clause}",
+            (room_id, *args),
+        )
+        result.extend(cast(list[tuple[int, str]], txn.fetchall()))
+    return sorted(result)
 
 
 async def _events_authenticated_by(
     store: Any, room_id: str, auth_event_id: str, limit: int
 ) -> list[str]:
-    """Event IDs that name `auth_event_id` in their auth_events.
-
-    `event_auth` covers imported edges; when the embedded event store is in
-    use, recently persisted children only exist there, so union both.
-    """
-    event_ids = set(
-        await store.db_pool.runInteraction(
-            "synapse_state_repair_auth_children",
-            _rejoin_candidates_txn,
-            room_id,
-            auth_event_id,
-            limit,
-        )
+    """The first `limit` state events that name `auth_event_id` in their auth_events."""
+    children = scan_auth_children(store._embedded_db_engine, room_id, auth_event_id)
+    rows = await store.db_pool.runInteraction(
+        "synapse_state_repair_auth_children",
+        _state_events_in_order_txn,
+        room_id,
+        children,
     )
-
-    if getattr(store, "_embedded_event_json_enabled", False):
-        try:
-            from synapse.storage.databases.main.embedded_event_auth_chains import (
-                get_embedded_auth_children_batch,
-                resolve_event_ids_to_short_ids,
-                resolve_short_ids_to_event_ids,
-            )
-
-            engine_name = getattr(store, "_embedded_db_engine", None)
-            if engine_name is not None:
-                short_ids = resolve_event_ids_to_short_ids(
-                    engine_name, room_id, [auth_event_id]
-                )
-                if short_ids and short_ids[0] is not None:
-                    children = get_embedded_auth_children_batch(
-                        engine_name, room_id, [short_ids[0]]
-                    ).get(short_ids[0], [])
-                    for child in resolve_short_ids_to_event_ids(
-                        engine_name, room_id, children[:limit]
-                    ):
-                        if child is not None:
-                            event_ids.add(child)
-        except Exception:
-            logger.warning(
-                "could not read embedded auth children for %s; the auth review "
-                "may be incomplete",
-                auth_event_id,
-                exc_info=True,
-            )
-
-    return sorted(event_ids)[:limit]
+    return [event_id for _, event_id in rows[:limit]]
 
 
 async def _plan_propagation(

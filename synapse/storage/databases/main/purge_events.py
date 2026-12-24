@@ -38,6 +38,9 @@ from synapse.storage.databases.main.embedded_common import (
     retry_on_contention,
     sync_now,
 )
+from synapse.storage.databases.main.embedded_event_auth_chains import (
+    bump_room_generation,
+)
 from synapse.storage.databases.main.embedded_event_edges import (
     get_event_edges_forward_batch,
     purge_event_edges_room,
@@ -957,39 +960,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             # take a while!
             txn.execute("SET LOCAL statement_timeout = 0")
 
-        # The auth-chain collections are keyed by room and have no foreign key
-        # to the SQL rows, so purge them alongside the room. Bump the in-process
-        # generation first so cached closures are discarded; the durable delete
-        # itself runs after the SQL commit, like the other mtxdb purge work.
         room_cleanups: list[tuple[str, Callable[[], None]]] = []
-        if getattr(self, "_embedded_db_engine", None) is not None:
-            from synapse.storage.databases.main.embedded_event_auth_chains import (
-                bump_room_generation,
-                purge_room as purge_auth_chain_room,
-            )
-
-            bump_room_generation(room_id)
-
-            def purge_then_bump(engine_name: str | None, purged_room_id: str) -> None:
-                try:
-                    purge_auth_chain_room(engine_name, purged_room_id)
-                finally:
-                    # A closure computed between the bump above and this
-                    # durable delete was built from data that no longer
-                    # exists (the SQL purge has committed), and was cached
-                    # under the current generation. Advance it again so
-                    # such entries cannot be served, even when the delete
-                    # fails partway.
-                    bump_room_generation(purged_room_id)
-
-            # Isolated like the other mirrors: a failed auth-chain delete
-            # must not stop the event/edge/state-group cleanups below.
-            room_cleanups.append(
-                (
-                    "auth-chain index",
-                    lambda: purge_then_bump(self._embedded_db_engine, room_id),
-                )
-            )
 
         # event_auth is still retained as an offline migration snapshot, so
         # it may contain rows whose event rows are already absent (for
@@ -1046,13 +1017,22 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             _enqueue_purge_mirror_cleanup_txn(
                 txn, purge_id, room_redacted_event_ids, room_event_ids
             )
-        if room_event_ids and getattr(self, "_embedded_event_edges_writable", False):
-            room_cleanups.append(
-                (
-                    "event edges",
-                    lambda: purge_event_edges_room(room_id),
-                )
-            )
+        if getattr(self, "_embedded_db_engine", None) is not None:
+            # The edges are keyed by room and may exist without any SQL event
+            # rows, so purge them either way.
+            bump_room_generation(room_id)
+
+            def purge_edges() -> None:
+                try:
+                    purge_event_edges_room(room_id)
+                finally:
+                    # An auth closure computed since the bump above came from
+                    # edges that are now gone, and was cached under the current
+                    # generation. Advance it again so it cannot be served, even
+                    # if the delete fails partway.
+                    bump_room_generation(room_id)
+
+            room_cleanups.append(("event edges", purge_edges))
         if getattr(self, "_embedded_db_engine", None) is not None:
             room_cleanups.append(
                 (

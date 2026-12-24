@@ -18,16 +18,19 @@ logic (walk correctness, gap handling, cache-generation invalidation)
 independent of the real Rust engine or a running homeserver.
 """
 
+import random
 from types import ModuleType
 from unittest import TestCase
+from unittest.mock import patch
+
+from pyroaring import BitMap
 
 from synapse.storage.databases.main.embedded_event_auth_chains import (
     ClosureCache,
     IncompleteAuthGraph,
+    _closure_bytes,
     bump_room_generation,
-    embed_auth_edges_batch,
     get_forward_reachable_short_ids,
-    get_or_create_short_ids,
 )
 
 ROOM_ID = "!room:example.org"
@@ -35,9 +38,8 @@ ROOM_ID = "!room:example.org"
 
 class FakeEngine(ModuleType):
     """A tiny in-memory stand-in for `synapse_rust.mtxdb_engine`, scoped to
-    just the auth-chain-closure primitives this module calls. Subclasses
-    `ModuleType` so it can stand in where `get_embedded_engine` promises a
-    module.
+    the CSR auth-row primitives this module calls. Subclasses `ModuleType` so
+    it can stand in where `get_embedded_engine` promises a module.
     """
 
     def __init__(self, name: str = "fake_mtxdb_engine") -> None:
@@ -45,61 +47,60 @@ class FakeEngine(ModuleType):
         self._counters: dict[str, int] = {}
         self._forward: dict[tuple[str, str], int] = {}
         self._reverse: dict[tuple[str, int], str] = {}
-        self._edges: dict[tuple[str, int], list[int]] = {}
-        self._children: dict[tuple[str, int], list[int]] = {}
-        self._purged: set[str] = set()
+        self._auth: dict[tuple[str, int], list[int]] = {}
 
-    def get_or_create_short_ids(self, room_id: str, event_ids: list[str]) -> list[int]:
-        out = []
-        for event_id in event_ids:
-            key = (room_id, event_id)
-            if key in self._forward:
-                out.append(self._forward[key])
-                continue
-            counter_key = room_id
-            next_id = self._counters.get(counter_key, 0) + 1
-            self._counters[counter_key] = next_id
-            self._forward[key] = next_id
-            self._reverse[(room_id, next_id)] = event_id
-            out.append(next_id)
-        return out
+    def _short_id(self, room_id: str, event_id: str) -> int:
+        key = (room_id, event_id)
+        if key in self._forward:
+            return self._forward[key]
+        next_id = self._counters.get(room_id, 0) + 1
+        self._counters[room_id] = next_id
+        self._forward[key] = next_id
+        self._reverse[(room_id, next_id)] = event_id
+        return next_id
 
-    def resolve_short_ids_to_event_ids(
+    def adjacency_put(
+        self,
+        rows: list[tuple[str, str, list[str] | None, list[str]]],
+        durable: bool = True,
+    ) -> None:
+        for room_id, event_id, _prev, auth_ids in rows:
+            owner = self._short_id(room_id, event_id)
+            targets = [self._short_id(room_id, auth_id) for auth_id in auth_ids]
+            previous = self._auth.get((room_id, owner))
+            if previous is not None and previous != targets:
+                raise ValueError("event auth edges differ from recorded")
+            self._auth[(room_id, owner)] = targets
+
+    def adjacency_short_ids(
+        self, room_id: str, event_ids: list[str]
+    ) -> list[int | None]:
+        return [self._forward.get((room_id, event_id)) for event_id in event_ids]
+
+    def adjacency_event_ids(
         self, room_id: str, short_ids: list[int]
     ) -> list[str | None]:
-        return [self._reverse.get((room_id, s)) for s in short_ids]
+        return [self._reverse.get((room_id, short_id)) for short_id in short_ids]
 
-    def auth_chain_edges_get(
+    def adjacency_get_auth(
         self, room_id: str, short_ids: list[int]
     ) -> list[list[int] | None]:
-        return [self._edges.get((room_id, s)) for s in short_ids]
+        return [self._auth.get((room_id, short_id)) for short_id in short_ids]
 
-    def auth_chain_edges_put(
-        self, room_id: str, rows: list[tuple[int, list[int]]]
-    ) -> None:
-        for short_id, auth_short_ids in rows:
-            self._edges[(room_id, short_id)] = list(auth_short_ids)
+    def adjacency_scan_auth_children(self, room_id: str, event_id: str) -> list[str]:
+        target = self._forward.get((room_id, event_id))
+        if target is None:
+            return []
+        return [
+            self._reverse[(room_id, owner)]
+            for (room, owner), auth_ids in self._auth.items()
+            if room == room_id and target in auth_ids
+        ]
 
-    def auth_chain_children_get(
-        self, room_id: str, short_ids: list[int]
-    ) -> list[list[int] | None]:
-        return [self._children.get((room_id, s)) for s in short_ids]
-
-    def auth_chain_children_append(
-        self, room_id: str, rows: list[tuple[int, list[int]]]
-    ) -> None:
-        for parent_short_id, new_children in rows:
-            key = (room_id, parent_short_id)
-            existing = self._children.setdefault(key, [])
-            for child in new_children:
-                if child not in existing:
-                    existing.append(child)
-
-    def auth_chain_purge_room(self, room_id: str) -> None:
+    def adjacency_purge_room(self, room_id: str) -> None:
         self._forward = {k: v for k, v in self._forward.items() if k[0] != room_id}
         self._reverse = {k: v for k, v in self._reverse.items() if k[0] != room_id}
-        self._edges = {k: v for k, v in self._edges.items() if k[0] != room_id}
-        self._children = {k: v for k, v in self._children.items() if k[0] != room_id}
+        self._auth = {k: v for k, v in self._auth.items() if k[0] != room_id}
         self._counters.pop(room_id, None)
 
 
@@ -118,18 +119,12 @@ class ClosureWalkTests(TestCase):
         embedded_engine_module.get_embedded_engine = self._real_get_embedded_engine
 
     def _embed_graph(self, graph: dict[str, list[str]]) -> dict[str, int]:
-        event_ids = list(graph)
-        short_ids = get_or_create_short_ids(None, ROOM_ID, event_ids)
-        short_id_of = dict(zip(event_ids, short_ids))
-        embed_auth_edges_batch(
-            None,
-            ROOM_ID,
-            [
-                (short_id_of[event_id], [short_id_of[parent] for parent in parents])
-                for event_id, parents in graph.items()
-            ],
+        self.engine.adjacency_put(
+            [(ROOM_ID, event_id, None, parents) for event_id, parents in graph.items()]
         )
-        return short_id_of
+        return {
+            event_id: self.engine._short_id(ROOM_ID, event_id) for event_id in graph
+        }
 
     def test_diamond_shaped_graph_and_leaf_with_zero_auth_events(self) -> None:
         # create -> (nothing)
@@ -156,8 +151,8 @@ class ClosureWalkTests(TestCase):
         self.assertEqual(len(leaf_closure), 0)
 
     def test_missing_edge_raises_and_is_not_cached(self) -> None:
-        a_id, missing_id = get_or_create_short_ids(None, ROOM_ID, ["$a", "$missing"])
-        embed_auth_edges_batch(None, ROOM_ID, [(a_id, [missing_id])])
+        self.engine.adjacency_put([(ROOM_ID, "$a", None, ["$missing"])])
+        a_id = self.engine._short_id(ROOM_ID, "$a")
 
         with self.assertRaises(IncompleteAuthGraph) as raised:
             self.cache.get_closure(None, ROOM_ID, a_id)
@@ -168,6 +163,20 @@ class ClosureWalkTests(TestCase):
         # not silently return a partial closure.
         with self.assertRaises(IncompleteAuthGraph):
             self.cache.get_closure(None, ROOM_ID, a_id)
+
+    def test_unrecorded_root_can_be_reported_instead_of_raised(self) -> None:
+        a_id = self._embed_graph({"$a": ["$missing"]})["$a"]
+        missing_id = self.engine._short_id(ROOM_ID, "$missing")
+
+        unrecorded: set[int] = set()
+        closures = self.cache.get_closures_batch(
+            None, ROOM_ID, [missing_id], unrecorded
+        )
+        self.assertEqual((closures, unrecorded), ({}, {missing_id}))
+
+        # A gap further up the chain is always an error.
+        with self.assertRaises(IncompleteAuthGraph):
+            self.cache.get_closures_batch(None, ROOM_ID, [a_id], unrecorded)
 
     def test_deep_uncached_chain_does_not_recurse(self) -> None:
         chain_length = 1_500
@@ -197,16 +206,16 @@ class ClosureWalkTests(TestCase):
         self.assertEqual(set(first), {create_id})
 
         # Purge the room: bump generation first (as purge_events.py must),
-        # then delete the underlying skeleton.
+        # then delete the underlying edges.
         bump_room_generation(ROOM_ID)
-        self.engine.auth_chain_purge_room(ROOM_ID)
+        self.engine.adjacency_purge_room(ROOM_ID)
 
         # Re-allocate short ids in the "new" room generation. An unused
         # placeholder alloc first shifts every subsequent id so
         # `create2_id` is guaranteed *not* to numerically equal
         # `create_id` -- otherwise a stale-cache bug could coincidentally
         # produce the right-looking set after the counter resets.
-        get_or_create_short_ids(None, ROOM_ID, ["$placeholder"])
+        self.engine._short_id(ROOM_ID, "$placeholder")
         # Allocate `$a` first so it reuses its pre-purge short id; the stale
         # cache entry for (old_generation, a_id) would be hit if the
         # generation were not part of the key.
@@ -226,10 +235,10 @@ class ClosureWalkTests(TestCase):
             {"$create": [], "$a": ["$create"], "$b": ["$a"], "$c": ["$a"]}
         )
         create_id, a_id, b_id, c_id = (ids[k] for k in ("$create", "$a", "$b", "$c"))
-        # Cache only `$a`'s closure, then shrink the LRU so that computing `$b`
-        # evicts it before `$c` is walked.
+        # Cache only `$a`'s closure, then shrink the byte budget so that
+        # computing `$b` evicts it before `$c` is walked.
         self.cache.get_closure(None, ROOM_ID, a_id)
-        self.cache._max_size = 1
+        self.cache._max_bytes = 420
 
         results = self.cache.get_closures_batch(None, ROOM_ID, [b_id, c_id])
         self.assertEqual(set(results[b_id]), {a_id, create_id})
@@ -250,6 +259,28 @@ class ClosureWalkTests(TestCase):
         self.assertEqual(set(results[b_id]), {a_id, create_id})
         self.assertEqual(set(results[c_id]), {a_id, create_id})
 
+    def test_cache_is_bounded_by_bytes(self) -> None:
+        ids = self._embed_graph(
+            {f"$event{i}": ([f"$event{i - 1}"] if i else []) for i in range(200)}
+        )
+        self.cache = ClosureCache(max_bytes=20_000)
+        for short_id in ids.values():
+            self.cache.get_closure(None, ROOM_ID, short_id)
+            self.assertLessEqual(self.cache._bytes, 20_000)
+        self.assertGreater(len(self.cache._cache), 1)
+        self.assertLess(len(self.cache._cache), 200)
+
+        # The recorded size is the size of what is held.
+        self.assertEqual(
+            self.cache._bytes, sum(map(_closure_bytes, self.cache._cache.values()))
+        )
+
+        # The latest closure is still held, so asking again reads nothing.
+        with patch.object(
+            self.engine, "adjacency_get_auth", side_effect=AssertionError
+        ):
+            self.cache.get_closure(None, ROOM_ID, ids["$event199"])
+
 
 class ForwardReachabilityTests(TestCase):
     """Tests for the V2.1 mtxdb-only forward BFS."""
@@ -267,21 +298,24 @@ class ForwardReachabilityTests(TestCase):
         embedded_engine_module.get_embedded_engine = self._real_get_embedded_engine
 
     def _short_id(self, event_id: str) -> int:
-        return get_or_create_short_ids(None, ROOM_ID, [event_id])[0]
+        return self.engine._short_id(ROOM_ID, event_id)
 
     def _embed_graph(self, graph: dict[str, list[str]]) -> dict[str, int]:
-        event_ids = list(graph)
-        short_ids = get_or_create_short_ids(None, ROOM_ID, event_ids)
-        short_id_of = dict(zip(event_ids, short_ids))
-        embed_auth_edges_batch(
-            None,
-            ROOM_ID,
-            [
-                (short_id_of[event_id], [short_id_of[parent] for parent in parents])
-                for event_id, parents in graph.items()
-            ],
+        self.engine.adjacency_put(
+            [(ROOM_ID, event_id, None, parents) for event_id, parents in graph.items()]
         )
-        return short_id_of
+        return {
+            event_id: self.engine._short_id(ROOM_ID, event_id) for event_id in graph
+        }
+
+    def _forward(
+        self, start_short_ids: list[int], candidates: set[int] | None = None
+    ) -> BitMap:
+        if candidates is None:
+            candidates = set(range(1, self.engine._counters.get(ROOM_ID, 0) + 1))
+        return get_forward_reachable_short_ids(
+            None, ROOM_ID, start_short_ids, BitMap(candidates)
+        )
 
     def test_linear_chain_forward_reachable(self) -> None:
         # create <- a <- b <- c  (each arrow: "auths")
@@ -294,12 +328,12 @@ class ForwardReachabilityTests(TestCase):
         ids = self._embed_graph(graph)
         create_id, a_id, b_id, c_id = (ids[k] for k in graph)
 
-        reachable = get_forward_reachable_short_ids(None, ROOM_ID, [create_id])
+        reachable = self._forward([create_id])
         # Seed-inclusive (see the function docstring): the starting event
         # itself is part of the forward-reachable set, matching the v2.1
         # chain-cover/rezzy forward-pass contract the conflicted-subgraph
         # intersection depends on.
-        self.assertEqual(reachable, {create_id, a_id, b_id, c_id})
+        self.assertEqual(set(reachable), {create_id, a_id, b_id, c_id})
 
     def test_diamond_forward_reachable(self) -> None:
         graph = {
@@ -311,15 +345,15 @@ class ForwardReachabilityTests(TestCase):
         ids = self._embed_graph(graph)
         create_id, a_id, b_id, c_id = (ids[k] for k in graph)
 
-        reachable = get_forward_reachable_short_ids(None, ROOM_ID, [create_id])
-        self.assertEqual(reachable, {create_id, a_id, b_id, c_id})
+        reachable = self._forward([create_id])
+        self.assertEqual(set(reachable), {create_id, a_id, b_id, c_id})
 
     def test_leaf_has_no_forward_reachable_events(self) -> None:
         graph = {"$create": [], "$a": ["$create"]}
         a_id = self._embed_graph(graph)["$a"]
 
-        reachable = get_forward_reachable_short_ids(None, ROOM_ID, [a_id])
-        self.assertEqual(reachable, {a_id})
+        reachable = self._forward([a_id])
+        self.assertEqual(set(reachable), {a_id})
 
     def test_candidate_prune_bounds_walk_to_intersectable_universe(self) -> None:
         """Children outside `candidate_short_ids` are dead weight (they
@@ -339,13 +373,8 @@ class ForwardReachabilityTests(TestCase):
         create_id, a_id, x_id, y_id = (ids[k] for k in graph)
 
         candidate = {create_id, a_id}
-        reachable = get_forward_reachable_short_ids(
-            None,
-            ROOM_ID,
-            [create_id],
-            candidate_short_ids=candidate,
-        )
-        self.assertEqual(reachable, {create_id, a_id})
+        reachable = self._forward([create_id], candidate)
+        self.assertEqual(set(reachable), {create_id, a_id})
         self.assertNotIn(x_id, reachable)
         self.assertNotIn(y_id, reachable)
 
@@ -358,13 +387,8 @@ class ForwardReachabilityTests(TestCase):
         ids = self._embed_graph(graph)
         a_id, create_id = ids["$a"], ids["$create"]
 
-        reachable = get_forward_reachable_short_ids(
-            None,
-            ROOM_ID,
-            [a_id],
-            candidate_short_ids={create_id},
-        )
-        self.assertEqual(reachable, {a_id})
+        reachable = self._forward([a_id], {create_id})
+        self.assertEqual(set(reachable), {a_id})
 
     def test_late_child_write_updates_embedded_children(self) -> None:
         """A child persisted (and short-id allocated) *after* the parent
@@ -376,15 +400,15 @@ class ForwardReachabilityTests(TestCase):
         create_id, a_id = ids["$create"], ids["$a"]
 
         # First walk: only $a is a child of $create.
-        first = get_forward_reachable_short_ids(None, ROOM_ID, [create_id])
-        self.assertEqual(first, {create_id, a_id})
+        first = self._forward([create_id], set(ids.values()))
+        self.assertEqual(set(first), {create_id, a_id})
 
         # A new event "$b" is persisted, also authed by $create.
+        self.engine.adjacency_put([(ROOM_ID, "$b", None, ["$create"])])
         b_id = self._short_id("$b")
-        embed_auth_edges_batch(None, ROOM_ID, [(b_id, [create_id])])
 
-        second = get_forward_reachable_short_ids(None, ROOM_ID, [create_id])
-        self.assertEqual(second, {create_id, a_id, b_id})
+        second = self._forward([create_id], {create_id, a_id, b_id})
+        self.assertEqual(set(second), {create_id, a_id, b_id})
 
     def test_candidate_walk_uses_only_mtxdb_edges(self) -> None:
         graph = {
@@ -397,10 +421,46 @@ class ForwardReachabilityTests(TestCase):
         ids = self._embed_graph(graph)
         candidate = set(ids.values())
 
-        reachable = get_forward_reachable_short_ids(
-            None,
-            ROOM_ID,
-            [ids["$create"]],
-            candidate_short_ids=candidate,
-        )
-        self.assertEqual(reachable, candidate)
+        reachable = self._forward([ids["$create"]], candidate)
+        self.assertEqual(set(reachable), candidate)
+
+    def test_conflicted_subgraph_matches_its_definition(self) -> None:
+        """On random graphs: the events that are both an ancestor of (or equal to)
+        one conflicted event and a descendant of (or equal to) another."""
+        rng = random.Random(1)
+        cache = ClosureCache()
+        for _ in range(100):
+            size = rng.randint(2, 40)
+            graph = {
+                f"${i}": [
+                    f"${p}" for p in rng.sample(range(i), min(i, rng.randint(1, 4)))
+                ]
+                for i in range(size)
+            }
+            self.engine.adjacency_purge_room(ROOM_ID)
+            bump_room_generation(ROOM_ID)
+            ids = self._embed_graph(graph)
+
+            ancestors: dict[int, set[int]] = {}
+            for event_id, parents in graph.items():
+                chain = {ids[event_id]}
+                for parent in parents:
+                    chain |= ancestors[ids[parent]]
+                ancestors[ids[event_id]] = chain
+
+            conflicted = rng.sample(sorted(ids.values()), rng.randint(1, min(5, size)))
+            backwards = BitMap(conflicted).union(
+                *cache.get_closures_batch(None, ROOM_ID, conflicted).values()
+            )
+            subgraph = backwards & get_forward_reachable_short_ids(
+                None, ROOM_ID, conflicted, backwards
+            )
+            self.assertEqual(
+                set(subgraph),
+                {
+                    event
+                    for event, chain in ancestors.items()
+                    if any(event in ancestors[c] for c in conflicted)
+                    and not chain.isdisjoint(conflicted)
+                },
+            )

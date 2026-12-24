@@ -12,36 +12,26 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 
-"""Congruent-shaped auth-chain closure cache, embedded via mtxdb's
-`AuthChain` pool. See `docs/docs/auth-chain-closures-plan.md` (mdb repo)
-for the full design this implements.
+"""Auth chains, derived from the direct auth edges in mtxdb's CSR store.
 
-Two data classes, per the plan's §4 split:
+Each event's direct `auth_events` are stored once, in its room's CSR adjacency
+(see `embedded_event_edges`), as room-scoped `u32` short ids. Everything
+transitive is computed here:
 
-  * Durable, append-only while the room exists: short event ids (`u32`,
-    room-scoped) and each event's direct `auth_events` edges (also
-    room-scoped short ids). Embedded via the Rust primitives in
-    `mtxdb.rs`'s "Auth Chain Closures" section --
-    `get_or_create_short_ids`, `auth_chain_edges_get`/`_put`,
-    `resolve_short_ids_to_event_ids`, `auth_chain_purge_room`.
-  * Disposable, derived: each event's transitive ancestor closure, as a
-    `pyroaring.BitMap` (32-bit -- short ids are capped at `u32`).
-    RAM-only in v1 (never persisted to mtxdb): a bounded in-process LRU
-    keyed by `(room_generation, event_short_id)`.
+  * `ClosureCache` turns direct edges into an event's *closure*: the short ids of
+    all its auth ancestors, not including itself, as a `pyroaring.BitMap`.
+    Closures live only in RAM, in an LRU bounded by bytes, and only complete ones
+    are kept.
+  * `get_forward_reachable_short_ids` answers the opposite question, for state
+    resolution v2.1, by inverting the direct edges of a bounded set of events.
 
-`room_generation` lives purely in this process (a plain `dict[str, int]`),
-never in mtxdb -- a per-room record inside the `AuthChain` collection would
-be deleted by `auth_chain_purge_room` itself, which is self-defeating (the
-thing meant to invalidate the cache would vanish along with the data it's
-invalidating). `bump_room_generation` must be called *before*
-`purge_room`, not after -- see `purge_room`'s docstring.
+An event with no auth events has an empty edge row. An event with *no* row was
+never recorded, and a walk that reaches one raises `IncompleteAuthGraph` instead
+of returning a partial answer.
 
-Closure semantics (pinned, see plan §3): a cached closure for event `E` is
-the set of short ids of `E`'s *ancestors only* (`E`'s direct auth_events
-targets, unioned with their own cached ancestor closures) -- it does
-*not* include `E` itself. Every call site must decide whether to add the
-starting event's own short id after the lookup, matching Synapse's
-existing `include_given` semantics at that call site.
+`room_generation` is part of the cache key and lives only in this process. A room
+purge drops the room's short ids, which may then be handed out again for other
+events, so `bump_room_generation` must be called around it.
 """
 
 from __future__ import annotations
@@ -49,20 +39,11 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, Collection, Iterable, cast
 
 from pyroaring import BitMap
 
-if TYPE_CHECKING:
-    from synapse.synapse_rust.mtxdb_engine import MtxdbTransaction
-
-
 logger = logging.getLogger(__name__)
-
-# Short ids are `u32`; 0 is never assigned by the Rust side, so it's not a
-# valid short id, but no code here relies on that -- it's just documented
-# for anyone reading key encodings.
-_MAX_SHORT_ID = (1 << 32) - 1
 
 
 class IncompleteAuthGraph(Exception):
@@ -126,9 +107,10 @@ async def migrate_auth_chain_edges(
 ) -> dict[str, int]:
     """Offline SQL -> mtxdb import. Stop every Synapse process first.
 
-    Each room is cleared and rebuilt so an interrupted run can be repeated
-    without retaining stale inbound children. The backend marker is changed
-    only after outbound and inbound records have been checked against SQL.
+    Only auth edges are written, so this can run before or after the `prev`
+    edges are rebuilt. Recording the same edges twice changes nothing, so an
+    interrupted run can be repeated. The backend marker is changed only after
+    every edge has been read back and compared with SQL.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
@@ -178,11 +160,11 @@ async def migrate_auth_chain_edges(
 
     from synapse.storage.database import make_in_list_sql_clause
     from synapse.storage.databases.main.embedded_common import Pool, sync_now
+    from synapse.storage.databases.main.embedded_event_edges import (
+        put_event_edges_batch,
+    )
 
     for room_id in rooms:
-        bump_room_generation(room_id)
-        purge_room(engine_name, room_id)
-        sync_now(pools=[Pool.STATE])
         last_event_id = ""
 
         while True:
@@ -227,31 +209,15 @@ async def migrate_auth_chain_edges(
             if not event_ids:
                 break
 
-            all_ids = list(
-                dict.fromkeys(
-                    event_ids
-                    + [
-                        auth_id
-                        for event_id in event_ids
-                        for auth_id in auth_events[event_id]
-                    ]
-                )
+            put_event_edges_batch(
+                [
+                    (room_id, event_id, None, auth_events[event_id])
+                    for event_id in event_ids
+                ]
             )
-            short_ids = get_or_create_short_ids(engine_name, room_id, all_ids)
-            short_id_of = dict(zip(all_ids, short_ids))
-            rows = [
-                (short_id_of[event_id], [short_id_of[a] for a in auth_events[event_id]])
-                for event_id in event_ids
-            ]
-            embed_auth_edges_batch(engine_name, room_id, rows)
-            embedded = get_embedded_auth_edges_batch(
-                engine_name, room_id, [short_id for short_id, _ in rows]
-            )
-            for (event_id, auth_ids), (short_id, _) in zip(
-                ((event_id, auth_events[event_id]) for event_id in event_ids), rows
-            ):
-                expected = [short_id_of[auth_id] for auth_id in auth_ids]
-                if embedded[short_id] != expected:
+            stored = get_auth_event_ids_batch(engine_name, room_id, event_ids)
+            for event_id in event_ids:
+                if stored.get(event_id) != set(auth_events[event_id]):
                     raise RuntimeError(
                         f"Auth-edge verification failed for {event_id} in {room_id}"
                     )
@@ -291,70 +257,6 @@ async def migrate_auth_chain_edges(
         sync_now(pools=[Pool.STATE])
         stats["rooms"] += 1
 
-    # Check that every SQL inbound edge is represented in mtxdb, and that no
-    # stale child survived the room rebuild.
-    for room_id in rooms:
-        last_event_id = ""
-        while True:
-
-            def _read_parent_batch(txn: Any) -> tuple[list[str], dict[str, list[str]]]:
-                txn.execute(
-                    "SELECT event_id FROM ("
-                    "  SELECT event_id FROM state_events WHERE room_id = ?"
-                    "  UNION"
-                    "  SELECT auth_id AS event_id FROM event_auth WHERE room_id = ?"
-                    ") AS ids WHERE event_id > ? "
-                    "ORDER BY event_id LIMIT ?",
-                    (room_id, room_id, last_event_id, batch_size),
-                )
-                parent_ids = [event_id for (event_id,) in txn.fetchall()]
-                if not parent_ids:
-                    return [], {}
-                clause, args = make_in_list_sql_clause(
-                    txn.database_engine, "auth_id", parent_ids
-                )
-                txn.execute(
-                    "SELECT auth_id, event_id FROM event_auth WHERE room_id = ? AND "
-                    + clause,
-                    (room_id, *args),
-                )
-                children: dict[str, list[str]] = {
-                    event_id: [] for event_id in parent_ids
-                }
-                for parent_id, child_id in txn.fetchall():
-                    children[parent_id].append(child_id)
-                return parent_ids, children
-
-            parent_ids, children = await store.db_pool.runInteraction(
-                "auth_chain_migrate_verify_children", _read_parent_batch
-            )
-            if not parent_ids:
-                break
-            parent_short_ids = get_or_create_short_ids(engine_name, room_id, parent_ids)
-            all_child_ids = list(
-                dict.fromkeys(
-                    child for parent in parent_ids for child in children[parent]
-                )
-            )
-            child_short_ids = dict(
-                zip(
-                    all_child_ids,
-                    get_or_create_short_ids(engine_name, room_id, all_child_ids),
-                )
-            )
-            actual = get_embedded_auth_children_batch(
-                engine_name, room_id, parent_short_ids
-            )
-            for parent_id, parent_short_id in zip(parent_ids, parent_short_ids):
-                expected = sorted(
-                    child_short_ids[child_id] for child_id in children[parent_id]
-                )
-                if sorted(actual[parent_short_id]) != expected:
-                    raise RuntimeError(
-                        f"Auth-child verification failed for {parent_id} in {room_id}"
-                    )
-            last_event_id = parent_ids[-1]
-
     def _set_marker(txn: Any) -> None:
         txn.execute("UPDATE auth_chain_backend SET backend = 'mtxdb' WHERE lock = 'X'")
         if txn.rowcount == 0:
@@ -372,130 +274,84 @@ def _engine(engine_name: str | None):  # type: ignore[no-untyped-def]
     return get_embedded_engine(engine_name)
 
 
-# -----------------------------------------------------------------------------
-# §1: Short event ids
-# -----------------------------------------------------------------------------
-
-
-def get_or_create_short_ids(
-    engine_name: str | None, room_id: str, event_ids: list[str]
-) -> list[int]:
-    """Room-scoped `event_id -> u32 short_id`, allocating as needed.
-    Thin pass-through to the Rust primitive -- see its docstring in
-    `mtxdb.rs` for the crash-recovery protocol this relies on.
-    """
-    if not event_ids:
-        return []
-    return _engine(engine_name).get_or_create_short_ids(room_id, event_ids)
-
-
 def resolve_event_ids_to_short_ids(
     engine_name: str | None, room_id: str, event_ids: list[str]
 ) -> list[int | None]:
-    """Resolve existing short ids without allocating, for read-only workers."""
+    """The room-scoped short id of each event. `None` for an event that the
+    room's graph has never recorded or referenced.
+
+    An event has a short id as soon as anything references it, so having one does
+    not mean that its own edges are recorded.
+    """
     if not event_ids:
         return []
-    return _engine(engine_name).resolve_event_ids_to_short_ids(room_id, event_ids)
+    return _engine(engine_name).adjacency_short_ids(room_id, event_ids)
 
 
 def resolve_short_ids_to_event_ids(
-    engine_name: str | None, room_id: str, short_ids: list[int]
+    engine_name: str | None, room_id: str, short_ids: Iterable[int]
 ) -> list[str | None]:
-    """Room-scoped batch reverse lookup. `None` for an unresolved/dangling
-    short id (never an error) -- callers must filter these, not treat them
-    as failures (plan §4).
-    """
+    """The event id of each room-scoped short id, `None` for an unknown one."""
+    short_ids = list(short_ids)
     if not short_ids:
         return []
-    return _engine(engine_name).resolve_short_ids_to_event_ids(room_id, short_ids)
+    return _engine(engine_name).adjacency_event_ids(room_id, short_ids)
 
 
-# -----------------------------------------------------------------------------
-# §2: Direct auth edges
-# -----------------------------------------------------------------------------
-
-
-def embed_auth_edges_batch(
-    engine_name: str | None,
-    room_id: str,
-    rows: list[tuple[int, list[int]]],
-    *,
-    transaction: MtxdbTransaction | None = None,
-) -> None:
-    """`rows`: `(event_short_id, [auth_short_id, ...])`. Idempotent: safe to
-    call again with the same data (a retried persist, or a repeated offline
-    import re-embedding an already-embedded event).
-
-    Writes *both* directions of the graph: the outbound `event_short_id ->
-    [auth_short_id, ...]` list this row describes, and -- for each
-    `auth_short_id` -- appends `event_short_id` to that auth event's
-    inbound (child) list. The inbound direction has no SQL source of its
-    own; it's derived purely from the outbound edges as they're embedded,
-    which is why it must be written here rather than lazily reconstructed
-    later (there's no `event_auth`-shaped table to reconstruct it from
-    that isn't just this same data transposed). See the V2.1 addendum
-    below for why the inbound direction exists at all: ancestor bitmaps
-    can't answer the forward-reachability question the V2.1
-    conflicted-subgraph algorithm needs.
-
-    A persistence caller may pass its staged mtxdb transaction so edges and
-    event JSON become visible at the same boundary. Standalone imports write
-    directly through the engine.
-    """
-    if not rows:
-        return
-    if transaction is not None:
-        transaction.auth_chain_edges_put(room_id, rows)
-        return
-
-    engine = _engine(engine_name)
-    engine.auth_chain_edges_put(room_id, rows)
-
-    child_rows: list[tuple[int, list[int]]] = []
-    for event_short_id, auth_short_ids in rows:
-        for auth_short_id in auth_short_ids:
-            child_rows.append((auth_short_id, [event_short_id]))
-    if child_rows:
-        engine.auth_chain_children_append(room_id, child_rows)
-
-
-def get_embedded_auth_edges_batch(
-    engine_name: str | None, room_id: str, short_ids: list[int]
+def get_auth_edges_batch(
+    engine_name: str | None, room_id: str, short_ids: Iterable[int]
 ) -> dict[int, list[int] | None]:
-    """`None` for a short id with no embedded edge record (corruption after
-    the cutover); an empty list is a genuine leaf (zero auth events).
+    """The direct auth events of each short id. An empty list is an event with no
+    auth events; `None` means its edges were never recorded.
     """
+    short_ids = list(short_ids)
     if not short_ids:
         return {}
-    results = _engine(engine_name).auth_chain_edges_get(room_id, short_ids)
+    results = _engine(engine_name).adjacency_get_auth(room_id, short_ids)
     return dict(zip(short_ids, results))
 
 
-def get_embedded_auth_children_batch(
-    engine_name: str | None, room_id: str, short_ids: list[int]
-) -> dict[int, list[int]]:
-    """Inbound (child) edges: for each parent short id, the children known
-    to directly name it as an auth event so far. Missing/`None` and
-    `Some([])` are the same information here (see
-    `auth_chain_children_get`'s docstring in `mtxdb.rs`) -- both normalize
-    to `[]`. Outbound edges distinguish the two: `None` is a gap.
+def get_auth_event_ids_batch(
+    engine_name: str | None, room_id: str, event_ids: list[str]
+) -> dict[str, set[str]]:
+    """The direct auth events of each event, as event ids. An event whose edges
+    were never recorded is absent from the result.
     """
-    if not short_ids:
-        return {}
-    results = _engine(engine_name).auth_chain_children_get(room_id, short_ids)
-    return {
-        short_id: (children if children is not None else [])
-        for short_id, children in zip(short_ids, results)
+    short_id_of = {
+        event_id: short_id
+        for event_id, short_id in zip(
+            event_ids, resolve_event_ids_to_short_ids(engine_name, room_id, event_ids)
+        )
+        if short_id is not None
     }
+    edges = get_auth_edges_batch(engine_name, room_id, short_id_of.values())
+    targets = sorted({target for row in edges.values() for target in row or ()})
+    name_of = dict(
+        zip(targets, resolve_short_ids_to_event_ids(engine_name, room_id, targets))
+    )
+    result: dict[str, set[str]] = {}
+    for event_id, short_id in short_id_of.items():
+        row = edges[short_id]
+        if row is None:
+            continue
+        names = {name_of[target] for target in row}
+        if None in names:
+            raise RuntimeError(f"an auth event of {event_id} has no event id")
+        result[event_id] = cast(set[str], names)
+    return result
 
 
-# -----------------------------------------------------------------------------
-# §4: Purge
-# -----------------------------------------------------------------------------
+def scan_auth_children(
+    engine_name: str | None, room_id: str, event_id: str
+) -> list[str]:
+    """Every event in the room that names `event_id` in its `auth_events`.
 
-# Purely in-process; deliberately never persisted to mtxdb (see module
-# docstring). Keyed by room id; the namespace salt is gone, so a room has
-# exactly one generation counter per process.
+    This reads all of the room's auth edges, so it is for offline repair only.
+    """
+    return _engine(engine_name).adjacency_scan_auth_children(room_id, event_id)
+
+
+# Purely in-process (see the module docstring).
 _room_generations: dict[str, int] = {}
 
 
@@ -504,57 +360,51 @@ def _room_generation(room_id: str) -> int:
 
 
 def bump_room_generation(room_id: str) -> None:
-    """Invalidates every RAM-cached closure for this room. Must be called
-    *before* `purge_room`, not after: bumping first means a concurrent
-    read that lands between the two calls at worst recomputes from data
-    that's about to be deleted (wasted work, safe). Bumping after deleting
-    would let a concurrent read serve an already-stale closure for the
-    entire window between the delete completing and the generation bump
-    landing.
+    """Discard every cached closure of a room whose edges are being purged.
+
+    Call it before the purge, so that nothing computed from the old edges is
+    served afterwards, and again once the purge is done, because a concurrent read
+    may have cached such a closure in between.
     """
     _room_generations[room_id] = _room_generations.get(room_id, 0) + 1
 
 
-def purge_room(engine_name: str | None, room_id: str) -> None:
-    """Deletes the entire durable skeleton (counter, short-id mappings,
-    edges) for one room. Caller must have already called
-    `bump_room_generation` for this room first -- this function does not
-    do so itself, and does not touch any cache-generation state (that's
-    purely in-process, per the module docstring).
-    """
-    _engine(engine_name).auth_chain_purge_room(room_id)
+# What one cache entry costs besides its bitmap's containers: the key tuple, the
+# `BitMap` object and the dict slot. An estimate; it stops a very large number of
+# tiny closures from counting as almost nothing.
+_CLOSURE_OVERHEAD_BYTES = 400
 
 
-# -----------------------------------------------------------------------------
-# §3: Closure bitmap cache (RAM-only for v1)
-# -----------------------------------------------------------------------------
+def _closure_bytes(closure: BitMap) -> int:
+    stats = closure.get_statistics()
+    return _CLOSURE_OVERHEAD_BYTES + int(
+        stats["n_bytes_array_containers"]
+        + stats["n_bytes_run_containers"]
+        + stats["n_bytes_bitset_containers"]
+    )
 
 
 class ClosureCache:
-    """A bounded in-process LRU of `(room_generation, event_short_id) ->
-    BitMap`, plus the direct-edge BFS that populates it.
+    """An in-process LRU of ancestor closures, plus the walk that fills it.
 
-    Not thread-safe beyond the GIL's own serialization of individual
-    dict/OrderedDict operations -- matches the rest of the embedded-engine
-    code, which assumes single-process (`embedded_db_engine` rejects
-    multi-worker deployments). A race between two callers computing the
-    same closure just duplicates work (both compute the same
-    content-deterministic bitmap); the last one to insert into the LRU
-    wins, harmlessly.
+    The cache is bounded by the memory its closures use, not by their number: in a
+    small room a closure is tens of ids, in a very large one many thousands.
+
+    Reads run on database threads, so every public method takes the lock.
     """
 
-    def __init__(self, max_size: int = 10000) -> None:
-        self._max_size = max_size
+    def __init__(self, max_bytes: int = 64 * 1024 * 1024) -> None:
+        self._max_bytes = max_bytes
+        self._bytes = 0
         # OrderedDict as a simple LRU: move-to-end on access, pop oldest
         # on overflow. Deliberately not synapse.util.caches.lrucache's
         # LruCache -- that one is wired to a HomeServer's Clock/metrics
         # registry, which this module (plain functions, no store/HS
-        # handle) doesn't carry. A follow-up can size this via the
-        # existing `*_cache_capacity` config convention (plan §6).
+        # handle) doesn't carry.
         #
         # Keyed by (room_id, generation, short_id) -- NOT just
         # (generation, short_id). short_id is only unique within one room's
-        # own mtxdb collection (every room's counter independently starts
+        # own graph (every room's counter independently starts
         # at 1), and generation defaults to 0 for every room that's never
         # been purged, so two different rooms' short_id=1, 2, 3... land on
         # the exact same (generation, short_id) pair. A single process-wide
@@ -583,10 +433,18 @@ class ClosureCache:
         closure: BitMap,
     ) -> None:
         key = (room_id, generation, short_id)
+        size = _closure_bytes(closure)
+        if size > self._max_bytes:
+            # Too large to admit; still returned to this caller, just not cached.
+            return
+        old = self._cache.pop(key, None)
+        if old is not None:
+            self._bytes -= _closure_bytes(old)
         self._cache[key] = closure
-        self._cache.move_to_end(key)
-        while len(self._cache) > self._max_size:
-            self._cache.popitem(last=False)
+        self._bytes += size
+        while self._bytes > self._max_bytes:
+            _, evicted = self._cache.popitem(last=False)
+            self._bytes -= _closure_bytes(evicted)
 
     def clear(self) -> None:
         """Test/debug helper -- production invalidation goes through
@@ -594,6 +452,7 @@ class ClosureCache:
         """
         with self._lock:
             self._cache.clear()
+            self._bytes = 0
 
     def get_closure(
         self,
@@ -604,9 +463,8 @@ class ClosureCache:
         """Returns event_short_id's ancestor closure (not including
         event_short_id itself), computing and caching it if necessary.
 
-        Raises `IncompleteAuthGraph` if the walk hits an event with no
-        embedded auth-edge record; after the cutover that is a data gap, not
-        an ordinary cache miss.
+        Raises `IncompleteAuthGraph` if the walk hits an event whose auth edges
+        were never recorded.
         """
         return self.get_closures_batch(engine_name, room_id, [event_short_id])[
             event_short_id
@@ -616,22 +474,30 @@ class ClosureCache:
         self,
         engine_name: str | None,
         room_id: str,
-        event_short_ids: list[int],
+        event_short_ids: Collection[int],
+        unrecorded: set[int] | None = None,
     ) -> dict[int, BitMap]:
         """Batch form of `get_closure`, sharing one memo dict across all
         requested roots so overlapping ancestor subgraphs are only walked
         once per call.
+
+        If `unrecorded` is given, a *requested* event whose own edges were never
+        recorded is added to it and left out of the result, for the caller to
+        judge. A gap further up an event's auth chain always raises.
+
+        The returned closures are the cached objects: callers must not modify them.
         """
         with self._lock:
             return self._get_closures_batch_locked(
-                engine_name, room_id, event_short_ids
+                engine_name, room_id, event_short_ids, unrecorded
             )
 
     def _get_closures_batch_locked(
         self,
         engine_name: str | None,
         room_id: str,
-        event_short_ids: list[int],
+        event_short_ids: Collection[int],
+        unrecorded: set[int] | None,
     ) -> dict[int, BitMap]:
         generation = _room_generation(room_id)
         # Closures found in the LRU while preloading. `_put` below may evict
@@ -656,6 +522,9 @@ class ClosureCache:
             cached = pinned.get(short_id)
             if cached is not None:
                 out[short_id] = cached
+                continue
+            if unrecorded is not None and direct_edges.get(short_id) is None:
+                unrecorded.add(short_id)
                 continue
             try:
                 closure, is_complete = self._walk(
@@ -722,8 +591,8 @@ class ClosureCache:
             if not layer:
                 continue
 
-            embedded = get_embedded_auth_edges_batch(engine_name, room_id, list(layer))
-            for short_id, auth_short_ids in embedded.items():
+            recorded = get_auth_edges_batch(engine_name, room_id, layer)
+            for short_id, auth_short_ids in recorded.items():
                 if auth_short_ids is None:
                     direct_edges[short_id] = None
                 else:
@@ -765,7 +634,7 @@ class ClosureCache:
         if root_edges is None:
             logger.debug(
                 "auth-chain closure walk: genuine gap at short_id=%s "
-                "(room=%s) -- no embedded edges; treating as "
+                "(room=%s) -- no recorded edges; treating as "
                 "incomplete",
                 event_short_id,
                 room_id,
@@ -811,7 +680,7 @@ class ClosureCache:
                 if child_edges is None:
                     logger.debug(
                         "auth-chain closure walk: genuine gap at short_id=%s "
-                        "(room=%s) -- no embedded edges; treating "
+                        "(room=%s) -- no recorded edges; treating "
                         "as incomplete",
                         child_id,
                         room_id,
@@ -843,84 +712,35 @@ class ClosureCache:
         return memo[event_short_id]
 
 
-# -----------------------------------------------------------------------------
-# §5 addendum: V2.1 conflicted-subgraph forward reachability
-# -----------------------------------------------------------------------------
-#
-# The V2.1 state-res algorithm's conflicted subgraph needs *forward*
-# reachability (descendants of a conflicted event), which an ancestor-only
-# closure bitmap cannot answer. This is deliberately NOT a persisted
-# descendant closure -- see ../rezzy's `reachability.rs`: a persisted
-# forward transitive closure (its `ForwardReachabilityIndex`) is correct
-# only for a sealed DAG snapshot, since appending one event invalidates
-# the descendant closure of every one of its ancestors. For a live room,
-# the right shape is an ephemeral, on-demand exact BFS over the embedded
-# inbound (child) edges (`auth_chain_children_get`/`_append`), built fresh
-# per request and discarded -- never cached, never persisted.
-
-
 def get_forward_reachable_short_ids(
     engine_name: str | None,
     room_id: str,
-    start_short_ids: list[int],
-    candidate_short_ids: set[int] | None = None,
-) -> set[int]:
-    """Ephemeral BFS over mtxdb inbound (child) edges. This walk performs
-    no SQL reads; outbound auth edges are imported when the backwards closure
-    is built, and embedding each event appends its inbound child edges.
+    start_short_ids: Iterable[int],
+    candidate_short_ids: BitMap,
+) -> BitMap:
+    """The events of `candidate_short_ids` that have one of `start_short_ids` in
+    their auth chain, plus the starting events themselves.
 
-    Returns the set of short ids forward-reachable from `start_short_ids`,
-    **including the starting events themselves**; when `candidate_short_ids`
-    is given, the forward spread beyond the starts is restricted to its
-    members. Not cached, not persisted; callers should treat the result as
-    good for one request only.
+    State resolution v2.1 needs this for its conflicted subgraph, which is the
+    events that are both ancestors and descendants of conflicted events. It passes
+    the ancestors as candidates, so a path between two conflicted events never
+    leaves the candidates, and their direct edges, inverted here, are all that has
+    to be read. No reverse edges are stored for this.
 
-    Two contract details, both required by the v2.1 conflicted-subgraph
-    computation this feeds (see the §5 addendum above):
-
-    1. *Seed inclusion*: the starting events are part of the result. The
-       conflicted subgraph is `backwards ∩ forwards`, and both reference
-       formulations -- the chain-cover v2.1 path in `event_federation.py`
-       (whose forward-reachable set covers each conflicted event's own
-       position) and rezzy's `compute_v2_1_conflicted_subgraph` (whose
-       `forward_reachable_ids` is documented "seeds included") -- include
-       the conflicted events in the forwards side. A seed-exclusive result
-       would silently drop the conflicted events from the intersection:
-       the very events state res v2.1 exists to isolate. `ClosureCache`'s
-       ancestor closures are deliberately *not* changed (their call sites
-       add the roots back via `include_given`); this forward walk needs the
-       opposite default for the v2.1 path. Callers computing plain
-       descendants can subtract the starts themselves.
-    2. *Candidate pruning*: when `candidate_short_ids` is provided, children
-       that are not members of it are neither returned nor expanded. For the
-       subgraph's `backwards ∩ forwards`, a descendant that isn't an
-       ancestor of *any* conflicted event provably can't be in the
-       intersection (if it were in some conflicted event's ancestor set, its
-       ancestor would be too, so it is already in the candidate set), so
-       those children are dead weight -- skipping them bounds the walk by
-       |candidate| instead of the whole room. Starts are always expanded and
-       always in the result regardless of candidate membership.
+    The starting events are always in the result, even outside the candidates:
+    the conflicted events belong to their own subgraph.
     """
-    starting = set(start_short_ids)
-    result: set[int] = set(starting)
-    seen: set[int] = set()
-    frontier = list(starting)
-    while frontier:
-        current_layer = set(frontier) - seen
-        frontier = []
-        if not current_layer:
-            continue
+    children: dict[int, list[int]] = {}
+    edges = get_auth_edges_batch(engine_name, room_id, candidate_short_ids)
+    for child, auth_short_ids in edges.items():
+        for parent in auth_short_ids or ():
+            children.setdefault(parent, []).append(child)
 
-        children_by_parent = get_embedded_auth_children_batch(
-            engine_name, room_id, list(current_layer)
-        )
-        seen.update(current_layer)
-        for children in children_by_parent.values():
-            for child in children:
-                if child in seen:
-                    continue
-                if candidate_short_ids is not None and child not in candidate_short_ids:
-                    continue
+    result = BitMap(start_short_ids)
+    frontier = list(result)
+    while frontier:
+        for child in children.get(frontier.pop(), ()):
+            if child not in result:
                 result.add(child)
                 frontier.append(child)
     return result

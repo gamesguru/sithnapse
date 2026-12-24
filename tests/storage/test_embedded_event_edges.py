@@ -30,6 +30,7 @@ from prometheus_client import REGISTRY
 
 from twisted.test.proto_helpers import MemoryReactor
 
+from synapse.events.snapshot import EventContext
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
@@ -37,6 +38,10 @@ from synapse.storage.databases.main import (
     embedded_event_edges as embedded_event_edges_module,
 )
 from synapse.storage.databases.main.embedded_common import Pool
+from synapse.storage.databases.main.embedded_event_auth_chains import (
+    get_auth_event_ids_batch,
+    scan_auth_children,
+)
 from synapse.storage.databases.main.embedded_event_edges import (
     event_edge_publish_signal_gauge,
     get_event_edges_backward_batch,
@@ -118,8 +123,12 @@ class EmbeddedAdjacencyTestCase(TestCase):
         # every event it touches, so the repair/backfill case still resolves.
         put_event_edges_batch(
             [
-                (self.room_id, self._eid("e1"), self._eid("p1")),
-                (self.room_id, self._eid("e1"), self._eid("p2")),
+                (
+                    self.room_id,
+                    self._eid("e1"),
+                    [self._eid("p1"), self._eid("p2")],
+                    [],
+                ),
             ]
         )
 
@@ -136,14 +145,14 @@ class EmbeddedAdjacencyTestCase(TestCase):
         self.assertEqual(forward[self._eid("p2")], [self._eid("e1")])
         self.assertIsNone(forward[self._eid("nonexistent")])
 
-        put_event_edges_batch([(self.room_id, self._eid("e2"), self._eid("p1"))])
+        put_event_edges_batch([(self.room_id, self._eid("e2"), [self._eid("p1")], [])])
         forward2 = get_event_edges_forward_batch([self._eid("p1")])
         self.assertCountEqual(
             forward2[self._eid("p1")] or [], [self._eid("e1"), self._eid("e2")]
         )
 
     def test_event_without_prev_has_an_empty_row(self) -> None:
-        put_event_edges_batch([(self.room_id, self._eid("create"), None)])
+        put_event_edges_batch([(self.room_id, self._eid("create"), [], [])])
 
         self.assertEqual(
             get_event_edges_backward_batch([self._eid("create")])[self._eid("create")],
@@ -153,13 +162,41 @@ class EmbeddedAdjacencyTestCase(TestCase):
             get_event_edges_forward_batch([self._eid("create")])[self._eid("create")]
         )
 
+    def test_rejected_event_has_auth_row_and_no_prev_row(self) -> None:
+        auth = self._eid("auth")
+        put_event_edges_batch([(self.room_id, self._eid("rejected"), None, [auth])])
+
+        # No prev row at all, so the event is absent from backward reads.
+        self.assertNotIn(
+            self._eid("rejected"),
+            get_event_edges_backward_batch([self._eid("rejected")]),
+        )
+        self.assertEqual(
+            get_auth_event_ids_batch("mtxdb", self.room_id, [self._eid("rejected")]),
+            {self._eid("rejected"): {auth}},
+        )
+
+        # A later de-outlier can still record its prev edges.
+        prev = self._eid("prev")
+        put_event_edges_batch([(self.room_id, self._eid("rejected"), [prev], [auth])])
+        self.assertEqual(
+            get_event_edges_backward_batch([self._eid("rejected")])[
+                self._eid("rejected")
+            ],
+            [prev],
+        )
+
     def test_rooms_do_not_leak(self) -> None:
         # Event ids are globally unique and belong to one room; the locator
         # maps an id to exactly one room collection. Two rooms therefore use
         # distinct parents here, and each read must stay inside its own scope.
         other_room = f"!{uuid4().hex}:example.org"
-        put_event_edges_batch([(self.room_id, self._eid("a"), self._eid("parent_a"))])
-        put_event_edges_batch([(other_room, self._eid("b"), self._eid("parent_b"))])
+        put_event_edges_batch(
+            [(self.room_id, self._eid("a"), [self._eid("parent_a")], [])]
+        )
+        put_event_edges_batch(
+            [(other_room, self._eid("b"), [self._eid("parent_b")], [])]
+        )
 
         self.assertEqual(
             get_event_edges_backward_batch([self._eid("a")])[self._eid("a")],
@@ -184,13 +221,13 @@ class EmbeddedAdjacencyTestCase(TestCase):
 
     def test_cross_room_reference_keeps_its_edge_but_not_its_room(self) -> None:
         other_room = f"!{uuid4().hex}:example.org"
-        put_event_edges_batch([(other_room, self._eid("shared_parent"), None)])
+        put_event_edges_batch([(other_room, self._eid("shared_parent"), [], [])])
 
         # SQL kept malformed cross-room prev edges, but room-scoped traversal
         # filtered them out. The CSR mirror keeps the edge in the referencing
         # room's graph and leaves the parent's own room untouched.
         put_event_edges_batch(
-            [(self.room_id, self._eid("child"), self._eid("shared_parent"))]
+            [(self.room_id, self._eid("child"), [self._eid("shared_parent")], [])]
         )
 
         self.assertEqual(
@@ -216,7 +253,7 @@ class EmbeddedAdjacencyTestCase(TestCase):
         room_b = f"!{uuid4().hex}:example.org"
 
         # Room B sees the id first, as a cross-room prev, before its body.
-        put_event_edges_batch([(room_b, self._eid("b_child"), self._eid("x"))])
+        put_event_edges_batch([(room_b, self._eid("b_child"), [self._eid("x")], [])])
         self.assertEqual(
             get_event_edges_backward_batch([self._eid("b_child")])[
                 self._eid("b_child")
@@ -226,8 +263,8 @@ class EmbeddedAdjacencyTestCase(TestCase):
 
         # The real event then arrives in room A. Its own room wins over the
         # locator the reference published.
-        put_event_edges_batch([(room_a, self._eid("x"), None)])
-        put_event_edges_batch([(room_a, self._eid("a_child"), self._eid("x"))])
+        put_event_edges_batch([(room_a, self._eid("x"), [], [])])
+        put_event_edges_batch([(room_a, self._eid("a_child"), [self._eid("x")], [])])
 
         self.assertEqual(
             get_event_edges_backward_batch([self._eid("a_child")])[
@@ -254,8 +291,8 @@ class EmbeddedAdjacencyTestCase(TestCase):
 
         put_event_edges_batch(
             [
-                (room_a, self._eid("a_child"), self._eid("y")),
-                (room_b, self._eid("b_child"), self._eid("y")),
+                (room_a, self._eid("a_child"), [self._eid("y")], []),
+                (room_b, self._eid("b_child"), [self._eid("y")], []),
             ]
         )
 
@@ -278,7 +315,7 @@ class EmbeddedAdjacencyTestCase(TestCase):
         self.assertEqual(len(forward), 1)
 
         # The body's room is authoritative and replaces the reference guess.
-        put_event_edges_batch([(room_a, self._eid("y"), None)])
+        put_event_edges_batch([(room_a, self._eid("y"), [], [])])
         self.assertEqual(
             get_event_edges_forward_batch([self._eid("y")])[self._eid("y")],
             [self._eid("a_child")],
@@ -289,9 +326,9 @@ class EmbeddedAdjacencyTestCase(TestCase):
         room_b = f"!{uuid4().hex}:example.org"
 
         # Room B sees X first, as a cross-room prev.
-        put_event_edges_batch([(room_b, self._eid("b_child"), self._eid("x"))])
+        put_event_edges_batch([(room_b, self._eid("b_child"), [self._eid("x")], [])])
         # A child references X before X's body arrives.
-        put_event_edges_batch([(room_a, self._eid("a_before"), self._eid("x"))])
+        put_event_edges_batch([(room_a, self._eid("a_before"), [self._eid("x")], [])])
         self.assertEqual(
             get_event_edges_backward_batch([self._eid("a_before")])[
                 self._eid("a_before")
@@ -306,7 +343,7 @@ class EmbeddedAdjacencyTestCase(TestCase):
         )
 
         # The real X arrives in A; only A's children remain visible from it.
-        put_event_edges_batch([(room_a, self._eid("x"), None)])
+        put_event_edges_batch([(room_a, self._eid("x"), [], [])])
         self.assertEqual(
             get_event_edges_forward_batch([self._eid("x")])[self._eid("x")],
             [self._eid("a_before")],
@@ -314,8 +351,8 @@ class EmbeddedAdjacencyTestCase(TestCase):
 
         # A late reference from B must not move X back, and an A child that
         # references X after the body is visible alongside the earlier one.
-        put_event_edges_batch([(room_b, self._eid("b_late"), self._eid("x"))])
-        put_event_edges_batch([(room_a, self._eid("a_after"), self._eid("x"))])
+        put_event_edges_batch([(room_b, self._eid("b_late"), [self._eid("x")], [])])
+        put_event_edges_batch([(room_a, self._eid("a_after"), [self._eid("x")], [])])
         self.assertCountEqual(
             get_event_edges_forward_batch([self._eid("x")])[self._eid("x")] or [],
             [self._eid("a_before"), self._eid("a_after")],
@@ -334,8 +371,8 @@ class EmbeddedAdjacencyTestCase(TestCase):
         with self.assertRaisesRegex(ValueError, "persisted in multiple rooms"):
             put_event_edges_batch(
                 [
-                    (room_a, self._eid("dup"), None),
-                    (room_b, self._eid("dup"), None),
+                    (room_a, self._eid("dup"), [], []),
+                    (room_b, self._eid("dup"), [], []),
                 ]
             )
 
@@ -343,14 +380,14 @@ class EmbeddedAdjacencyTestCase(TestCase):
         # row in another room is a duplicate, not a cross-room reference.
         mtxdb_engine.event_json_body_put([(room_a, self._eid("dup2"), b"record")])
         event_locator_put([(room_a, self._eid("dup2"))])
-        put_event_edges_batch([(room_a, self._eid("dup2"), None)])
+        put_event_edges_batch([(room_a, self._eid("dup2"), [], [])])
         with self.assertRaisesRegex(ValueError, "already belongs to another room"):
-            put_event_edges_batch([(room_b, self._eid("dup2"), None)])
+            put_event_edges_batch([(room_b, self._eid("dup2"), [], [])])
 
     def test_sync_barrier_covers_event_dag_and_locator_pools(self) -> None:
         with mock.patch.object(embedded_event_edges_module, "sync_now") as sync_now:
             put_event_edges_batch(
-                [(self.room_id, self._eid("synced"), None)], sync=True
+                [(self.room_id, self._eid("synced"), [], [])], sync=True
             )
 
         sync_now.assert_called_once_with(pools=[Pool.EVENT_DAG, Pool.STATE])
@@ -358,8 +395,8 @@ class EmbeddedAdjacencyTestCase(TestCase):
     def test_purge_room_drops_the_whole_scope(self) -> None:
         put_event_edges_batch(
             [
-                (self.room_id, self._eid("e1"), self._eid("p1")),
-                (self.room_id, self._eid("e2"), self._eid("e1")),
+                (self.room_id, self._eid("e1"), [self._eid("p1")], []),
+                (self.room_id, self._eid("e2"), [self._eid("e1")], []),
             ]
         )
         self.assertIn(
@@ -392,7 +429,7 @@ class EmbeddedAdjacencyTestCase(TestCase):
 
         try:
             put_event_edges_batch(
-                [(self.room_id, self._eid("staged"), self._eid("parent"))],
+                [(self.room_id, self._eid("staged"), [self._eid("parent")], [])],
                 transaction=transaction,
             )
             self.assertEqual(
@@ -422,7 +459,7 @@ class EmbeddedAdjacencyTestCase(TestCase):
         mtxdb_engine.open_client(root)
 
         put_event_edges_batch(
-            [(self.room_id, self._eid("r1"), self._eid("rp"))], durable=False
+            [(self.room_id, self._eid("r1"), [self._eid("rp")], [])], durable=False
         )
         # The WAL (and the edge log in it) is durable; the tail is not synced.
         mtxdb_engine.wait_durable(mtxdb_engine.request_durable())
@@ -445,7 +482,7 @@ class EmbeddedAdjacencyTestCase(TestCase):
     def test_purged_room_edges_are_not_replayed_on_open(self) -> None:
         """A purge prunes the edge log, so recovery cannot bring the room back."""
         put_event_edges_batch(
-            [(self.room_id, self._eid("p1"), self._eid("pp"))], durable=False
+            [(self.room_id, self._eid("p1"), [self._eid("pp")], [])], durable=False
         )
         mtxdb_engine.wait_durable(mtxdb_engine.request_durable())
         purge_event_edges_room(self.room_id)
@@ -460,10 +497,41 @@ class EmbeddedAdjacencyTestCase(TestCase):
             get_event_edges_forward_batch([self._eid("pp")]).get(self._eid("pp"))
         )
 
+    def test_auth_references_do_not_place_events_in_a_room(self) -> None:
+        """Naming an auth event says nothing about where that event is stored."""
+        put_event_edges_batch([(self.room_id, self._eid("e"), [], [self._eid("auth")])])
+        self.assertNotIn(
+            self._eid("auth"), get_event_edges_backward_batch([self._eid("auth")])
+        )
+        # Its real room can still claim it.
+        other_room = f"!{uuid4().hex}:example.org"
+        put_event_edges_batch([(other_room, self._eid("auth"), [], [])])
+        self.assertEqual(
+            get_event_edges_backward_batch([self._eid("auth")]),
+            {self._eid("auth"): []},
+        )
+
+    def test_auth_children_are_found_by_scanning_the_room(self) -> None:
+        put_event_edges_batch(
+            [
+                (self.room_id, self._eid("a"), [], []),
+                (self.room_id, self._eid("b"), [], [self._eid("a")]),
+                (self.room_id, self._eid("c"), None, [self._eid("a"), self._eid("b")]),
+            ]
+        )
+        self.assertCountEqual(
+            scan_auth_children("mtxdb", self.room_id, self._eid("a")),
+            [self._eid("b"), self._eid("c")],
+        )
+        self.assertEqual(scan_auth_children("mtxdb", self.room_id, self._eid("c")), [])
+        self.assertEqual(
+            scan_auth_children("mtxdb", self.room_id, self._eid("unknown")), []
+        )
+
     def test_deferred_edges_survive_flush_and_reopen(self) -> None:
         """Interval mode appends without an fsync; the flush makes it durable."""
         put_event_edges_batch(
-            [(self.room_id, self._eid("d1"), self._eid("dp"))], durable=False
+            [(self.room_id, self._eid("d1"), [self._eid("dp")], [])], durable=False
         )
         mtxdb_engine.flush_adjacency_tails()
 
@@ -679,6 +747,14 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
         backward = get_event_edges_backward_batch([event_id])
         return sorted(sql), sorted(backward.get(event_id) or [])
 
+    def _auth_views(self, event_id: str) -> tuple[set[str], set[str] | None]:
+        """The event's auth events, from its body and from the mtxdb CSR store."""
+        event = self.get_success(self.store.get_event(event_id, allow_rejected=True))
+        return (
+            set(event.auth_event_ids()),
+            get_auth_event_ids_batch("mtxdb", self.room_id, [event_id]).get(event_id),
+        )
+
     def test_soft_failed_event_gets_edges(self) -> None:
         """Soft-failed is not rejected: the event keeps its edges."""
         event_id = self._persist_message(soft_failed=True)
@@ -686,6 +762,9 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
         sql, mtxdb = self._edge_views(event_id)
         self.assertEqual(sql, [], "mtxdb stores must not dual-write event_edges")
         self.assertTrue(mtxdb)
+        expected_auth, actual_auth = self._auth_views(event_id)
+        self.assertTrue(expected_auth)
+        self.assertEqual(actual_auth, expected_auth)
 
     def test_outlier_event_gets_edges(self) -> None:
         """Outliers are not filtered from edge writes."""
@@ -694,15 +773,69 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
         sql, mtxdb = self._edge_views(event_id)
         self.assertEqual(sql, [], "mtxdb stores must not dual-write event_edges")
         self.assertTrue(mtxdb)
+        expected_auth, actual_auth = self._auth_views(event_id)
+        self.assertTrue(expected_auth)
+        self.assertEqual(actual_auth, expected_auth)
 
-    def test_rejected_event_gets_no_edges(self) -> None:
-        """A rejected event is stored, but the rejected-events filter runs
-        before edge writes, so it has no edges in SQL or mtxdb."""
+    def test_rejected_event_gets_auth_edges_but_no_prev(self) -> None:
+        """A rejected event keeps its auth edges for state resolution, with no
+        `prev` row in SQL or mtxdb."""
         event_id = self._persist_message(rejected="test rejection")
 
         sql, mtxdb = self._edge_views(event_id)
         self.assertEqual(sql, [])
         self.assertEqual(mtxdb, [])
+        self.assertNotIn(event_id, get_event_edges_backward_batch([event_id]))
+        expected_auth, actual_auth = self._auth_views(event_id)
+        self.assertTrue(expected_auth)
+        self.assertEqual(actual_auth, expected_auth)
+
+    def _auth_edges(self, event_id: str) -> set[str] | None:
+        return get_auth_event_ids_batch("mtxdb", self.room_id, [event_id]).get(event_id)
+
+    def test_rejected_outlier_gets_prev_edges_when_de_outliered(self) -> None:
+        """An event first stored as a rejected outlier can later be accepted."""
+        latest = self.get_success(self.store.get_latest_event_ids_in_room(self.room_id))
+        event, context = self.get_success(
+            create_event(
+                self.hs,
+                prev_event_ids=list(latest),
+                type="m.room.message",
+                sender=self.user_id,
+                room_id=self.room_id,
+                content={"msgtype": "m.text", "body": "x"},
+            )
+        )
+        persistence = self.hs.get_storage_controllers().persistence
+        assert persistence is not None
+
+        event.internal_metadata.outlier = True
+        rejected = EventContext.for_outlier(self.hs.get_storage_controllers())
+        rejected.rejected = "test rejection"
+        self.get_success(persistence.persist_event(event, rejected))
+        self.assertNotIn(
+            event.event_id, get_event_edges_backward_batch([event.event_id])
+        )
+
+        event.internal_metadata.outlier = False
+        self.get_success(persistence.persist_event(event, context))
+        self.assertEqual(self._edge_views(event.event_id)[1], sorted(latest))
+        self.assertEqual(self._auth_edges(event.event_id), set(event.auth_event_ids()))
+
+    def test_every_event_gets_auth_edges(self) -> None:
+        """Message events have an auth row too, and so does the create event, whose
+        row is empty rather than missing."""
+        message_id = self.helper.send(self.room_id, "first", tok=self.tok)["event_id"]
+        message = self.get_success(self.store.get_event(message_id))
+        self.assertTrue(message.auth_event_ids())
+        self.assertEqual(self._auth_edges(message_id), set(message.auth_event_ids()))
+
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state_ids(self.room_id)
+        )
+        create_id = state[("m.room.create", "")]
+        self.assertEqual(self._auth_edges(create_id), set())
+        self.assertEqual(get_event_edges_backward_batch([create_id]), {create_id: []})
 
     def test_room_purge_drops_adjacency_scope(self) -> None:
         res1 = self.helper.send(self.room_id, "first", tok=self.tok)
@@ -726,6 +859,11 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
 
         e1_id = self.helper.send(self.room_id, "first", tok=self.tok)["event_id"]
         e2_id = self.helper.send(self.room_id, "second", tok=self.tok)["event_id"]
+        rejected_id = self._persist_message(rejected="test rejection")
+        auth_edges = {
+            event_id: self._auth_edges(event_id) for event_id in (e2_id, rejected_id)
+        }
+        self.assertTrue(all(auth_edges.values()))
 
         # A healthy room needs nothing: a dry run finds every edge in place.
         report = self.get_success(
@@ -743,6 +881,9 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
         self.assertEqual(report["mismatches_after_write"], 0)
         self.assertIn(e1_id, get_event_edges_backward_batch([e2_id])[e2_id])
         self.assertIn(e2_id, get_event_edges_forward_batch([e1_id])[e1_id] or [])
+        for event_id, expected in auth_edges.items():
+            self.assertEqual(self._auth_edges(event_id), expected)
+        self.assertNotIn(rejected_id, get_event_edges_backward_batch([rejected_id]))
 
         # Running it again changes nothing.
         report = self.get_success(rebuild_edges(self.hs, rooms=[self.room_id]))
