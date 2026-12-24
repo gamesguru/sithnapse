@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Shared helpers for the one-off event_json record rewrite scripts."""
+"""Shared helpers for the historical SHA-256 de-salt rewrite scripts.
+
+Superseded by `mtxdb migrate-format`; do not use these for the BLAKE3
+event-record migration (the target adapter rejects the older formats).
+"""
 
 from __future__ import annotations
 
 import fcntl
 import hashlib
-import json
 import os
 import struct
 from contextlib import contextmanager
@@ -67,22 +70,74 @@ def event_meta_node_id(namespace: str, event_id: str) -> bytes:
     return digest[:16]
 
 
-def decode_record_metadata(record: bytes) -> str:
-    """Return the `internal_metadata` string from a combined event record."""
+def parse_record_metadata(record: bytes) -> dict[int, bytes]:
+    """Return the TLV metadata tags from a combined event record."""
     if len(record) < 8:
         raise RuntimeError("event record is too short to carry metadata")
     _format_version, metadata_len = struct.unpack(">iI", record[:8])
     end = 8 + metadata_len
     if end > len(record):
         raise RuntimeError("event record metadata length runs past the record")
-    return record[8:end].decode("utf-8")
+    block = record[8:end]
+    if not block or block[0] != 1:
+        raise RuntimeError("unsupported event record metadata version")
+    tags: dict[int, bytes] = {}
+    offset = 1
+    while offset < len(block):
+        if offset + 5 > len(block):
+            raise RuntimeError("truncated event record metadata entry")
+        tag = block[offset]
+        length = struct.unpack(">I", block[offset + 1 : offset + 5])[0]
+        offset += 5
+        if offset + length > len(block):
+            raise RuntimeError("event record metadata value runs past the record")
+        tags[tag] = block[offset : offset + length]
+        offset += length
+    return tags
+
+
+def decode_record_metadata(record: bytes) -> str:
+    """Return the application metadata payload from a combined event record."""
+    tags = parse_record_metadata(record)
+    try:
+        return tags[0x10].decode("utf-8")
+    except KeyError as error:
+        raise RuntimeError("event record has no application metadata") from error
 
 
 def soft_failed_from_record(record: bytes) -> bool:
-    metadata = json.loads(decode_record_metadata(record))
-    if not isinstance(metadata, dict):
-        raise RuntimeError("event internal_metadata is not a JSON object")
-    return bool(metadata.get("soft_failed"))
+    return 0x02 in parse_record_metadata(record)
+
+
+def target_event_record(
+    event_id: str,
+    record: bytes,
+    *,
+    outlier: bool,
+    rejected: bool,
+    soft_failed: bool,
+) -> bytes:
+    """Convert the old JSON-metadata wrapper to the target inline-status form."""
+    if len(record) < 8:
+        raise RuntimeError(f"{event_id}: source event record is truncated")
+    format_version, metadata_len = struct.unpack(">iI", record[:8])
+    metadata_end = 8 + metadata_len
+    if metadata_end > len(record):
+        raise RuntimeError(f"{event_id}: source metadata is truncated")
+
+    from synapse.storage.databases.main.embedded_event_json import (
+        _encode_event_json_record,
+    )
+
+    return _encode_event_json_record(
+        record[8:metadata_end].decode("utf-8"),
+        record[metadata_end:].decode("utf-8"),
+        None if format_version == -1 else format_version,
+        event_id=event_id,
+        outlier=outlier,
+        rejected=rejected,
+        soft_failed=soft_failed,
+    )
 
 
 def sql_event_statuses(
@@ -126,32 +181,36 @@ def write_event_batch(
     *,
     soft_failed_for_record: Callable[[bytes], bool] = soft_failed_from_record,
 ) -> int:
-    """Write bodies first, then locators carrying the SQL status.
+    """Write status-bearing records first, then publish their room locators.
 
-    `event_json_put` is the initial-persist path and creates locators with
-    every status flag cleared, which would drop outlier/rejected/soft-failed
-    state on a restore. Bodies go first so a failure leaves the previous
-    locators resolvable and a retry safe.
+    The target format stores disposition inline in the event record. Preserve
+    outlier/rejected status from SQL and soft-fail status from the old record;
+    writing only the old body bytes would silently clear those flags. Bodies go
+    first so a failure leaves previous locators resolvable and a retry safe.
     """
     batch = list(rows)
     if not batch:
         return 0
     statuses = sql_event_statuses(sql, sql_name, (event_id for _, event_id, _ in batch))
-    engine.event_json_body_put(
-        [(room_id, event_id, record) for room_id, event_id, record in batch]
-    )
-    engine.event_locator_put(
-        [
+    records = []
+    for room_id, event_id, record in batch:
+        outlier, rejected = statuses[event_id]
+        records.append(
             (
                 room_id,
                 event_id,
-                statuses[event_id][0],
-                statuses[event_id][1],
-                soft_failed_for_record(record),
+                target_event_record(
+                    event_id,
+                    record,
+                    outlier=outlier,
+                    rejected=rejected,
+                    soft_failed=soft_failed_for_record(record),
+                ),
             )
-            for room_id, event_id, record in batch
-        ]
-    )
+        )
+
+    engine.event_json_body_put(records)
+    engine.event_locator_put([(room_id, event_id) for room_id, event_id, _ in batch])
     return len(batch)
 
 

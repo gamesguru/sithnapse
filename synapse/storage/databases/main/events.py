@@ -3220,7 +3220,7 @@ class PersistEventsStore:
                 # the persist pays a single fsync instead of one per stage.
                 sync=False,
                 transaction=mtxdb_txn,
-                locator_statuses={
+                statuses={
                     event.event_id: (
                         event.internal_metadata.is_outlier(),
                         bool(context.rejected),

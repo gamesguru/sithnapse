@@ -18,7 +18,6 @@ use mtxdb::{
 use mtxdb::{Database, DatabaseTransaction};
 use once_cell::sync::OnceCell;
 use pyo3::{create_exception, exceptions::PyException, prelude::*, PyTypeInfo};
-use sha2::{Digest, Sha256};
 
 use super::embedded_timeline;
 
@@ -28,6 +27,11 @@ create_exception!(
     PyException,
     "An mtxdb transaction read a collection version that changed before commit"
 );
+
+/// First 16 bytes of BLAKE3 over a domain-separated storage key.
+fn blake3_node_id(input: &[u8]) -> NodeId {
+    mtxdb::event_record_id(input)
+}
 
 fn parse_pool_tag(pool_tag: u8) -> PyResult<ShardType> {
     match pool_tag {
@@ -497,10 +501,7 @@ fn root_node_id(state_group: i64) -> [u8; 16] {
     let mut buf = Vec::with_capacity(b"hamt:root:".len() + 8);
     buf.extend_from_slice(b"hamt:root:");
     buf.extend_from_slice(&state_group.to_be_bytes());
-    let hash = Sha256::digest(&buf);
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    blake3_node_id(&buf)
 }
 
 /// Semantic root index key, addressing the room's canonical LtHash-derived state
@@ -509,20 +510,14 @@ fn state_group_root_node_id(state_group_id: &[u8; 32]) -> [u8; 16] {
     let mut buf = Vec::with_capacity(b"hamt:root-id:v1:".len() + 32);
     buf.extend_from_slice(b"hamt:root-id:v1:");
     buf.extend_from_slice(state_group_id);
-    let hash = Sha256::digest(&buf);
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    blake3_node_id(&buf)
 }
 
 fn state_group_refcount_node_id(state_group_id: &[u8; 32]) -> [u8; 16] {
     let mut buf = Vec::with_capacity(b"hamt:root-refcount:v1:".len() + 32);
     buf.extend_from_slice(b"hamt:root-refcount:v1:");
     buf.extend_from_slice(state_group_id);
-    let hash = Sha256::digest(&buf);
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    blake3_node_id(&buf)
 }
 
 /// Decode the canonical LtHash digest from an encoded `MTHR\x01` root.
@@ -1996,40 +1991,28 @@ pub(crate) fn auth_chain_closure_room_id(room_id: &str) -> [u8; 16] {
 /// mapping, and edge-list key spaces from colliding within one room's
 /// collection (all four share the same 16-byte `NodeId` space there).
 fn short_id_counter_node_id() -> NodeId {
-    let hash = Sha256::digest(b"authchain:counter");
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    blake3_node_id(b"authchain:counter")
 }
 
 fn short_id_forward_node_id(event_id: &str) -> NodeId {
-    let mut hasher = Sha256::new();
-    hasher.update(b"authchain:fwd:");
-    hasher.update(event_id.as_bytes());
-    let hash = hasher.finalize();
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    let mut buf = Vec::with_capacity(b"authchain:fwd:".len() + event_id.len());
+    buf.extend_from_slice(b"authchain:fwd:");
+    buf.extend_from_slice(event_id.as_bytes());
+    blake3_node_id(&buf)
 }
 
 fn short_id_reverse_node_id(short_id: u32) -> NodeId {
-    let mut hasher = Sha256::new();
-    hasher.update(b"authchain:rev:");
-    hasher.update(short_id.to_be_bytes());
-    let hash = hasher.finalize();
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    let mut buf = Vec::with_capacity(b"authchain:rev:".len() + 4);
+    buf.extend_from_slice(b"authchain:rev:");
+    buf.extend_from_slice(&short_id.to_be_bytes());
+    blake3_node_id(&buf)
 }
 
 fn auth_chain_edge_node_id(short_id: u32) -> NodeId {
-    let mut hasher = Sha256::new();
-    hasher.update(b"authchain:edges:");
-    hasher.update(short_id.to_be_bytes());
-    let hash = hasher.finalize();
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    let mut buf = Vec::with_capacity(b"authchain:edges:".len() + 4);
+    buf.extend_from_slice(b"authchain:edges:");
+    buf.extend_from_slice(&short_id.to_be_bytes());
+    blake3_node_id(&buf)
 }
 
 /// Inbound direction of the same graph `auth_chain_edge_node_id` stores
@@ -2040,13 +2023,10 @@ fn auth_chain_edge_node_id(short_id: u32) -> NodeId {
 /// bitmaps alone can't answer "what's reachable *from* this event",
 /// only "what's reachable *to* it."
 fn auth_chain_child_node_id(short_id: u32) -> NodeId {
-    let mut hasher = Sha256::new();
-    hasher.update(b"authchain:children:");
-    hasher.update(short_id.to_be_bytes());
-    let hash = hasher.finalize();
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    let mut buf = Vec::with_capacity(b"authchain:children:".len() + 4);
+    buf.extend_from_slice(b"authchain:children:");
+    buf.extend_from_slice(&short_id.to_be_bytes());
+    blake3_node_id(&buf)
 }
 
 /// Short ids are `u32`, per room (see plan §1) -- chosen so the Python-side
@@ -3112,10 +3092,64 @@ pub(crate) fn state_group_aux_collection_id() -> [u8; 16] {
 }
 
 fn kv_node_id(key: &[u8]) -> [u8; 16] {
-    let hash = Sha256::digest(key);
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    blake3_node_id(key)
+}
+
+/// The store-level format marker, stored last by the offline BLAKE3
+/// migration in the State-pool flat-KV collection.
+const FORMAT_MARKER_KEY: &[u8] = b"mtxdb:format";
+const FORMAT_MARKER_VALUE: &[u8] = b"blake3-event-record-v1";
+
+/// Read the embedded store's format marker, or `None` when absent.
+#[pyfunction]
+pub fn format_marker_get() -> PyResult<Option<Vec<u8>>> {
+    let engine = state_db()?;
+    let node = kv_node_id(FORMAT_MARKER_KEY);
+    let collection = kv_room_id();
+    let mut found = engine
+        .get_read_committed(&collection, &[node])
+        .map_err(map_read_storage_error)?;
+    if opened_read_only()
+        && found
+            .first()
+            .is_some_and(|record| record.as_ref().is_none_or(|data| data.bytes.is_empty()))
+    {
+        engine.refresh_collection(&collection).map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "mtxdb refresh format marker error: {e}"
+            ))
+        })?;
+        found = engine
+            .get_read_committed(&collection, &[node])
+            .map_err(map_read_storage_error)?;
+    }
+    Ok(found
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|data| !data.bytes.is_empty())
+        .map(|data| data.bytes.to_vec()))
+}
+
+/// Write the target format marker into a fresh or empty embedded store.
+#[pyfunction]
+pub fn format_marker_put() -> PyResult<()> {
+    assert_writable()?;
+    let engine = state_db()?;
+    let collection = kv_room_id();
+    let node = kv_node_id(FORMAT_MARKER_KEY);
+    engine
+        .put_many(
+            &collection,
+            &[(
+                node,
+                NodeData::new(bytes::Bytes::from_static(FORMAT_MARKER_VALUE)),
+            )],
+        )
+        .map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb format marker put error: {e}"))
+        })?;
+    sync_one("state", &engine)
 }
 
 /// Fetch flat-KV records, routing each key to its shard type internally.
@@ -3247,83 +3281,163 @@ const EVENT_LOCATOR_BUCKETS: u32 = 256;
 
 /// One `event_json_get` result row: `(event_id, record)`. `record` is the
 /// opaque per-event value the Python side packs (`format_version +
-/// metadata_len + internal_metadata + json`); `None` on a miss.
+/// metadata_len + metadata TLV + json body`); `None` on a miss.
 type EventJsonGetRow = (String, Option<Vec<u8>>);
 /// `(room_id, event_id, outlier, rejected, soft_failed)`.
-type EventStatusRow = (String, String, bool, bool, bool);
 type EventStatusPatch = (String, NodeId, u8, u8);
 
-fn event_status_flags(outlier: bool, rejected: bool, soft_failed: bool) -> u8 {
-    (u8::from(outlier) * EVENT_STATUS_OUTLIER)
-        | (u8::from(rejected) * EVENT_STATUS_REJECTED)
-        | (u8::from(soft_failed) * EVENT_STATUS_SOFT_FAILED)
-}
 type EventStatusValue = (bool, bool, bool);
 
-const EVENT_LOCATOR_VERSION: u8 = 1;
+const EVENT_RECORD_METADATA_VERSION: u8 = 1;
+const EVENT_META_REJECTION: u8 = 0x01;
+const EVENT_META_SOFT_FAIL: u8 = 0x02;
+const EVENT_META_OUTLIER: u8 = 0x04;
+
 const EVENT_STATUS_OUTLIER: u8 = 1;
 const EVENT_STATUS_REJECTED: u8 = 1 << 1;
 const EVENT_STATUS_SOFT_FAILED: u8 = 1 << 2;
 const EVENT_STATUS_FLAGS: u8 =
     EVENT_STATUS_OUTLIER | EVENT_STATUS_REJECTED | EVENT_STATUS_SOFT_FAILED;
 
-/// EventDag locator v1: version, flags, 16-byte room collection, u16 event-id
-/// length, event-id bytes. Including the complete id detects 128-bit key
-/// collisions. State-pool locators intentionally keep their legacy room-only
-/// encoding.
-fn encode_event_locator(
-    event_id: &str,
-    room_collection: &[u8; 16],
-    flags: u8,
+struct ParsedEventRecord<'a> {
+    format_version: i32,
+    entries: Vec<(u8, Vec<u8>)>,
+    body: &'a [u8],
+}
+
+fn parse_event_record(value: &[u8]) -> PyResult<ParsedEventRecord<'_>> {
+    let invalid = |message: &str| {
+        pyo3::exceptions::PyRuntimeError::new_err(format!("invalid event record: {message}"))
+    };
+    if value.len() < 8 {
+        return Err(invalid("truncated header"));
+    }
+    let format_version = i32::from_be_bytes(value[0..4].try_into().unwrap());
+    let metadata_len = u32::from_be_bytes(value[4..8].try_into().unwrap()) as usize;
+    let metadata_end = 8usize
+        .checked_add(metadata_len)
+        .ok_or_else(|| invalid("metadata length overflow"))?;
+    if metadata_end > value.len() {
+        return Err(invalid("truncated metadata block"));
+    }
+    let metadata = &value[8..metadata_end];
+    if metadata.first() != Some(&EVENT_RECORD_METADATA_VERSION) {
+        return Err(invalid("unsupported metadata version"));
+    }
+    let mut entries = Vec::new();
+    let mut offset = 1usize;
+    while offset < metadata.len() {
+        if offset + 5 > metadata.len() {
+            return Err(invalid("truncated metadata entry header"));
+        }
+        let tag = metadata[offset];
+        let len = u32::from_be_bytes(metadata[offset + 1..offset + 5].try_into().unwrap()) as usize;
+        offset += 5;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| invalid("metadata entry length overflow"))?;
+        if end > metadata.len() {
+            return Err(invalid("truncated metadata entry value"));
+        }
+        entries.push((tag, metadata[offset..end].to_vec()));
+        offset = end;
+    }
+    Ok(ParsedEventRecord {
+        format_version,
+        entries,
+        body: &value[metadata_end..],
+    })
+}
+
+fn encode_event_record(
+    format_version: i32,
+    mut entries: Vec<(u8, Vec<u8>)>,
+    body: &[u8],
 ) -> PyResult<Vec<u8>> {
-    if flags & !EVENT_STATUS_FLAGS != 0 {
+    entries.sort_by_key(|(tag, _)| *tag);
+    let mut metadata = Vec::new();
+    metadata.push(EVENT_RECORD_METADATA_VERSION);
+    for (tag, value) in entries {
+        let len = u32::try_from(value.len()).map_err(|_| {
+            pyo3::exceptions::PyRuntimeError::new_err("event metadata entry is too large")
+        })?;
+        metadata.push(tag);
+        metadata.extend_from_slice(&len.to_be_bytes());
+        metadata.extend_from_slice(&value);
+    }
+    let metadata_len = u32::try_from(metadata.len()).map_err(|_| {
+        pyo3::exceptions::PyRuntimeError::new_err("event metadata block is too large")
+    })?;
+    let mut out = Vec::with_capacity(8 + metadata.len() + body.len());
+    out.extend_from_slice(&format_version.to_be_bytes());
+    out.extend_from_slice(&metadata_len.to_be_bytes());
+    out.extend_from_slice(&metadata);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn event_record_status(entries: &[(u8, Vec<u8>)]) -> (bool, bool, bool) {
+    // Outlier is a presence tag with an empty value; rejection/soft-fail carry
+    // a one-byte code. Presence of any of them means the flag is set.
+    let has = |tag| entries.iter().any(|(t, _)| *t == tag);
+    (
+        has(EVENT_META_OUTLIER),
+        has(EVENT_META_REJECTION),
+        has(EVENT_META_SOFT_FAIL),
+    )
+}
+
+fn patch_event_record_status(
+    entries: &mut Vec<(u8, Vec<u8>)>,
+    mask: u8,
+    values: u8,
+) -> PyResult<()> {
+    if mask & !EVENT_STATUS_FLAGS != 0 || values & !mask != 0 {
         return Err(pyo3::exceptions::PyValueError::new_err(
-            "event locator contains unknown status flags",
+            "invalid event status patch",
         ));
     }
-    let id = event_id.as_bytes();
-    let len = u16::try_from(id.len())
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err("event id is too long for locator"))?;
-    let mut value = Vec::with_capacity(20 + id.len());
-    value.push(EVENT_LOCATOR_VERSION);
-    value.push(flags);
-    value.extend_from_slice(room_collection);
-    value.extend_from_slice(&len.to_le_bytes());
-    value.extend_from_slice(id);
-    Ok(value)
+    for (bit, tag) in [
+        (EVENT_STATUS_OUTLIER, EVENT_META_OUTLIER),
+        (EVENT_STATUS_REJECTED, EVENT_META_REJECTION),
+        (EVENT_STATUS_SOFT_FAILED, EVENT_META_SOFT_FAIL),
+    ] {
+        if mask & bit == 0 {
+            continue;
+        }
+        entries.retain(|(existing_tag, _)| *existing_tag != tag);
+        if values & bit != 0 {
+            let value = if tag == EVENT_META_OUTLIER {
+                Vec::new()
+            } else {
+                vec![1]
+            };
+            entries.push((tag, value));
+        }
+    }
+    Ok(())
 }
 
-fn decode_event_locator(value: &[u8], expected_event_id: &str) -> PyResult<([u8; 16], u8)> {
-    if value.len() < 20 || value[0] != EVENT_LOCATOR_VERSION {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "invalid or legacy EventDag event locator for {expected_event_id}; recreate the embedded store"
-        )));
-    }
-    let flags = value[1];
-    if flags & !EVENT_STATUS_FLAGS != 0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "unknown status flags in EventDag locator for {expected_event_id}"
-        )));
-    }
-    let room: [u8; 16] = value[2..18].try_into().expect("fixed locator room width");
-    let id_len = u16::from_le_bytes([value[18], value[19]]) as usize;
-    if value.len() != 20 + id_len || &value[20..] != expected_event_id.as_bytes() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "EventDag locator id/length mismatch for {expected_event_id}"
-        )));
-    }
-    Ok((room, flags))
+/// One locator value is only the 16-byte room EventDag collection id. The
+/// duplicate EventDag locator (version + status flags + event id) is gone;
+/// status and event identity live in the event record.
+fn encode_event_locator(room_collection: &[u8; 16]) -> Vec<u8> {
+    room_collection.to_vec()
 }
 
-/// Resolve each event id's room from its **EventDag** locator, when one has
-/// been published. Unlike the State-pool locator, this one is only written
-/// with the event's body, so it is authoritative rather than a reference's
-/// guess about where a not-yet-seen event belongs.
-pub(crate) fn event_body_rooms(event_ids: &[String]) -> PyResult<Vec<Option<[u8; 16]>>> {
-    if event_ids.is_empty() {
-        return Ok(Vec::new());
+fn decode_event_locator(value: &[u8], expected_event_id: &str) -> PyResult<[u8; 16]> {
+    if value.len() != 16 {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "invalid or legacy event locator for {expected_event_id}; recreate the embedded store"
+        )));
     }
-    let engine = event_dag_db()?;
+    Ok(value.try_into().expect("fixed event locator width"))
+}
+
+fn resolve_state_events_rooms(
+    engine: &PackfileStorage,
+    event_ids: &[String],
+) -> PyResult<Vec<Option<[u8; 16]>>> {
     let node_ids: Vec<NodeId> = event_ids.iter().map(|id| event_node_id(id)).collect();
     let mut by_collection: HashMap<[u8; 16], Vec<(usize, NodeId)>> = HashMap::new();
     for (position, node_id) in node_ids.iter().enumerate() {
@@ -3335,35 +3449,74 @@ pub(crate) fn event_body_rooms(event_ids: &[String]) -> PyResult<Vec<Option<[u8;
     let mut rooms: Vec<Option<[u8; 16]>> = vec![None; event_ids.len()];
     for (collection, entries) in by_collection {
         let only_ids: Vec<NodeId> = entries.iter().map(|(_, id)| *id).collect();
-        let found = engine
+        let mut found = engine
             .get_read_committed(&collection, &only_ids)
             .map_err(map_read_storage_error)?;
-        for ((position, _), value) in entries.into_iter().zip(found) {
-            let Some(data) = value.filter(|data| !data.bytes.is_empty()) else {
+        if opened_read_only()
+            && found
+                .iter()
+                .any(|record| record.as_ref().is_none_or(|data| data.bytes.is_empty()))
+        {
+            engine.refresh_collection(&collection).map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "mtxdb refresh event locator error: {e}"
+                ))
+            })?;
+            found = engine
+                .get_read_committed(&collection, &only_ids)
+                .map_err(map_read_storage_error)?;
+        }
+        for ((position, _), record) in entries.into_iter().zip(found) {
+            let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
                 continue;
             };
-            let (room, _flags) = decode_event_locator(&data.bytes, &event_ids[position])?;
-            rooms[position] = Some(room);
+            rooms[position] = Some(decode_event_locator(&data.bytes, &event_ids[position])?);
         }
     }
     Ok(rooms)
 }
 
-/// 128-bit identity for an event inside the mirror, derived exactly the way
-/// every other `NodeId` in this adapter is (first 16 bytes of SHA-256 over a
-/// domain-separated key -- see `kv_node_id`/`chain_node_id`/`root_node_id`).
-/// No u64 truncation of the event id anywhere; the id is hashed in full.
+/// Resolve each event id's room from the State-pool locator, but only when
+/// the event body record actually exists in that room's EventDag collection.
+pub(crate) fn event_body_rooms(event_ids: &[String]) -> PyResult<Vec<Option<[u8; 16]>>> {
+    if event_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let state_engine = state_db()?;
+    let rooms = resolve_state_events_rooms(&state_engine, event_ids)?;
+    let dag_engine = event_dag_db()?;
+    let mut by_collection: HashMap<[u8; 16], Vec<(usize, NodeId)>> = HashMap::new();
+    for (position, room) in rooms.iter().enumerate() {
+        if let Some(collection) = room {
+            by_collection
+                .entry(*collection)
+                .or_default()
+                .push((position, event_node_id(&event_ids[position])));
+        }
+    }
+    let mut existing_rooms: Vec<Option<[u8; 16]>> = vec![None; event_ids.len()];
+    for (collection, entries) in by_collection {
+        let nodes: Vec<NodeId> = entries.iter().map(|(_, node)| *node).collect();
+        let found = dag_engine
+            .get_read_committed(&collection, &nodes)
+            .map_err(map_read_storage_error)?;
+        for ((position, _), record) in entries.into_iter().zip(found) {
+            if record.is_some_and(|data| !data.bytes.is_empty()) {
+                existing_rooms[position] = Some(collection);
+            }
+        }
+    }
+    Ok(existing_rooms)
+}
+
+/// 128-bit identity for an event inside the mirror: the first 16 bytes of
+/// BLAKE3 over the complete event id, with no prefix or namespace salt. This
+/// matches mtxdb's `event_record_id` and every other storage `NodeId` here
+/// (see `kv_node_id`, `root_node_id`, and the auth-chain helpers).
 ///
-/// Unsalted: the key is `event:<event_id>`. Event ids are globally unique, so
-/// nothing needs to separate one homeserver's ids from another's.
+/// No u64 truncation of the event id anywhere; the id is hashed in full.
 pub(crate) fn event_node_id(event_id: &str) -> NodeId {
-    let mut hasher = Sha256::new();
-    hasher.update(b"event:");
-    hasher.update(event_id.as_bytes());
-    let hash = hasher.finalize();
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&hash[..16]);
-    id
+    blake3_node_id(event_id.as_bytes())
 }
 
 /// Deterministic locator collection for `node_id`: one of
@@ -3400,7 +3553,7 @@ pub(crate) fn flat_kv_metadata() -> CollectionMetadata {
         collection_canonical_id: b"sys:flat-kv".to_vec(),
         record_id_rule: RecordIdentityRule {
             policy: FrameIdPolicy::ExternalCanonicalIdToCrosscheck,
-            digest_algorithm: DigestAlgorithm::Sha256,
+            digest_algorithm: DigestAlgorithm::Blake3,
         },
         payload: PayloadPolicy::Source,
         extension: None,
@@ -3417,7 +3570,7 @@ pub(crate) fn state_group_aux_metadata() -> CollectionMetadata {
         collection_canonical_id: b"sys:matrix-state-groups".to_vec(),
         record_id_rule: RecordIdentityRule {
             policy: FrameIdPolicy::ExternalCanonicalIdToCrosscheck,
-            digest_algorithm: DigestAlgorithm::Sha256,
+            digest_algorithm: DigestAlgorithm::Blake3,
         },
         payload: PayloadPolicy::Source,
         extension: None,
@@ -3434,7 +3587,7 @@ pub(crate) fn event_locator_metadata(bucket: u32) -> CollectionMetadata {
         collection_canonical_id: format!("sys:event-locator:{bucket}").into_bytes(),
         record_id_rule: RecordIdentityRule {
             policy: FrameIdPolicy::ExternalCanonicalIdToCrosscheck,
-            digest_algorithm: DigestAlgorithm::Sha256,
+            digest_algorithm: DigestAlgorithm::Blake3,
         },
         payload: PayloadPolicy::Source,
         extension: None,
@@ -3451,7 +3604,7 @@ pub(crate) fn event_dag_metadata(room_id: &str) -> CollectionMetadata {
         collection_canonical_id: room_id.as_bytes().to_vec(),
         record_id_rule: RecordIdentityRule {
             policy: FrameIdPolicy::ExternalCanonicalIdToCrosscheck,
-            digest_algorithm: DigestAlgorithm::Sha256,
+            digest_algorithm: DigestAlgorithm::Blake3,
         },
         payload: PayloadPolicy::Source,
         extension: None,
@@ -3468,7 +3621,7 @@ pub(crate) fn auth_chain_metadata(room_id: &str) -> CollectionMetadata {
         collection_canonical_id: room_id.as_bytes().to_vec(),
         record_id_rule: RecordIdentityRule {
             policy: FrameIdPolicy::ExternalCanonicalIdToCrosscheck,
-            digest_algorithm: DigestAlgorithm::Sha256,
+            digest_algorithm: DigestAlgorithm::Blake3,
         },
         payload: PayloadPolicy::Source,
         extension: None,
@@ -3485,7 +3638,7 @@ pub(crate) fn prev_edges_metadata(room_id: &str) -> CollectionMetadata {
         collection_canonical_id: room_id.as_bytes().to_vec(),
         record_id_rule: RecordIdentityRule {
             policy: FrameIdPolicy::ExternalCanonicalIdToCrosscheck,
-            digest_algorithm: DigestAlgorithm::Sha256,
+            digest_algorithm: DigestAlgorithm::Blake3,
         },
         payload: PayloadPolicy::Source,
         extension: None,
@@ -3502,7 +3655,7 @@ pub(crate) fn state_hamt_metadata(room_id: &str) -> CollectionMetadata {
         collection_canonical_id: room_id.as_bytes().to_vec(),
         record_id_rule: RecordIdentityRule {
             policy: FrameIdPolicy::ExternalCanonicalIdToCrosscheck,
-            digest_algorithm: DigestAlgorithm::Sha256,
+            digest_algorithm: DigestAlgorithm::Blake3,
         },
         payload: PayloadPolicy::Source,
         extension: None,
@@ -3546,60 +3699,39 @@ fn event_json_body_puts(rows: Vec<(String, String, Vec<u8>)>) -> EventJsonPuts {
     dag_puts.into_iter().collect()
 }
 
-fn event_locator_puts(rows: Vec<(String, String, u8)>) -> PyResult<EventJsonPuts> {
+fn event_locator_puts(rows: Vec<(String, String)>) -> HashMap<[u8; 16], Vec<(NodeId, NodeData)>> {
     let mut puts: HashMap<[u8; 16], Vec<(NodeId, NodeData)>> = HashMap::new();
-    for (room_id, event_id, flags) in rows {
+    for (room_id, event_id) in rows {
         let identity = event_node_id(&event_id);
         let room_collection = event_dag_room_id(&room_id);
-        let value = encode_event_locator(&event_id, &room_collection, flags)?;
+        let value = encode_event_locator(&room_collection);
         puts.entry(event_locator_collection_id(&identity))
             .or_default()
             .push((identity, NodeData::new(bytes::Bytes::from(value))));
     }
-    Ok(puts.into_iter().collect())
+    puts
 }
 
-/// Put event_json records into the room-aware mirror: a locator entry
-/// (`event_locator_collection_id` bucket -> room EventDag collection id) and
-/// one record per event in the room's own EventDag collection
+/// Put event_json records into the room-aware mirror: a room-only State-pool
+/// locator (`event_locator_collection_id` bucket -> room EventDag collection
+/// id) and one binary record per event in the room's own EventDag collection
 /// (`event_node_id`).
 ///
-/// `rows` are `(room_id, event_id, record)`. `record` is the opaque per-event
-/// value packed on the Python side (`_encode_event_json_record`:
-/// `format_version(i32 BE, -1 = NULL) + metadata_len(u32 BE) +
-/// internal_metadata + json`) and preserved byte-for-byte.
-///
-/// Bodies are written with `put_many`, which replaces an existing value, so
-/// censoring, expiry and re-signing can update a body in place.
-///
-/// Locators are **create-only**: an existing locator (and therefore its room
-/// and status flags) is preserved byte-for-byte, and a differing room is
-/// rejected. Rewriting an existing locator here would let a body-only caller
-/// clear a verdict, or resurrect a locator a purge had just deleted. Status
-/// changes go through `event_status_patch`/`event_locator_put` instead.
-///
-/// Room bodies are persisted BEFORE their locators are published: a reader
-/// that races between the two sees a miss and falls back to SQL, never a
-/// locator pointing at a not-yet-written body.
-///
-/// Like the old `batch_put` path, writes are deliberately not fsynced by
-/// default -- the Python caller decides via `maybe_sync`, and a lost unflushed
-/// write only costs a slower SQL-fallback read, never silent data loss.
-/// Generic KV (`batch_put`) remains for flat data and no longer carries
-/// event_json.
+/// `rows` are `(room_id, event_id, record)`. The record is the opaque event
+/// record encoded by the Python side (metadata TLV carrying status/event-id
+/// and application metadata, then JSON body).
 #[pyfunction]
 pub fn event_json_put(py: Python<'_>, rows: Vec<(String, String, Vec<u8>)>) -> PyResult<()> {
     assert_writable()?;
     validate_event_json_rows(&rows)?;
     py.detach(|| {
-        let engine = event_dag_db()?;
+        let state_engine = state_db()?;
+        let dag_engine = event_dag_db()?;
         let _guard = EVENT_LOCATOR_WRITE_LOCK.lock().map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err("event locator lock poisoned")
         })?;
-        // Read the locators this batch would create before writing anything.
-        // The read and the write share EVENT_LOCATOR_WRITE_LOCK, so a local
-        // RMW cannot interleave; a purge from another process is not covered,
-        // but this entry point is the offline/repair path, not live persist.
+        // Read the room-only locators before writing anything. Existing
+        // locators are create-only here; a differing room is rejected.
         let mut wanted: HashMap<[u8; 16], Vec<(usize, NodeId)>> = HashMap::new();
         for (position, (_, event_id, _)) in rows.iter().enumerate() {
             let node = event_node_id(event_id);
@@ -3611,17 +3743,17 @@ pub fn event_json_put(py: Python<'_>, rows: Vec<(String, String, Vec<u8>)>) -> P
         let mut exists = vec![false; rows.len()];
         for (collection, entries) in &wanted {
             let nodes: Vec<NodeId> = entries.iter().map(|(_, node)| *node).collect();
-            let found = engine
+            let found = state_engine
                 .get_read_committed(collection, &nodes)
                 .map_err(map_read_storage_error)?;
             for ((position, _), record) in entries.iter().zip(found) {
                 let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
                     continue;
                 };
-                let (room, _flags) = decode_event_locator(&data.bytes, &rows[*position].1)?;
+                let room = decode_event_locator(&data.bytes, &rows[*position].1)?;
                 if room != event_dag_room_id(&rows[*position].0) {
                     return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "EventDag locator for {} already belongs to a different room",
+                        "event locator for {} already belongs to a different room",
                         rows[*position].1
                     )));
                 }
@@ -3629,18 +3761,18 @@ pub fn event_json_put(py: Python<'_>, rows: Vec<(String, String, Vec<u8>)>) -> P
             }
         }
         for (collection, pairs) in event_json_body_puts(rows.clone()) {
-            engine.put_many(&collection, &pairs).map_err(|e| {
+            dag_engine.put_many(&collection, &pairs).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb put error: {e}"))
             })?;
         }
-        let missing: Vec<(String, String, u8)> = rows
+        let missing: Vec<(String, String)> = rows
             .into_iter()
             .enumerate()
             .filter(|(position, _)| !exists[*position])
-            .map(|(_, (room, event, _))| (room, event, 0))
+            .map(|(_, (room, event, _))| (room, event))
             .collect();
-        for (collection, pairs) in event_locator_puts(missing)? {
-            engine.put_many(&collection, &pairs).map_err(|e| {
+        for (collection, pairs) in event_locator_puts(missing) {
+            state_engine.put_many(&collection, &pairs).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb locator put error: {e}"))
             })?;
         }
@@ -3648,8 +3780,8 @@ pub fn event_json_put(py: Python<'_>, rows: Vec<(String, String, Vec<u8>)>) -> P
     })
 }
 
-/// Replace event bodies without touching their EventDag locators or status.
-/// Used by censor/expiry/re-sign paths and outlier body refreshes.
+/// Replace event bodies (the complete binary record including its inline
+/// status/application metadata) without touching the room-only locator.
 #[pyfunction]
 pub fn event_json_body_put(py: Python<'_>, rows: Vec<(String, String, Vec<u8>)>) -> PyResult<()> {
     assert_writable()?;
@@ -3665,9 +3797,8 @@ pub fn event_json_body_put(py: Python<'_>, rows: Vec<(String, String, Vec<u8>)>)
     })
 }
 
-/// Read event bodies directly by `(room_id, event_id)`, without consulting
-/// the EventDag locator. The offline status migration uses this because a
-/// pre-status store has 16-byte locators that the normal reader rejects.
+/// Read event records directly by `(room_id, event_id)`, without consulting
+/// the locator. Used by offline migrations and tests.
 #[pyfunction]
 pub fn event_json_body_get(
     py: Python<'_>,
@@ -3698,25 +3829,17 @@ pub fn event_json_body_get(
     })
 }
 
-/// Write complete, authoritative EventDag locator headers on initial
-/// persistence. State-pool locators are separate and remain room-only.
+/// Publish room-only State-pool locators. Status is part of the event record,
+/// not the locator.
 #[pyfunction]
-pub fn event_locator_put(py: Python<'_>, rows: Vec<EventStatusRow>) -> PyResult<()> {
+pub fn event_locator_put(py: Python<'_>, rows: Vec<(String, String)>) -> PyResult<()> {
     assert_writable()?;
     py.detach(|| {
-        let engine = event_dag_db()?;
+        let engine = state_db()?;
         let _guard = EVENT_LOCATOR_WRITE_LOCK.lock().map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err("event locator lock poisoned")
         })?;
-        let puts = event_locator_puts(
-            rows.into_iter()
-                .map(|(room, event, outlier, rejected, soft_failed)| {
-                    let flags = event_status_flags(outlier, rejected, soft_failed);
-                    (room, event, flags)
-                })
-                .collect(),
-        )?;
-        for (collection, pairs) in puts {
+        for (collection, pairs) in event_locator_puts(rows) {
             engine.put_many(&collection, &pairs).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("event locator put error: {e}"))
             })?;
@@ -3725,59 +3848,57 @@ pub fn event_locator_put(py: Python<'_>, rows: Vec<EventStatusRow>) -> PyResult<
     })
 }
 
-/// Return event status from EventDag locator headers. Missing locators return
-/// `None`; legacy or malformed values are errors so status cannot silently
-/// default to accepted.
+/// Return event status from inline record metadata. Missing locators or
+/// records return `None`; malformed metadata is an error.
 #[pyfunction]
 pub fn event_status_get(
     py: Python<'_>,
     event_ids: Vec<String>,
 ) -> PyResult<Vec<(String, Option<EventStatusValue>)>> {
     py.detach(|| {
-        let engine = event_dag_db()?;
-        let nodes: Vec<NodeId> = event_ids.iter().map(|id| event_node_id(id)).collect();
-        let mut by_collection: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
-        for (position, node) in nodes.iter().enumerate() {
-            by_collection
-                .entry(event_locator_collection_id(node))
-                .or_default()
-                .push(position);
+        let state_engine = state_db()?;
+        let dag_engine = event_dag_db()?;
+        let rooms = resolve_state_events_rooms(&state_engine, &event_ids)?;
+        let mut by_collection: HashMap<[u8; 16], Vec<(usize, NodeId)>> = HashMap::new();
+        for (position, room) in rooms.iter().enumerate() {
+            if let Some(collection) = room {
+                by_collection
+                    .entry(*collection)
+                    .or_default()
+                    .push((position, event_node_id(&event_ids[position])));
+            }
         }
         let mut values = vec![None; event_ids.len()];
-        for (collection, positions) in by_collection {
-            let wanted: Vec<NodeId> = positions.iter().map(|&position| nodes[position]).collect();
-            let mut records = engine
-                .get_read_committed(&collection, &wanted)
+        for (collection, entries) in by_collection {
+            let nodes: Vec<NodeId> = entries.iter().map(|(_, node)| *node).collect();
+            let mut found = dag_engine
+                .get_read_committed(&collection, &nodes)
                 .map_err(map_read_storage_error)?;
-            if opened_read_only() && records.iter().any(Option::is_none) {
-                engine.refresh_collection(&collection).map_err(|e| {
+            if opened_read_only() && found.iter().any(Option::is_none) {
+                dag_engine.refresh_collection(&collection).map_err(|e| {
                     pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "mtxdb refresh event locator error: {e}"
+                        "mtxdb refresh event record error: {e}"
                     ))
                 })?;
-                records = engine
-                    .get_read_committed(&collection, &wanted)
+                found = dag_engine
+                    .get_read_committed(&collection, &nodes)
                     .map_err(map_read_storage_error)?;
             }
-            for (position, record) in positions.into_iter().zip(records) {
-                let Some(data) = record.filter(|record| !record.bytes.is_empty()) else {
+            for ((position, _), record) in entries.into_iter().zip(found) {
+                let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
                     continue;
                 };
-                let (_, flags) = decode_event_locator(&data.bytes, &event_ids[position])?;
-                values[position] = Some((
-                    flags & EVENT_STATUS_OUTLIER != 0,
-                    flags & EVENT_STATUS_REJECTED != 0,
-                    flags & EVENT_STATUS_SOFT_FAILED != 0,
-                ));
+                let parsed = parse_event_record(&data.bytes)?;
+                values[position] = Some(event_record_status(&parsed.entries));
             }
         }
         Ok(event_ids.into_iter().zip(values).collect())
     })
 }
 
-/// Patch status bits without disturbing room/id fields or other status bits.
-/// Shared-WAL mode uses record-version expectations; direct mode serializes
-/// the RMW under the single-writer process lock.
+/// Patch inline status tags in event records, preserving body and all other
+/// metadata tags. Shared-WAL mode uses record-version expectations; direct
+/// mode serializes the RMW under the single-writer process lock.
 #[pyfunction]
 pub fn event_status_patch(py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResult<()> {
     assert_writable()?;
@@ -3792,11 +3913,20 @@ pub fn event_status_patch(py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResu
         let _guard = EVENT_LOCATOR_WRITE_LOCK.lock().map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err("event locator lock poisoned")
         })?;
+        let event_ids: Vec<String> = rows
+            .iter()
+            .map(|(event_id, _, _)| event_id.clone())
+            .collect();
+        let state_engine = state_db()?;
+        let rooms = resolve_state_events_rooms(&state_engine, &event_ids)?;
         let mut grouped: HashMap<[u8; 16], Vec<EventStatusPatch>> = HashMap::new();
-        for (event_id, mask, values) in rows {
+        for ((event_id, mask, values), room) in rows.into_iter().zip(rooms) {
+            let Some(room) = room else {
+                continue;
+            };
             let node = event_node_id(&event_id);
             grouped
-                .entry(event_locator_collection_id(&node))
+                .entry(room)
                 .or_default()
                 .push((event_id, node, mask, values));
         }
@@ -3811,19 +3941,17 @@ pub fn event_status_patch(py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResu
                         .get_with_record_versions(ShardType::EventDag, &collection, &nodes)
                         .map_err(|e| map_transaction_error("read event status", e))?;
                     let mut writes = Vec::new();
-                    for (((event_id, node, mask, values), record), version) in
+                    for (((_event_id, node, mask, values), record), version) in
                         entries.iter().zip(records).zip(versions)
                     {
-                        // A locator can already be gone: a delete raced this
-                        // patch, or the row was never mirrored. There is no
-                        // record to carry status, so leave it absent instead of
-                        // failing a purge or sticky update.
                         let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
                             continue;
                         };
-                        let (room, old_flags) = decode_event_locator(&data.bytes, event_id)?;
-                        let new_flags = (old_flags & !mask) | values;
-                        let new_value = encode_event_locator(event_id, &room, new_flags)?;
+                        let parsed = parse_event_record(&data.bytes)?;
+                        let mut entries = parsed.entries;
+                        patch_event_record_status(&mut entries, *mask, *values)?;
+                        let new_record =
+                            encode_event_record(parsed.format_version, entries, parsed.body)?;
                         transaction
                             .expect_record_version(ShardType::EventDag, collection, *node, version)
                             .map_err(|e| map_transaction_io_error("expect event status", e))?;
@@ -3832,7 +3960,7 @@ pub fn event_status_patch(py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResu
                                 ShardType::EventDag,
                                 collection,
                                 *node,
-                                &NodeData::new(bytes::Bytes::from(new_value)),
+                                &NodeData::new(bytes::Bytes::from(new_record)),
                             )
                             .map_err(|e| map_transaction_io_error("stage event status", e))?;
                         writes.push(());
@@ -3870,21 +3998,15 @@ pub fn event_status_patch(py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResu
                 .get_read_committed(&collection, &nodes)
                 .map_err(map_read_storage_error)?;
             let mut writes = Vec::new();
-            for ((event_id, node, mask, values), record) in entries.iter().zip(records) {
-                // See the shared-WAL branch: an absent locator has no status to
-                // carry, so skip it instead of failing the caller.
+            for ((_event_id, node, mask, values), record) in entries.iter().zip(records) {
                 let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
                     continue;
                 };
-                let (room, old_flags) = decode_event_locator(&data.bytes, event_id)?;
-                writes.push((
-                    *node,
-                    NodeData::new(bytes::Bytes::from(encode_event_locator(
-                        event_id,
-                        &room,
-                        (old_flags & !mask) | values,
-                    )?)),
-                ));
+                let parsed = parse_event_record(&data.bytes)?;
+                let mut metadata = parsed.entries;
+                patch_event_record_status(&mut metadata, *mask, *values)?;
+                let new_record = encode_event_record(parsed.format_version, metadata, parsed.body)?;
+                writes.push((*node, NodeData::new(bytes::Bytes::from(new_record))));
             }
             if writes.is_empty() {
                 continue;
@@ -4115,26 +4237,30 @@ impl PyMtxdbTransaction {
         py.detach(|| {
             let locator_rows: Vec<_> = rows
                 .iter()
-                .map(|(room, event, _)| (room.clone(), event.clone(), 0))
+                .map(|(room, event, _)| (room.clone(), event.clone()))
                 .collect();
             let _guard = EVENT_LOCATOR_WRITE_LOCK.lock().map_err(|_| {
                 pyo3::exceptions::PyRuntimeError::new_err("event locator lock poisoned")
             })?;
-            for (collection, pairs) in event_json_body_puts(rows)
-                .into_iter()
-                .chain(event_locator_puts(locator_rows)?)
-            {
+            for (collection, pairs) in event_json_body_puts(rows) {
                 for (node, data) in pairs {
                     self.inner
                         .put(ShardType::EventDag, collection, node, &data)
-                        .map_err(|e| map_transaction_io_error("stage", e))?;
+                        .map_err(|e| map_transaction_io_error("stage event record", e))?;
+                }
+            }
+            for (collection, pairs) in event_locator_puts(locator_rows) {
+                for (node, data) in pairs {
+                    self.inner
+                        .put(ShardType::State, collection, node, &data)
+                        .map_err(|e| map_transaction_io_error("stage event locator", e))?;
                 }
             }
             Ok(())
         })
     }
 
-    /// Stage an event body replacement without rewriting its locator.
+    /// Stage an event record replacement without rewriting its locator.
     fn event_json_body_put(
         &self,
         py: Python<'_>,
@@ -4146,46 +4272,51 @@ impl PyMtxdbTransaction {
                 for (node, data) in pairs {
                     self.inner
                         .put(ShardType::EventDag, collection, node, &data)
-                        .map_err(|e| map_transaction_io_error("stage event body", e))?;
+                        .map_err(|e| map_transaction_io_error("stage event record", e))?;
                 }
             }
             Ok(())
         })
     }
 
-    /// Stage status-bearing EventDag locators with the event body transaction.
-    fn event_locator_put(&self, rows: Vec<EventStatusRow>) -> PyResult<()> {
-        let puts = event_locator_puts(
-            rows.into_iter()
-                .map(|(room, event, outlier, rejected, soft_failed)| {
-                    let flags = event_status_flags(outlier, rejected, soft_failed);
-                    (room, event, flags)
-                })
-                .collect(),
-        )?;
-        for (collection, pairs) in puts {
+    /// Stage room-only State-pool event locators with the event record
+    /// transaction.
+    fn event_locator_put(&self, rows: Vec<(String, String)>) -> PyResult<()> {
+        for (collection, pairs) in event_locator_puts(rows) {
             for (node, data) in pairs {
                 self.inner
-                    .put(ShardType::EventDag, collection, node, &data)
+                    .put(ShardType::State, collection, node, &data)
                     .map_err(|e| map_transaction_io_error("stage event locator", e))?;
             }
         }
         Ok(())
     }
 
-    /// Stage status bits after reading the locator under a record-version
-    /// expectation, preserving its room and event ID.
+    /// Stage status-bit patches after reading each event record under a
+    /// record-version expectation. Status lives inline in the event record;
+    /// other metadata and the body are preserved.
     fn event_status_patch(&self, rows: Vec<(String, u8, u8)>) -> PyResult<()> {
-        let mut grouped: HashMap<[u8; 16], Vec<EventStatusPatch>> = HashMap::new();
-        for (event_id, mask, values) in rows {
+        for (_, mask, values) in &rows {
             if mask & !EVENT_STATUS_FLAGS != 0 || values & !mask != 0 {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "invalid event status patch",
                 ));
             }
+        }
+        let event_ids: Vec<String> = rows
+            .iter()
+            .map(|(event_id, _, _)| event_id.clone())
+            .collect();
+        let state_engine = state_db()?;
+        let rooms = resolve_state_events_rooms(&state_engine, &event_ids)?;
+        let mut grouped: HashMap<[u8; 16], Vec<EventStatusPatch>> = HashMap::new();
+        for ((event_id, mask, values), room) in rows.into_iter().zip(rooms) {
+            let Some(room) = room else {
+                continue;
+            };
             let node = event_node_id(&event_id);
             grouped
-                .entry(event_locator_collection_id(&node))
+                .entry(room)
                 .or_default()
                 .push((event_id, node, mask, values));
         }
@@ -4195,21 +4326,19 @@ impl PyMtxdbTransaction {
                 .inner
                 .get_with_record_versions(ShardType::EventDag, &collection, &nodes)
                 .map_err(|e| map_transaction_error("read staged event status", e))?;
-            for (((event_id, node, mask, values), record), version) in
+            for (((_event_id, node, mask, values), record), version) in
                 entries.iter().zip(records).zip(versions)
             {
-                let data = record
-                    .filter(|data| !data.bytes.is_empty())
-                    .ok_or_else(|| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "missing EventDag locator for status update: {event_id}"
-                        ))
-                    })?;
-                let (room, old_flags) = decode_event_locator(&data.bytes, event_id)?;
+                let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
+                    continue;
+                };
+                let parsed = parse_event_record(&data.bytes)?;
+                let mut metadata = parsed.entries;
+                patch_event_record_status(&mut metadata, *mask, *values)?;
+                let value = encode_event_record(parsed.format_version, metadata, parsed.body)?;
                 self.inner
                     .expect_record_version(ShardType::EventDag, collection, *node, version)
                     .map_err(|e| map_transaction_io_error("expect event status", e))?;
-                let value = encode_event_locator(event_id, &room, (old_flags & !mask) | values)?;
                 self.inner
                     .put(
                         ShardType::EventDag,
@@ -4363,66 +4492,19 @@ pub fn begin_transaction() -> PyResult<Option<PyMtxdbTransaction>> {
     }))
 }
 
-/// Read event_json records by event id: resolve each id's locator to
-/// its room EventDag collection, then read the event record
-/// from that room collection. Ids with no locator entry are simply a miss
-/// (the caller's SQL `event_json` fallback takes over). Records are opaque
-/// here: the Python side packs and unpacks the combined
-/// `format_version + metadata_len + internal_metadata + json` value. The old
-/// split body/metadata layout is not supported; this mirror predates any
-/// released version, so there was nothing to stay compatible with and the
-/// split layout was dropped rather than dual-read. Empty-byte values are
-/// treated as absent everywhere.
+/// Read event records by event id: resolve each id's room-only State-pool
+/// locator, then read the event record from that room's EventDag collection.
+/// Ids with no locator or no record are a miss (the caller's SQL `event_json`
+/// fallback takes over). Empty-byte values are treated as absent everywhere.
 ///
-/// Returns `(event_id, record)` in input order; ids the mirror has nowhere
-/// return `None` and the caller's SQL `event_json` fallback takes over.
+/// Returns `(event_id, record)` in input order.
 #[pyfunction]
 pub fn event_json_get(py: Python<'_>, event_ids: Vec<String>) -> PyResult<Vec<EventJsonGetRow>> {
     py.detach(|| {
+        let state_engine = state_db()?;
         let engine = event_dag_db()?;
+        let room_collections = resolve_state_events_rooms(&state_engine, &event_ids)?;
         let node_ids: Vec<NodeId> = event_ids.iter().map(|id| event_node_id(id)).collect();
-
-        // Phase 1 -- resolve room collections via the locator, grouped by
-        // bucket collection so each is fetched with a single get_many.
-        let mut locator_ids: HashMap<[u8; 16], Vec<(usize, NodeId)>> = HashMap::new();
-        for (position, node_id) in node_ids.iter().enumerate() {
-            locator_ids
-                .entry(event_locator_collection_id(node_id))
-                .or_default()
-                .push((position, *node_id));
-        }
-        let mut room_collections: Vec<Option<[u8; 16]>> = vec![None; event_ids.len()];
-        for (collection, ids) in locator_ids {
-            let node_ids_only: Vec<NodeId> = ids.iter().map(|(_, id)| *id).collect();
-            // Read-only workers hold an open-time index; refresh on a miss so
-            // locators for events the writer appended after this worker opened
-            // resolve instead of reporting the event absent.
-            let mut found = engine
-                .get_read_committed(&collection, &node_ids_only)
-                .map_err(map_read_storage_error)?;
-            if opened_read_only() && found.iter().any(|value| value.is_none()) {
-                engine.refresh_collection(&collection).map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "mtxdb refresh_collection error: {e}"
-                    ))
-                })?;
-                found = engine
-                    .get_read_committed(&collection, &node_ids_only)
-                    .map_err(map_read_storage_error)?;
-            }
-            for ((position, _), value) in ids.into_iter().zip(found) {
-                if let Some(data) = value {
-                    if !data.bytes.is_empty() {
-                        let (room, _) = decode_event_locator(&data.bytes, &event_ids[position])?;
-                        room_collections[position] = Some(room);
-                    }
-                }
-            }
-        }
-
-        // Phase 2 -- read the one record per event from the resolved room
-        // collections, grouped by collection; ids without a locator are
-        // simply a miss.
         let mut dag_ids: HashMap<[u8; 16], Vec<(usize, NodeId)>> = HashMap::new();
         for (position, room_collection) in room_collections.iter().enumerate() {
             if let Some(room_collection) = room_collection {
@@ -4435,15 +4517,13 @@ pub fn event_json_get(py: Python<'_>, event_ids: Vec<String>) -> PyResult<Vec<Ev
         let mut records: Vec<Option<Vec<u8>>> = vec![None; event_ids.len()];
         for (collection, ids) in dag_ids {
             let node_ids_only: Vec<NodeId> = ids.iter().map(|(_, id)| *id).collect();
-            // Refresh on a miss so event records the writer appended
-            // after this worker opened are visible to the read.
             let mut found = engine
                 .get_read_committed(&collection, &node_ids_only)
                 .map_err(map_read_storage_error)?;
             if opened_read_only() && found.iter().any(|value| value.is_none()) {
                 engine.refresh_collection(&collection).map_err(|e| {
                     pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "mtxdb refresh_collection error: {e}"
+                        "mtxdb refresh event record error: {e}"
                     ))
                 })?;
                 found = engine
@@ -4463,10 +4543,8 @@ pub fn event_json_get(py: Python<'_>, event_ids: Vec<String>) -> PyResult<Vec<Ev
     })
 }
 
-/// Tombstone event_json mirror records: resolve each event's locator (if
-/// any), then tombstone the room-local record and locator entry.
-/// Locator-driven: no room_id needed, so history purge, which only has event
-/// ids, can use it directly.
+/// Tombstone event records in their room collection and room-only locators in
+/// the State locator collections. Locator-driven: no room_id needed.
 #[pyfunction]
 pub fn event_json_delete(py: Python<'_>, event_ids: Vec<String>) -> PyResult<()> {
     assert_writable()?;
@@ -4474,36 +4552,11 @@ pub fn event_json_delete(py: Python<'_>, event_ids: Vec<String>) -> PyResult<()>
         let _guard = EVENT_LOCATOR_WRITE_LOCK.lock().map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err("event locator lock poisoned")
         })?;
-        let engine = event_dag_db()?;
+        let state_engine = state_db()?;
+        let dag_engine = event_dag_db()?;
         let node_ids: Vec<NodeId> = event_ids.iter().map(|id| event_node_id(id)).collect();
+        let room_collections = resolve_state_events_rooms(&state_engine, &event_ids)?;
 
-        // Resolve locators first (grouped by bucket collection).
-        let mut locator_ids: HashMap<[u8; 16], Vec<(usize, NodeId)>> = HashMap::new();
-        for (position, node_id) in node_ids.iter().enumerate() {
-            locator_ids
-                .entry(event_locator_collection_id(node_id))
-                .or_default()
-                .push((position, *node_id));
-        }
-        let mut room_collections: Vec<Option<[u8; 16]>> = vec![None; event_ids.len()];
-        for (collection, ids) in locator_ids {
-            let node_ids_only: Vec<NodeId> = ids.iter().map(|(_, id)| *id).collect();
-            let found = engine.get_many(&collection, &node_ids_only).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb get_many error: {e}"))
-            })?;
-            for ((position, _), value) in ids.into_iter().zip(found) {
-                if let Some(data) = value {
-                    if !data.bytes.is_empty() {
-                        let (room, _) = decode_event_locator(&data.bytes, &event_ids[position])?;
-                        room_collections[position] = Some(room);
-                    }
-                }
-            }
-        }
-
-        // Tombstone locators (always) and room-local records (when a
-        // room was resolved). Empty values are the deletion marker -- same
-        // encoding `batch_delete` already uses.
         let mut locator_tombs: HashMap<[u8; 16], Vec<(NodeId, NodeData)>> = HashMap::new();
         let mut dag_tombs: HashMap<[u8; 16], Vec<(NodeId, NodeData)>> = HashMap::new();
         for (position, room_collection) in room_collections.iter().enumerate() {
@@ -4525,12 +4578,12 @@ pub fn event_json_delete(py: Python<'_>, event_ids: Vec<String>) -> PyResult<()>
         // would strand an unreadable body if the process stopped between the
         // two writes and the delete was retried.
         for (collection, pairs) in dag_tombs {
-            engine.put_many(&collection, &pairs).map_err(|e| {
+            dag_engine.put_many(&collection, &pairs).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb put error: {e}"))
             })?;
         }
         for (collection, pairs) in locator_tombs {
-            engine.put_many(&collection, &pairs).map_err(|e| {
+            state_engine.put_many(&collection, &pairs).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb put error: {e}"))
             })?;
         }
@@ -5667,6 +5720,8 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(auth_chain_children_get, m)?)?;
     m.add_function(wrap_pyfunction!(auth_chain_children_append, m)?)?;
     m.add_function(wrap_pyfunction!(auth_chain_purge_room, m)?)?;
+    m.add_function(wrap_pyfunction!(format_marker_get, m)?)?;
+    m.add_function(wrap_pyfunction!(format_marker_put, m)?)?;
     m.add_function(wrap_pyfunction!(batch_get, m)?)?;
     m.add_function(wrap_pyfunction!(batch_put, m)?)?;
     m.add_function(wrap_pyfunction!(batch_delete, m)?)?;

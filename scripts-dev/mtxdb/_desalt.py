@@ -1,5 +1,7 @@
-"""Shared helpers for the de-salt migration pair
+"""Historical shared helpers for the SHA-256 de-salt migration pair
 (`dump_desalt-001-4db1a920f-11c6125cab.py` / `restore_desalt-001-4db1a920f-11c6125cab.py`).
+
+Superseded by `mtxdb migrate-format`; kept only as historical tooling.
 
 The dump runs under prod's own build (`4db1a920f`, whose FFI still takes
 `namespace`); the restore runs under the build being deployed. They exchange a

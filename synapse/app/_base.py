@@ -707,7 +707,7 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
         check_backfill as check_event_edges_backfill,
     )
     from synapse.storage.databases.main.embedded_event_status import (
-        EventStatusBackfillIncompleteError,
+        EventFormatMigrationRequiredError,
         check_backfill as check_event_status_backfill,
     )
 
@@ -718,7 +718,7 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
 
     try:
         await check_event_status_backfill(hs)
-    except EventStatusBackfillIncompleteError as e:
+    except EventFormatMigrationRequiredError as e:
         quit_with_error(str(e))
 
     try:

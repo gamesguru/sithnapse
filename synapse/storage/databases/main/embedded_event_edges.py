@@ -22,10 +22,10 @@ collection id, with two maintained families:
   same write.
 
 There are no per-edge records and no namespace salt: an event's id is its
-address (`sha256("event:" + event_id)`), and the room comes from the event
-locator. `adjacency_put` publishes the event's own room, plus a provisional
+address (`blake3(event_id)[..16]`), and the room comes from the event
+record/locator. `adjacency_put` publishes the event's own room, plus a provisional
 room for a reference to an event whose body has not arrived yet. The
-authoritative EventDag locator is published by `event_json_put`; a reference
+authoritative State-pool event locator is published by `event_json_put`; a reference
 never overrides an event's own room.
 
 CSR rows are immutable once written. An individually deleted (retention)

@@ -339,9 +339,10 @@ class EmbeddedAdjacencyTestCase(TestCase):
                 ]
             )
 
-        # A committed body locator records the first room; a later row in
-        # another room is a duplicate, not a cross-room reference.
-        event_locator_put([(room_a, self._eid("dup2"), False, False, False)])
+        # A committed body record and locator fix the event's room; a later
+        # row in another room is a duplicate, not a cross-room reference.
+        mtxdb_engine.event_json_body_put([(room_a, self._eid("dup2"), b"record")])
+        event_locator_put([(room_a, self._eid("dup2"))])
         put_event_edges_batch([(room_a, self._eid("dup2"), None)])
         with self.assertRaisesRegex(ValueError, "already belongs to another room"):
             put_event_edges_batch([(room_b, self._eid("dup2"), None)])

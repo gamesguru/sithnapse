@@ -555,7 +555,7 @@ class EventsTestCase(HomeserverTestCase):
                 engine,
                 [(event_id, room_id, "{}", body, 1)],
                 sync=False,
-                locator_statuses={event_id: (False, False, False)},
+                statuses={event_id: (False, False, False)},
             )
             raise RuntimeError("simulated persist rollback")
 
@@ -587,7 +587,7 @@ class EventsTestCase(HomeserverTestCase):
                 "mtxdb",
                 [(event_id, room_id, "{}", json.dumps({"body": event_id}), 1)],
                 transaction=kwargs["mtxdb_txn"],  # type: ignore[arg-type]
-                locator_statuses={event_id: (False, False, False)},
+                statuses={event_id: (False, False, False)},
             )
             if fail:
                 raise RuntimeError("simulated persist failure")

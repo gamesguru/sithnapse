@@ -23,12 +23,14 @@ from synapse.server import HomeServer
 from synapse.storage.database import LoggingTransaction
 from synapse.storage.databases.main.embedded_event_json import delete_event_json_batch
 from synapse.storage.databases.main.embedded_event_status import (
-    EventStatusBackfillIncompleteError,
+    FORMAT_MARKER_VALUE,
+    EventFormatMigrationRequiredError,
     check_backfill,
     get_event_statuses,
     migrate_event_statuses,
     patch_event_statuses,
 )
+from synapse.synapse_rust import mtxdb_engine
 from synapse.util.clock import Clock
 
 from tests.storage.event_status import assert_statuses_match_sql
@@ -209,11 +211,12 @@ class EmbeddedEventStatusTestCase(HomeserverTestCase):
 
         self.get_success(self.store.db_pool.runInteraction("set_marker", _txn))
 
-    def test_startup_requires_completed_locator_status(self) -> None:
-        self._set_backfill_completed(False)
-        self.get_failure(check_backfill(self.hs), EventStatusBackfillIncompleteError)
+    def test_startup_requires_target_format_marker(self) -> None:
+        mtxdb_engine.batch_delete([b"mtxdb:format"])
+        self.get_failure(check_backfill(self.hs), EventFormatMigrationRequiredError)
 
-        self.get_success(migrate_event_statuses(self.hs))
+        mtxdb_engine.format_marker_put()
+        self.assertEqual(mtxdb_engine.format_marker_get(), FORMAT_MARKER_VALUE)
         self.get_success(check_backfill(self.hs))
 
     def test_dry_run_after_completion_still_verifies(self) -> None:
@@ -250,26 +253,7 @@ class EventStatusBackfillEmptyDatabaseTestCase(HomeserverTestCase):
         self.store = homeserver.get_datastores().main
 
     def test_empty_database_adopts_the_marker(self) -> None:
-        def _txn(txn: LoggingTransaction) -> None:
-            txn.execute(
-                "UPDATE event_status_locator_backfill SET completed = 0,"
-                " last_event_id = '' WHERE lock = 'X'"
-            )
-
-        self.get_success(self.store.db_pool.runInteraction("set_marker", _txn))
+        mtxdb_engine.batch_delete([b"mtxdb:format"])
+        self.assertIsNone(mtxdb_engine.format_marker_get())
         self.get_success(check_backfill(self.hs))
-
-        def _read(txn: LoggingTransaction) -> tuple[int, str]:
-            txn.execute(
-                "SELECT completed, last_event_id FROM"
-                " event_status_locator_backfill WHERE lock = 'X'"
-            )
-            row = txn.fetchone()
-            assert row is not None
-            return int(row[0]), str(row[1])
-
-        completed, last_event_id = self.get_success(
-            self.store.db_pool.runInteraction("read_marker", _read)
-        )
-        self.assertEqual(completed, 1)
-        self.assertEqual(last_event_id, "")
+        self.assertEqual(mtxdb_engine.format_marker_get(), FORMAT_MARKER_VALUE)

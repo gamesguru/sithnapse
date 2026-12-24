@@ -35,6 +35,7 @@ from _common import (
     soft_failed_from_record,
     sql_connection,
     sql_event_statuses,
+    target_event_record,
     write_event_batch,
 )
 from _desalt import (
@@ -193,7 +194,18 @@ def verify_dump(
     bad: list[str] = []
 
     for batch in batched(_rows(path, EVENT), batch_size):
-        expected = {_text(r, "event_id"): unb64(r["value"], EVENT) for r in batch}
+        source_records = {_text(r, "event_id"): unb64(r["value"], EVENT) for r in batch}
+        statuses = sql_event_statuses(sql, sql_name, source_records)
+        expected = {
+            event_id: target_event_record(
+                event_id,
+                record,
+                outlier=statuses[event_id][0],
+                rejected=statuses[event_id][1],
+                soft_failed=soft_failed_from_record(record),
+            )
+            for event_id, record in source_records.items()
+        }
         found_bodies = engine.event_json_get(list(expected))
         if len(found_bodies) != len(expected):
             bad.append(
@@ -203,9 +215,8 @@ def verify_dump(
             if body is None or bytes(body) != expected[event_id]:
                 bad.append(f"event {event_id}")
 
-        statuses = sql_event_statuses(sql, sql_name, expected)
         found_statuses = dict(engine.event_status_get(list(expected)))
-        for event_id, record in expected.items():
+        for event_id, record in source_records.items():
             outlier, rejected = statuses[event_id]
             wanted = (outlier, rejected, soft_failed_from_record(record))
             got = found_statuses.get(event_id)

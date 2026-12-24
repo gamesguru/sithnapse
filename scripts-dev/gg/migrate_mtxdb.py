@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Two-phase, resumable runner for the mtxdb de-salt data migration.
+"""Historical two-phase runner for the obsolete SHA-256 de-salt migration.
+
+Superseded by `mtxdb migrate-format` (BLAKE3 inline event records, single
+State-pool locator, mtxdb-only). Do not use this runner for the current
+format migration.
 
 This is the one entry point for the migration from the deployed Synapse
 `4db1a920f` build (mtxdb `b8895b7f`, salted keys) to the target build.  The

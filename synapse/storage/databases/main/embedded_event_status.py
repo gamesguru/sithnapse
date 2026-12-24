@@ -12,10 +12,11 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 
-"""Per-event status flags in the EventDag event locator.
+"""Per-event status flags stored inline in each event record.
 
-The EventDag locator is the authoritative room routing record and also carries
-outlier, rejected and soft-failed bits. State-pool locators remain room-only.
+Outlier, rejected and soft-failed bits live in the event record's metadata
+TLV, alongside its application metadata and body. The single State-pool
+locator remains room-only.
 """
 
 import time
@@ -35,8 +36,16 @@ if TYPE_CHECKING:
 _BACKFILL_LOCK = "X"
 
 
-class EventStatusBackfillIncompleteError(Exception):
-    """Startup found stored events without status-bearing EventDag locators."""
+FORMAT_MARKER_VALUE = b"blake3-event-record-v1"
+
+
+class EventFormatMigrationRequiredError(Exception):
+    """Startup found a non-empty store without the target format marker."""
+
+
+# Historical name retained for callers that imported it during the old
+# EventDag status-locator rollout.
+EventStatusBackfillIncompleteError = EventFormatMigrationRequiredError
 
 
 class EventStatus(NamedTuple):
@@ -46,7 +55,7 @@ class EventStatus(NamedTuple):
 
 
 def get_event_statuses(event_ids: list[str]) -> dict[str, EventStatus]:
-    """Return v1 status headers for IDs; absent locators are omitted."""
+    """Return inline status flags for IDs; missing records are omitted."""
     if not event_ids:
         return {}
     from synapse.synapse_rust.mtxdb_engine import event_status_get
@@ -70,9 +79,9 @@ def patch_event_statuses(
     soft_failed: bool | None = None,
     transaction: "MtxdbTransaction | None" = None,
 ) -> None:
-    """Set selected status bits, preserving the other locator fields/bits.
+    """Set selected status bits in the event record metadata.
 
-    An event whose locator is already gone has no status to carry and is
+    An event whose record is already gone has no status to carry and is
     skipped, so a purge or sticky update racing a delete does not fail.
     """
     mask = 0
@@ -123,34 +132,41 @@ def _write_backfill_state(txn: Any, last_event_id: str, completed: bool) -> None
 
 
 async def check_backfill(hs: "HomeServer") -> None:
-    """Refuse startup when stored events lack a completed status migration.
+    """Refuse startup unless the embedded store has the target format marker.
 
-    A database with no events adopts the marker itself: a fresh install never
-    needs the offline migration. An upgraded database must run
-    `synapse_event_status_migrate` first, because persist reads treat a
-    missing locator as "event not stored".
+    A fresh database with no events initializes the marker itself. An existing
+    non-empty store without the marker (or with a different marker) must be
+    converted with the offline mtxdb `migrate-format` command first. The old
+    SQL 97/10 status-locator backfill marker no longer gates startup.
     """
     if not hs.config.database.embedded_db_engine:
         return
 
+    from synapse.synapse_rust.mtxdb_engine import format_marker_get, format_marker_put
+
+    marker = format_marker_get()
+    if marker == FORMAT_MARKER_VALUE:
+        return
+    if marker is not None:
+        raise EventFormatMigrationRequiredError(
+            f"embedded mtxdb store has format marker {marker!r}, expected "
+            f"{FORMAT_MARKER_VALUE!r}. Stop Synapse and run the offline "
+            "`mtxdb migrate-format` conversion before starting this build."
+        )
+
     store = hs.get_datastores().main
 
-    def _txn(txn: Any) -> bool:
-        completed, _ = _read_backfill_state(txn)
-        if completed:
-            return True
+    def _has_events(txn: Any) -> bool:
         txn.execute("SELECT 1 FROM events LIMIT 1")
-        if txn.fetchone() is None:
-            _write_backfill_state(txn, "", True)
-            return True
-        return False
+        return txn.fetchone() is not None
 
-    if not await store.db_pool.runInteraction("check_event_status_backfill", _txn):
-        raise EventStatusBackfillIncompleteError(
-            "Event status is not recorded in the mtxdb EventDag locators for "
-            "this database. Stop Synapse and run `synapse_event_status_migrate "
-            "--config <config>` before starting this build."
+    if await store.db_pool.runInteraction("check_event_format_marker", _has_events):
+        raise EventFormatMigrationRequiredError(
+            "embedded mtxdb store is non-empty but has no BLAKE3 event-record "
+            "format marker. Stop Synapse and run the offline `mtxdb "
+            "migrate-format` conversion before starting this build."
         )
+    format_marker_put()
 
 
 async def migrate_event_statuses(
@@ -159,9 +175,11 @@ async def migrate_event_statuses(
     batch_size: int = 1000,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Rewrite every event's EventDag locator with its status flags.
+    """Historical EventDag status-locator rewrite (superseded).
 
-    Stop every Synapse process first. Status comes from SQL (`events.outlier`,
+    Kept only for older databases that already have status-bearing EventDag
+    locators; startup no longer gates on this marker. The target format uses
+    inline record metadata. Stop every Synapse process first. Status comes from SQL (`events.outlier`,
     `rejections`, `events.rejection_reason`) and the body's `internal_metadata`
     (`soft_failed`); the body is read directly by `(room_id, event_id)` because
     a pre-status locator is not readable through the normal path. The scan is
@@ -273,20 +291,13 @@ async def migrate_event_statuses(
                 for event_id, (_, status) in expected.items()
             )
         else:
-            from synapse.synapse_rust.mtxdb_engine import event_locator_put
-
-            event_locator_put(
-                [
-                    (
-                        room_id,
-                        event_id,
-                        status.outlier,
-                        status.rejected,
-                        status.soft_failed,
-                    )
-                    for event_id, (room_id, status) in expected.items()
-                ]
-            )
+            for event_id, (_, status) in expected.items():
+                patch_event_statuses(
+                    [event_id],
+                    outlier=status.outlier,
+                    rejected=status.rejected,
+                    soft_failed=status.soft_failed,
+                )
             readback = get_event_statuses(list(expected))
             for event_id, (_, status) in expected.items():
                 if readback.get(event_id) != status:

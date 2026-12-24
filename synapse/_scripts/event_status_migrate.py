@@ -12,7 +12,11 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 
-"""Rewrite EventDag locators with status flags. Stop Synapse first."""
+"""Historical EventDag status-locator rewrite. Stop Synapse first.
+
+Superseded by the inline event-record status format and `mtxdb
+migrate-format`; startup no longer requires this migration's SQL marker.
+"""
 
 import argparse
 import json
