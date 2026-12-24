@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 from parameterized import parameterized
 
+from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventTypes
@@ -33,6 +34,7 @@ from synapse.api.room_versions import (
     RoomVersions,
 )
 from synapse.events import EventBase
+from synapse.handlers.worker_lock import NEW_EVENT_DURING_PURGE_LOCK_NAME
 from synapse.rest.client import room
 from synapse.server import HomeServer
 from synapse.storage.database import LoggingTransaction
@@ -319,6 +321,91 @@ class PurgeTests(HomeserverTestCase):
         statuses = get_event_statuses([first, second])
         self.assertEqual(set(statuses), {second})
 
+    def test_history_purge_waits_for_event_persistence(self) -> None:
+        """History purge holds the new-event lock across SQL and mirror cleanup."""
+        self._enable_embedded_engine()
+        store = self.store
+        first = self.helper.send(self.room_id, body="first")["event_id"]
+        second = self.helper.send(self.room_id, body="second")["event_id"]
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        token = self.get_success(store.get_topological_token_for_event(last))
+        token_str = self.get_success(token.to_string(store))
+        locks = self.hs.get_worker_locks_handler()
+
+        # Something is persisting events in the room.
+        persist_lock = locks.acquire_read_write_lock(
+            NEW_EVENT_DURING_PURGE_LOCK_NAME, self.room_id, write=False
+        )
+        self.get_success(persist_lock.__aenter__())
+
+        deletes: list[None] = []
+        original_delete = purge_events_module._delete_purge_event_mirrors
+
+        def delete(*args: Any) -> None:
+            original_delete(*args)
+            deletes.append(None)
+
+        # Whether events could be persisted while state groups are being marked.
+        could_persist: list[bool] = []
+        original_mark = self.state_deletion_store.mark_state_groups_as_pending_deletion
+
+        async def mark(state_groups: Any) -> None:
+            lock = await store.try_acquire_read_write_lock(
+                NEW_EVENT_DURING_PURGE_LOCK_NAME, self.room_id, write=False
+            )
+            could_persist.append(lock is not None)
+            if lock is not None:
+                await lock.release()
+            await original_mark(state_groups)
+
+        with (
+            patch.object(purge_events_module, "_delete_purge_event_mirrors", delete),
+            patch.object(
+                self.state_deletion_store,
+                "mark_state_groups_as_pending_deletion",
+                mark,
+            ),
+        ):
+            purge = defer.ensureDeferred(
+                self._storage_controllers.purge_events.purge_history(
+                    self.room_id, token_str, True
+                )
+            )
+            self.pump(0.1)
+            # Purge must not commit SQL deletions before it can hold the write lock.
+            self.assertEqual(
+                self.get_success(
+                    store.db_pool.simple_select_one_onecol(
+                        "events", {"event_id": second}, "event_id", allow_none=True
+                    )
+                ),
+                second,
+            )
+            self.assertNoResult(purge)
+            self.assertEqual(deletes, [])
+            self.assertEqual(set(get_event_statuses([first, second])), {first, second})
+
+            self.get_success(persist_lock.__aexit__(None, None, None))
+            self.get_success(purge)
+
+        self.assertEqual(len(deletes), 1)
+        # The lock is held until the last step, and released afterwards.
+        self.assertEqual(could_persist, [False])
+        lock = self.get_success(
+            store.try_acquire_read_write_lock(
+                NEW_EVENT_DURING_PURGE_LOCK_NAME, self.room_id, write=False
+            )
+        )
+        assert lock is not None
+        self.get_success(lock.release())
+        self.assertIsNone(
+            self.get_success(
+                store.db_pool.simple_select_one_onecol(
+                    "events", {"event_id": second}, "event_id", allow_none=True
+                )
+            )
+        )
+
     def test_purge_cleanup_steps_run_even_if_one_fails(self) -> None:
         """One failing post-commit cleanup must not stop the others (the
         callbacks run in a plain loop that a raised exception would break)."""
@@ -330,13 +417,14 @@ class PurgeTests(HomeserverTestCase):
         with self.assertLogs(
             "synapse.storage.databases.main.purge_events", level="ERROR"
         ) as logs:
-            purge_events_module._run_purge_cleanups(
+            failed = purge_events_module._run_purge_cleanups(
                 [
                     ("first", failing),
                     ("second", lambda: ran.append("second")),
                 ]
             )
 
+        self.assertEqual(failed, ["first"])
         self.assertEqual(ran, ["second"])
         self.assertTrue(any("first" in line for line in logs.output))
 
@@ -554,6 +642,59 @@ class PurgeTests(HomeserverTestCase):
             resolve_short_ids_to_event_ids(engine, room_id, [short_id]),
             [None],
         )
+
+    @parameterized.expand([(1,), (2,)])
+    def test_purge_room_reports_failed_cleanup(self, failures: int) -> None:
+        """A purge fails if a cleanup never worked, but only after doing the rest."""
+        self._enable_embedded_engine()
+        room_id = self.helper.create_room_as(self.user_id)
+        purge_events = self._storage_controllers.purge_events
+
+        with (
+            patch(
+                "synapse.storage.databases.main.embedded_event_auth_chains.purge_room",
+                side_effect=[RuntimeError("mtxdb unavailable")] * failures + [None],
+            ) as purge_auth_chains,
+            patch.object(
+                self.state_store,
+                "purge_room_state",
+                wraps=self.state_store.purge_room_state,
+            ) as purge_room_state,
+        ):
+            if failures == 1:
+                # The second pass makes up for the first.
+                self.get_success(purge_events.purge_room(room_id))
+            else:
+                self.get_failure(purge_events.purge_room(room_id), RuntimeError)
+
+        self.assertEqual(purge_auth_chains.call_count, 2)
+        purge_room_state.assert_called_once()
+
+    def test_failed_history_cleanup_still_deletes_state_groups(self) -> None:
+        self._enable_embedded_engine()
+        self.helper.send(self.room_id, body="old")
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        token = self.get_success(self.store.get_topological_token_for_event(last))
+        token_str = self.get_success(token.to_string(self.store))
+
+        with (
+            patch.object(
+                purge_events_module,
+                "remove_timeline_rows",
+                side_effect=RuntimeError("mtxdb unavailable"),
+            ),
+            patch.object(
+                self.state_deletion_store,
+                "mark_state_groups_as_pending_deletion",
+                wraps=self.state_deletion_store.mark_state_groups_as_pending_deletion,
+            ) as mark_for_deletion,
+        ):
+            self.get_success(
+                self._storage_controllers.purge_events.purge_history(
+                    self.room_id, token_str, True
+                )
+            )
+        mark_for_deletion.assert_called_once()
 
     def test_purge_history_clears_embedded_redaction_and_rejection_mirrors(
         self,

@@ -90,7 +90,9 @@ def _delete_purge_event_mirrors(
     retry_on_contention(delete, label="purge_mirrors")
 
 
-def _run_purge_cleanups(steps: list[tuple[str, Callable[[], None]]]) -> None:
+def _run_purge_cleanups(
+    steps: list[tuple[str, Callable[[], None]]],
+) -> list[str]:
     """Run each post-commit purge cleanup even if an earlier one fails.
 
     Run on a worker thread (see `_run_post_commit`): the steps delete mtxdb
@@ -98,16 +100,22 @@ def _run_purge_cleanups(steps: list[tuple[str, Callable[[], None]]]) -> None:
     raised would otherwise stop every later one. Each step is
     isolated here and every failure is logged; the SQL purge has already
     committed, so there is nothing to roll back.
+
+    Returns:
+        The labels of the steps which failed.
     """
+    failed_steps: list[str] = []
     for label, step in steps:
         try:
             step()
         except Exception:
+            failed_steps.append(label)
             logger.exception(
                 "[purge] post-commit cleanup of %s failed; the SQL purge is "
                 "committed but this mirror may still hold purged data",
                 label,
             )
+    return failed_steps
 
 
 def _enqueue_purge_mirror_cleanup_txn(
@@ -238,10 +246,15 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
 
     async def _run_post_commit(
         self, steps: list[tuple[str, Callable[[], None]]], purge_id: str
-    ) -> None:
+    ) -> list[str]:
         """Run the mtxdb cleanups collected by a committed purge transaction on
         a worker thread, so the blocking deletes and disk syncs do not stall the
-        reactor."""
+        reactor.
+
+        Returns:
+            The labels of the steps which failed. Doesn't include queued deletions
+            of events and redactions, as those are retried at the next startup.
+        """
         if getattr(self, "_embedded_event_json_enabled", False):
             try:
                 await self._drain_purge_mirror_cleanups(purge_id)
@@ -253,8 +266,9 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                     "[purge] could not delete purged events from mtxdb; "
                     "will retry at the next startup"
                 )
-        if steps:
-            await defer_to_thread(self.hs.get_reactor(), _run_purge_cleanups, steps)
+        if not steps:
+            return []
+        return await defer_to_thread(self.hs.get_reactor(), _run_purge_cleanups, steps)
 
     async def _drain_purge_mirror_cleanups(self, purge_id: str | None = None) -> None:
         """Delete purged events and redactions from mtxdb, as queued in SQL by
@@ -876,14 +890,15 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
 
         return referenced_state_groups
 
-    async def purge_room(self, room_id: str) -> None:
+    async def purge_room(self, room_id: str) -> set[str]:
         """Deletes all record of a room
 
         Args:
             room_id
 
         Returns:
-            The list of state groups to delete.
+            The mtxdb cleanups which failed, and so may have left some of the room's
+            data behind. The SQL purge has been committed regardless.
         """
 
         # This first runs the purge transaction with READ_COMMITTED isolation level,
@@ -902,7 +917,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             purge_id=purge_id,
             isolation_level=IsolationLevel.READ_COMMITTED,
         )
-        await self._run_post_commit(post_commit, purge_id)
+        failed = set(await self._run_post_commit(post_commit, purge_id))
 
         logger.info("[purge] Starting secondary main purge of [2/2]")
         purge_id = str(uuid.uuid4())
@@ -914,9 +929,12 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             post_commit=post_commit,
             purge_id=purge_id,
         )
-        await self._run_post_commit(post_commit, purge_id)
+        # The second pass repeats some of the cleanups, which may work this time.
+        failed.difference_update(label for label, _ in post_commit)
+        failed.update(await self._run_post_commit(post_commit, purge_id))
 
         logger.info("[purge] Done with main purge")
+        return failed
 
     def _purge_room_txn(
         self,
