@@ -204,14 +204,19 @@ class EventFederationWorkerStore(
                 self._delete_old_forward_extrem_cache, Duration(hours=1)
             )
 
-        # RAM-only ancestor-closure cache for the embedded (mtxdb) auth-chain
-        # path -- see embedded_event_auth_chains.py. Lives here (not module
-        # level) so each store/worker gets its own bounded LRU.
+        # Ancestor-closure cache for the embedded (mtxdb) auth-chain path -- see
+        # embedded_event_auth_chains.py. Lives here (not module level) so each
+        # store/worker gets its own bounded LRU.
         from synapse.storage.databases.main.embedded_event_auth_chains import (
             ClosureCache,
         )
+        from synapse.storage.databases.main.embedded_event_edges import (
+            embedded_event_edges_is_writable,
+        )
 
-        self._auth_chain_closure_cache = ClosureCache()
+        self._auth_chain_closure_cache = ClosureCache(
+            writable=embedded_event_edges_is_writable(hs)
+        )
 
         self.clock.looping_call(
             self._get_stats_for_federation_staging, Duration(seconds=30)

@@ -19,7 +19,7 @@ use mtxdb::{
     PackfileStorage, PayloadPolicy, ReadPlanPolicy, RecordIdentityRule, ShardType, StorageEngine,
     MEMBER_NAMESPACE_INTL,
 };
-use mtxdb::{Database, DatabaseTransaction};
+use mtxdb::{BitmapSet, Database, DatabaseTransaction};
 use once_cell::sync::OnceCell;
 use pyo3::{create_exception, exceptions::PyException, prelude::*, PyTypeInfo};
 
@@ -2715,8 +2715,6 @@ const EVENT_LOCATOR_BUCKETS: u32 = 256;
 /// opaque per-event value the Python side packs (`format_version +
 /// metadata_len + metadata TLV + json body`); `None` on a miss.
 type EventJsonGetRow = (String, Option<Vec<u8>>);
-/// `(room_id, event_id, outlier, rejected, soft_failed)`.
-type EventStatusPatch = (String, NodeId, u8, u8);
 
 type EventStatusValue = (bool, bool, bool);
 
@@ -2724,6 +2722,10 @@ const EVENT_RECORD_METADATA_VERSION: u8 = 1;
 const EVENT_META_REJECTION: u8 = 0x01;
 const EVENT_META_SOFT_FAIL: u8 = 0x02;
 const EVENT_META_OUTLIER: u8 = 0x04;
+/// Synapse's `internal_metadata` JSON, which nothing here interprets.
+const EVENT_META_INTERNAL_METADATA: u8 = 0x10;
+const EVENT_META_EVENT_ID: u8 = 0x11;
+const EVENT_META_AUTH_CLOSURE: u8 = 0x12;
 
 const EVENT_STATUS_OUTLIER: u8 = 1;
 const EVENT_STATUS_REJECTED: u8 = 1 << 1;
@@ -2770,6 +2772,12 @@ fn parse_event_record(value: &[u8]) -> PyResult<ParsedEventRecord<'_>> {
             .ok_or_else(|| invalid("metadata entry length overflow"))?;
         if end > metadata.len() {
             return Err(invalid("truncated metadata entry value"));
+        }
+        if entries
+            .last()
+            .is_some_and(|(previous, _): &(u8, Vec<u8>)| *previous >= tag)
+        {
+            return Err(invalid("metadata tags out of order"));
         }
         entries.push((tag, metadata[offset..end].to_vec()));
         offset = end;
@@ -2848,6 +2856,295 @@ fn patch_event_record_status(
         }
     }
     Ok(())
+}
+
+/// One change to a stored event record. Everything it does not name, including
+/// tags this build does not know, is kept.
+enum RecordChange {
+    Status {
+        mask: u8,
+        values: u8,
+    },
+    /// Replace the body, its format version and `internal_metadata`.
+    Body {
+        format_version: i32,
+        internal_metadata: Vec<u8>,
+        body: Vec<u8>,
+    },
+    /// Set the auth closure of a state event. Other events do not get one.
+    AuthClosure(Vec<u8>),
+    DropAuthClosure,
+}
+
+/// Changes by room collection.
+type RecordChanges = HashMap<[u8; 16], Vec<(NodeId, String, RecordChange)>>;
+
+fn check_event_id(entries: &[(u8, Vec<u8>)], event_id: &str) -> PyResult<()> {
+    match entries.iter().find(|(tag, _)| *tag == EVENT_META_EVENT_ID) {
+        Some((_, stored)) if stored != event_id.as_bytes() => {
+            Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "event record of {event_id} belongs to a different event"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn is_state_event(body: &[u8]) -> PyResult<bool> {
+    let fields: HashMap<std::borrow::Cow<'_, str>, serde::de::IgnoredAny> =
+        serde_json::from_slice(body).map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("event body is not an object: {e}"))
+        })?;
+    Ok(fields.contains_key("state_key"))
+}
+
+/// The changed record, or `None` if there is nothing to write.
+fn change_record(
+    record: &[u8],
+    event_id: &str,
+    change: &RecordChange,
+) -> PyResult<Option<Vec<u8>>> {
+    let parsed = parse_event_record(record)?;
+    check_event_id(&parsed.entries, event_id)?;
+    let mut entries = parsed.entries;
+    let mut format_version = parsed.format_version;
+    let mut body = parsed.body;
+    let mut set = |tag: u8, value: Option<&[u8]>| {
+        let old = entries.iter().position(|(existing, _)| *existing == tag);
+        let old = old.map(|position| entries.remove(position).1);
+        entries.extend(value.map(|value| (tag, value.to_vec())));
+        old.as_deref() != value
+    };
+    match change {
+        RecordChange::Status { mask, values } => {
+            patch_event_record_status(&mut entries, *mask, *values)?;
+        }
+        RecordChange::Body {
+            format_version: new_version,
+            internal_metadata,
+            body: new_body,
+        } => {
+            set(EVENT_META_INTERNAL_METADATA, Some(internal_metadata));
+            format_version = *new_version;
+            body = new_body;
+        }
+        RecordChange::AuthClosure(closure) => {
+            if !is_state_event(body)? || !set(EVENT_META_AUTH_CLOSURE, Some(closure)) {
+                return Ok(None);
+            }
+        }
+        RecordChange::DropAuthClosure => {
+            if !set(EVENT_META_AUTH_CLOSURE, None) {
+                return Ok(None);
+            }
+        }
+    }
+    encode_event_record(format_version, entries, body).map(Some)
+}
+
+/// Stage changes to stored records, each expecting the record it was made from.
+/// A missing event is skipped. Returns how many records will be written.
+fn stage_record_changes(
+    transaction: &DatabaseTransaction<'_>,
+    collection: [u8; 16],
+    changes: &[(NodeId, String, RecordChange)],
+) -> PyResult<usize> {
+    let nodes: Vec<NodeId> = changes.iter().map(|(node, _, _)| *node).collect();
+    let (records, versions, staged) = transaction
+        .get_with_record_versions_and_staged(ShardType::EventDag, &collection, &nodes)
+        .map_err(|e| map_transaction_error("read event record", e))?;
+    let mut written = 0;
+    for ((((node, event_id, change), record), version), staged) in
+        changes.iter().zip(records).zip(versions).zip(staged)
+    {
+        let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
+            continue;
+        };
+        let Some(value) = change_record(&data.bytes, event_id, change)? else {
+            continue;
+        };
+        // This transaction may already have replaced the record, as when an
+        // event is de-outliered. Its own write has no version to check.
+        if !staged {
+            transaction
+                .expect_record_version(ShardType::EventDag, collection, *node, version)
+                .map_err(|e| map_transaction_io_error("expect event record", e))?;
+        }
+        transaction
+            .put(
+                ShardType::EventDag,
+                collection,
+                *node,
+                &NodeData::new(bytes::Bytes::from(value)),
+            )
+            .map_err(|e| map_transaction_io_error("stage event record", e))?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Apply changes to stored records now. Shared-WAL mode retries on a concurrent
+/// write; direct mode relies on the single-writer process lock.
+fn apply_record_changes(changes: RecordChanges) -> PyResult<()> {
+    let _guard = EVENT_LOCATOR_WRITE_LOCK
+        .lock()
+        .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("event locator lock poisoned"))?;
+    let pools = pools()?;
+    let Some(database) = pools.shared_database.as_ref() else {
+        let engine = event_dag_db()?;
+        for (collection, changes) in changes {
+            let nodes: Vec<NodeId> = changes.iter().map(|(node, _, _)| *node).collect();
+            let records = engine
+                .get_read_committed(&collection, &nodes)
+                .map_err(map_read_storage_error)?;
+            let mut writes = Vec::new();
+            for ((node, event_id, change), record) in changes.iter().zip(records) {
+                let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
+                    continue;
+                };
+                if let Some(value) = change_record(&data.bytes, event_id, change)? {
+                    writes.push((*node, NodeData::new(bytes::Bytes::from(value))));
+                }
+            }
+            if !writes.is_empty() {
+                engine.put_many(&collection, &writes).map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "event record update error: {e}"
+                    ))
+                })?;
+            }
+        }
+        return Ok(());
+    };
+    'collections: for (collection, changes) in changes {
+        for _ in 0..64 {
+            let transaction = database.begin_transaction();
+            if stage_record_changes(&transaction, collection, &changes)? == 0 {
+                continue 'collections;
+            }
+            match transaction.commit() {
+                Ok(()) => continue 'collections,
+                Err(error) if error.is_stale_read() || is_retryable_contention(&error) => {}
+                Err(error) => return Err(map_transaction_error("commit event record", error)),
+            }
+        }
+        return Err(pyo3::exceptions::PyBlockingIOError::new_err(
+            "event record update exceeded retry limit",
+        ));
+    }
+    Ok(())
+}
+
+/// Status changes, addressed through the locator. An event with no locator is
+/// skipped.
+fn status_changes(rows: Vec<(String, u8, u8)>) -> PyResult<RecordChanges> {
+    let event_ids: Vec<String> = rows.iter().map(|(id, _, _)| id.clone()).collect();
+    let rooms = resolve_state_events_rooms(&*state_db()?, &event_ids)?;
+    let mut changes = RecordChanges::new();
+    for ((event_id, mask, values), room) in rows.into_iter().zip(rooms) {
+        if mask & !EVENT_STATUS_FLAGS != 0 || values & !mask != 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "invalid event status patch",
+            ));
+        }
+        if let Some(room) = room {
+            changes.entry(room).or_default().push((
+                event_node_id(&event_id),
+                event_id,
+                RecordChange::Status { mask, values },
+            ));
+        }
+    }
+    Ok(changes)
+}
+
+/// `(room_id, event_id, format_version, internal_metadata, body)`.
+type EventUpdateRow = (String, String, i32, Vec<u8>, Vec<u8>);
+
+fn body_changes(rows: Vec<EventUpdateRow>) -> RecordChanges {
+    let mut changes = RecordChanges::new();
+    for (room_id, event_id, format_version, internal_metadata, body) in rows {
+        changes
+            .entry(event_dag_room_id(&room_id))
+            .or_default()
+            .push((
+                event_node_id(&event_id),
+                event_id,
+                RecordChange::Body {
+                    format_version,
+                    internal_metadata,
+                    body,
+                },
+            ));
+    }
+    changes
+}
+
+/// `rows` are `(event_id, closure)`, a closure being its room short ids as
+/// native-endian `u32`s.
+fn closure_changes(room_id: &str, rows: Vec<(String, Vec<u8>)>) -> PyResult<RecordChanges> {
+    let collection = event_dag_room_id(room_id);
+    let domain = CsrAdjacency::for_collection(&collection).closure_domain();
+    let mut changes = Vec::with_capacity(rows.len());
+    for (event_id, closure) in rows {
+        let (ids, rest) = closure.as_chunks::<4>();
+        if !rest.is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "an auth closure must be a list of u32 short ids",
+            ));
+        }
+        let set = BitmapSet::from_values(domain, ids.iter().map(|id| u32::from_ne_bytes(*id)));
+        let encoded = set.encode().map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("encode auth closure: {e}"))
+        })?;
+        changes.push((
+            event_node_id(&event_id),
+            event_id,
+            RecordChange::AuthClosure(encoded),
+        ));
+    }
+    Ok(HashMap::from([(collection, changes)]))
+}
+
+/// Remove every auth closure stored in a room's event records.
+///
+/// A closure is a set of the room's short ids. Before the room's short ids are
+/// dropped and handed out again, closures over the old ones have to go: they
+/// would still decode, but name the wrong events.
+pub(crate) fn drop_auth_closures(room_collection: &[u8; 16]) -> PyResult<()> {
+    let engine = event_dag_db()?;
+    let mut changes = Vec::new();
+    let apply = |changes: &mut Vec<_>| {
+        apply_record_changes(HashMap::from([(*room_collection, std::mem::take(changes))]))
+    };
+    for record in engine
+        .scan_collection(room_collection)
+        .map_err(map_read_storage_error)?
+    {
+        let (node, data) = record.map_err(map_read_storage_error)?;
+        if data.bytes.is_empty() || node == mtxdb::COLLECTION_METADATA_RECORD_ID {
+            continue;
+        }
+        let entries = parse_event_record(&data.bytes)?.entries;
+        if !entries
+            .iter()
+            .any(|(tag, _)| *tag == EVENT_META_AUTH_CLOSURE)
+        {
+            continue;
+        }
+        let event_id = entries
+            .into_iter()
+            .find(|(tag, _)| *tag == EVENT_META_EVENT_ID)
+            .and_then(|(_, id)| String::from_utf8(id).ok())
+            .ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err("event record has no event id")
+            })?;
+        changes.push((node, event_id, RecordChange::DropAuthClosure));
+        if changes.len() == 1_000 {
+            apply(&mut changes)?;
+        }
+    }
+    apply(&mut changes)
 }
 
 /// One locator value is only the 16-byte room EventDag collection id. The
@@ -3311,126 +3608,70 @@ pub fn event_status_get(
     })
 }
 
-/// Patch inline status tags in event records, preserving body and all other
-/// metadata tags. Shared-WAL mode uses record-version expectations; direct
-/// mode serializes the RMW under the single-writer process lock.
+/// Patch inline status tags in event records, preserving everything else.
 #[pyfunction]
 pub fn event_status_patch(py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResult<()> {
     assert_writable()?;
-    for (_, mask, values) in &rows {
-        if mask & !EVENT_STATUS_FLAGS != 0 || values & !mask != 0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "invalid event status patch",
-            ));
-        }
-    }
-    py.detach(|| {
-        let _guard = EVENT_LOCATOR_WRITE_LOCK.lock().map_err(|_| {
-            pyo3::exceptions::PyRuntimeError::new_err("event locator lock poisoned")
-        })?;
-        let event_ids: Vec<String> = rows
-            .iter()
-            .map(|(event_id, _, _)| event_id.clone())
-            .collect();
-        let state_engine = state_db()?;
-        let rooms = resolve_state_events_rooms(&state_engine, &event_ids)?;
-        let mut grouped: HashMap<[u8; 16], Vec<EventStatusPatch>> = HashMap::new();
-        for ((event_id, mask, values), room) in rows.into_iter().zip(rooms) {
-            let Some(room) = room else {
-                continue;
-            };
-            let node = event_node_id(&event_id);
-            grouped
-                .entry(room)
-                .or_default()
-                .push((event_id, node, mask, values));
-        }
-        let pools = pools()?;
-        if let Some(database) = pools.shared_database.as_ref() {
-            for (collection, entries) in grouped {
-                let mut committed = false;
-                for _ in 0..64 {
-                    let transaction = database.begin_transaction();
-                    let nodes: Vec<NodeId> = entries.iter().map(|entry| entry.1).collect();
-                    let (records, versions) = transaction
-                        .get_with_record_versions(ShardType::EventDag, &collection, &nodes)
-                        .map_err(|e| map_transaction_error("read event status", e))?;
-                    let mut writes = Vec::new();
-                    for (((_event_id, node, mask, values), record), version) in
-                        entries.iter().zip(records).zip(versions)
-                    {
-                        let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
-                            continue;
-                        };
-                        let parsed = parse_event_record(&data.bytes)?;
-                        let mut entries = parsed.entries;
-                        patch_event_record_status(&mut entries, *mask, *values)?;
-                        let new_record =
-                            encode_event_record(parsed.format_version, entries, parsed.body)?;
-                        transaction
-                            .expect_record_version(ShardType::EventDag, collection, *node, version)
-                            .map_err(|e| map_transaction_io_error("expect event status", e))?;
-                        transaction
-                            .put(
-                                ShardType::EventDag,
-                                collection,
-                                *node,
-                                &NodeData::new(bytes::Bytes::from(new_record)),
-                            )
-                            .map_err(|e| map_transaction_io_error("stage event status", e))?;
-                        writes.push(());
-                    }
-                    if writes.is_empty() {
-                        committed = true;
-                        break;
-                    }
-                    match transaction.commit() {
-                        Ok(()) => {
-                            committed = true;
-                            break;
-                        }
-                        Err(error) if error.is_stale_read() || is_retryable_contention(&error) => {
-                            continue;
-                        }
-                        Err(error) => {
-                            return Err(map_transaction_error("commit event status", error))
-                        }
-                    }
-                }
-                if !committed {
-                    return Err(pyo3::exceptions::PyBlockingIOError::new_err(
-                        "event status update exceeded retry limit",
-                    ));
-                }
-            }
-            return Ok(());
-        }
+    py.detach(|| apply_record_changes(status_changes(rows)?))
+}
 
-        let engine = event_dag_db()?;
-        for (collection, entries) in grouped {
-            let nodes: Vec<NodeId> = entries.iter().map(|entry| entry.1).collect();
-            let records = engine
-                .get_read_committed(&collection, &nodes)
-                .map_err(map_read_storage_error)?;
-            let mut writes = Vec::new();
-            for ((_event_id, node, mask, values), record) in entries.iter().zip(records) {
+/// Replace the body, format version and `internal_metadata` of stored events,
+/// preserving everything else in their records. Missing events are skipped.
+#[pyfunction]
+pub fn event_json_update(py: Python<'_>, rows: Vec<EventUpdateRow>) -> PyResult<()> {
+    assert_writable()?;
+    py.detach(|| apply_record_changes(body_changes(rows)))
+}
+
+/// Store the complete auth closures of a room's state events in their records.
+/// Missing events, and events that are not state events, are skipped.
+#[pyfunction]
+pub fn event_closures_put(
+    py: Python<'_>,
+    room_id: String,
+    rows: Vec<(String, Vec<u8>)>,
+) -> PyResult<()> {
+    assert_writable()?;
+    py.detach(|| apply_record_changes(closure_changes(&room_id, rows)?))
+}
+
+/// The auth closure stored in each event's record, as native-endian `u32` room
+/// short ids, or `None` if there is no record or it holds no closure.
+#[pyfunction]
+pub fn event_closures_get(
+    py: Python<'_>,
+    room_id: String,
+    event_ids: Vec<String>,
+) -> PyResult<Vec<Option<Vec<u8>>>> {
+    py.detach(|| {
+        let collection = event_dag_room_id(&room_id);
+        let domain = CsrAdjacency::for_collection(&collection).closure_domain();
+        let nodes: Vec<NodeId> = event_ids.iter().map(|id| event_node_id(id)).collect();
+        event_dag_db()?
+            .get_read_committed(&collection, &nodes)
+            .map_err(map_read_storage_error)?
+            .into_iter()
+            .zip(&event_ids)
+            .map(|(record, event_id)| {
                 let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
-                    continue;
+                    return Ok(None);
                 };
-                let parsed = parse_event_record(&data.bytes)?;
-                let mut metadata = parsed.entries;
-                patch_event_record_status(&mut metadata, *mask, *values)?;
-                let new_record = encode_event_record(parsed.format_version, metadata, parsed.body)?;
-                writes.push((*node, NodeData::new(bytes::Bytes::from(new_record))));
-            }
-            if writes.is_empty() {
-                continue;
-            }
-            engine.put_many(&collection, &writes).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("event status patch error: {e}"))
-            })?;
-        }
-        Ok(())
+                let entries = parse_event_record(&data.bytes)?.entries;
+                check_event_id(&entries, event_id)?;
+                let Some((_, closure)) = entries
+                    .iter()
+                    .find(|(tag, _)| *tag == EVENT_META_AUTH_CLOSURE)
+                else {
+                    return Ok(None);
+                };
+                let set = BitmapSet::decode_in_domain(closure, domain).map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "auth closure of {event_id}: {e}"
+                    ))
+                })?;
+                Ok(Some(set.iter().flat_map(u32::to_ne_bytes).collect()))
+            })
+            .collect()
     })
 }
 
@@ -3454,6 +3695,13 @@ pub struct PyMtxdbTransaction {
 }
 
 impl PyMtxdbTransaction {
+    fn stage_changes(&self, changes: RecordChanges) -> PyResult<()> {
+        for (collection, changes) in changes {
+            stage_record_changes(&self.inner, collection, &changes)?;
+        }
+        Ok(())
+    }
+
     /// Take the buffered timeline rows, leaving the buffer empty.
     fn take_timeline_rows(&self) -> Result<Vec<embedded_timeline::TimelineRow>, StorageError> {
         self.timeline_rows
@@ -3707,68 +3955,24 @@ impl PyMtxdbTransaction {
         Ok(())
     }
 
-    /// Stage status-bit patches after reading each event record under a
-    /// record-version expectation. Status lives inline in the event record;
-    /// other metadata and the body are preserved.
-    fn event_status_patch(&self, rows: Vec<(String, u8, u8)>) -> PyResult<()> {
-        for (_, mask, values) in &rows {
-            if mask & !EVENT_STATUS_FLAGS != 0 || values & !mask != 0 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "invalid event status patch",
-                ));
-            }
-        }
-        let event_ids: Vec<String> = rows
-            .iter()
-            .map(|(event_id, _, _)| event_id.clone())
-            .collect();
-        let state_engine = state_db()?;
-        let rooms = resolve_state_events_rooms(&state_engine, &event_ids)?;
-        let mut grouped: HashMap<[u8; 16], Vec<EventStatusPatch>> = HashMap::new();
-        for ((event_id, mask, values), room) in rows.into_iter().zip(rooms) {
-            let Some(room) = room else {
-                continue;
-            };
-            let node = event_node_id(&event_id);
-            grouped
-                .entry(room)
-                .or_default()
-                .push((event_id, node, mask, values));
-        }
-        for (collection, entries) in grouped {
-            let nodes: Vec<NodeId> = entries.iter().map(|entry| entry.1).collect();
-            let (records, versions, staged) = self
-                .inner
-                .get_with_record_versions_and_staged(ShardType::EventDag, &collection, &nodes)
-                .map_err(|e| map_transaction_error("read staged event status", e))?;
-            for ((((_event_id, node, mask, values), record), version), staged) in
-                entries.iter().zip(records).zip(versions).zip(staged)
-            {
-                let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
-                    continue;
-                };
-                let parsed = parse_event_record(&data.bytes)?;
-                let mut metadata = parsed.entries;
-                patch_event_record_status(&mut metadata, *mask, *values)?;
-                let value = encode_event_record(parsed.format_version, metadata, parsed.body)?;
-                // This transaction may already have replaced the record, as when an
-                // event is de-outliered. Its own write has no version to check.
-                if !staged {
-                    self.inner
-                        .expect_record_version(ShardType::EventDag, collection, *node, version)
-                        .map_err(|e| map_transaction_io_error("expect event status", e))?;
-                }
-                self.inner
-                    .put(
-                        ShardType::EventDag,
-                        collection,
-                        *node,
-                        &NodeData::new(bytes::Bytes::from(value)),
-                    )
-                    .map_err(|e| map_transaction_io_error("stage event status", e))?;
-            }
-        }
-        Ok(())
+    /// Stage status-bit patches, preserving everything else in the records.
+    fn event_status_patch(&self, py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResult<()> {
+        py.detach(|| self.stage_changes(status_changes(rows)?))
+    }
+
+    /// Stage what the direct `event_json_update` would write.
+    fn event_json_update(&self, py: Python<'_>, rows: Vec<EventUpdateRow>) -> PyResult<()> {
+        py.detach(|| self.stage_changes(body_changes(rows)))
+    }
+
+    /// Stage what the direct `event_closures_put` would write.
+    fn event_closures_put(
+        &self,
+        py: Python<'_>,
+        room_id: String,
+        rows: Vec<(String, Vec<u8>)>,
+    ) -> PyResult<()> {
+        py.detach(|| self.stage_changes(closure_changes(&room_id, rows)?))
     }
 
     /// Buffer room timeline rows for non-outlier events:
@@ -5145,6 +5349,9 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(event_locator_put, m)?)?;
     m.add_function(wrap_pyfunction!(event_status_get, m)?)?;
     m.add_function(wrap_pyfunction!(event_status_patch, m)?)?;
+    m.add_function(wrap_pyfunction!(event_json_update, m)?)?;
+    m.add_function(wrap_pyfunction!(event_closures_put, m)?)?;
+    m.add_function(wrap_pyfunction!(event_closures_get, m)?)?;
     m.add_function(wrap_pyfunction!(event_json_get, m)?)?;
     m.add_function(wrap_pyfunction!(event_json_delete, m)?)?;
     m.add_function(wrap_pyfunction!(event_json_purge_room, m)?)?;

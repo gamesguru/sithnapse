@@ -80,6 +80,7 @@ from synapse.storage.databases.main.embedded_common import (
 )
 from synapse.storage.databases.main.embedded_event_auth_chains import (
     get_auth_event_ids_batch,
+    put_stored_closures,
 )
 from synapse.storage.databases.main.embedded_event_edges import (
     edge_row,
@@ -1415,6 +1416,7 @@ class PersistEventsStore:
                 rejected_event_ids={
                     ev.event_id for ev, ctx in de_outliered_events if ctx.rejected
                 },
+                mtxdb_txn=mtxdb_txn,
             )
 
         if new_forward_extremities:
@@ -1441,6 +1443,7 @@ class PersistEventsStore:
             rejected_event_ids={
                 e.event_id for e, ctx in events_and_contexts if ctx.rejected
             },
+            mtxdb_txn=mtxdb_txn,
         )
 
         # _store_rejected_events_txn filters out any events which were
@@ -1616,11 +1619,16 @@ class PersistEventsStore:
         txn: LoggingTransaction,
         events: list[EventBase],
         rejected_event_ids: Collection[str] = (),
+        mtxdb_txn: "MtxdbTransaction | None" = None,
     ) -> None:
         """Record the events' `prev_events` and `auth_events`.
 
         Rejected events get auth edges only: they can appear in an accepted
         event's auth chain, but are not part of the room's event DAG.
+
+        Also stores the auth closures of the state events in their records, which
+        must already be written or staged. A closure is left out if part of the
+        event's auth chain is missing.
         """
         if not events:
             return
@@ -1657,6 +1665,20 @@ class PersistEventsStore:
             durable=sync_mode == "always"
             and not self.hs.config.database.embedded_db_no_sync,
         )
+        recorded_ids = {row[1] for row in rows}
+        state_event_ids: dict[str, list[str]] = {}
+        for event in events:
+            if event.is_state() and event.event_id in recorded_ids:
+                state_event_ids.setdefault(event.room_id, []).append(event.event_id)
+        for room_id, event_ids in state_event_ids.items():
+            put_stored_closures(
+                self._embedded_db_engine,
+                room_id,
+                self.store._auth_chain_closure_cache.get_complete_closures(
+                    self._embedded_db_engine, room_id, event_ids
+                ),
+                mtxdb_txn,
+            )
         txn.call_after(mark_dirty, Pool.EVENT_DAG)
         txn.call_after(mark_dirty, Pool.STATE)
 

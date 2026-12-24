@@ -69,16 +69,16 @@ the room's CSR adjacency:
 - There is no reverse/citing-events list and no chain-cover index. Consumers
   that need citing events (`state_repair.py`, MSC4297's conflicted subgraph)
   build a room-local reverse map from CSR `auth` rows on demand.
-- Closures are computed in memory from CSR `auth` rows, keyed by room-local CSR
-  short ids, in a bounded byte-aware cache that stores only complete results.
-  Missing ancestry is an error after migration and is never cached as a partial
+- Closures are computed from CSR `auth` rows, keyed by room-local CSR short ids.
+  Complete closures of state events are stored in their event records (tag
+  `0x12`) and kept in a bounded byte-aware cache. Missing ancestry is an error after migration and is never cached as a partial
   answer. State-resolution sets stay bitmaps.
 - The migration validates the old `AUTH` collection's counter, forward/reverse
   short ids, edge rows and children rows against body-derived auth edges and
   short ids before dropping it. It converts no AUTH records.
 - A per-state-group **counts** HAMT beside state-group roots is deferred until
-  cold-start resolution on the largest real room justifies it. Per-event or
-  per-state closure bitmaps are not persisted.
+  cold-start resolution on the largest real room justifies it. Per-state closure
+  bitmaps are not persisted.
 
 Spec: `res/docs/2026-11-27-event-record-format.md` ("Auth edges in CSR").
 
@@ -143,8 +143,15 @@ cost of point reads in a sealed segment, not multi-megabyte readahead.
   `migrate-format`, which recounts the refcounts from the mappings. The `mtxdb`
   CLI commands that write to a single pool (`put`, `repack`, `sync`, deletes)
   refuse the State pool for now.
-- Not final yet: whether auth closures are stored in the event record is still
-  being designed. Do not migrate production data until that is settled.
+- Auth closures in event records: built in mtxdb, sithnapse and `migrate-format`,
+  which checks each one against a separate walk of the event bodies. Body
+  rewrites keep the closure. Dropping a room's edges removes its closures first,
+  because its short ids are then handed out again.
+- Measured through the server's own lookup path (synthetic rooms, warm): at the
+  end of a 300-event power-level chain, one closure takes under 0.1 ms stored and
+  10-14 ms walked. For thousands of events at once, loading every record costs
+  more than reading their edges, so batches over 500 read edges for the first
+  step and use stored closures only for shared ancestors.
 
 ## Remaining before prod use
 

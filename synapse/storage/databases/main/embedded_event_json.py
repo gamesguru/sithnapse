@@ -80,6 +80,7 @@ from synapse.storage.databases.main.embedded_common import (
     Pool,
     ffi_timing,
     mirror_timing,
+    retry_on_contention,
     sync_event_dag_now,
     sync_now,
 )
@@ -123,6 +124,8 @@ _TAG_OUTLIER = 0x04
 _TAG_ARRIVAL_ORDERING = 0x05
 _TAG_APPLICATION_METADATA = 0x10
 _TAG_EVENT_ID = 0x11
+# 0x12 is the auth closure of a state event, which only the engine reads and
+# writes (see `embedded_event_auth_chains`).
 
 
 def _encode_metadata_tlv(
@@ -157,6 +160,7 @@ def _decode_metadata_tlv(block: bytes) -> tuple[str, dict[int, bytes]]:
         raise RuntimeError("unsupported event record metadata version")
     tags: dict[int, bytes] = {}
     offset = 1
+    previous = -1
     while offset < len(block):
         if offset + 5 > len(block):
             raise RuntimeError("truncated event record metadata TLV header")
@@ -165,6 +169,9 @@ def _decode_metadata_tlv(block: bytes) -> tuple[str, dict[int, bytes]]:
         offset += 5
         if offset + length > len(block):
             raise RuntimeError("truncated event record metadata TLV value")
+        if tag <= previous:
+            raise RuntimeError("event record metadata tags out of order")
+        previous = tag
         tags[tag] = block[offset : offset + length]
         offset += length
     try:
@@ -243,6 +250,11 @@ def put_event_json_batch(
 ) -> None:
     """`rows`: `(event_id, room_id, internal_metadata, json, format_version)`.
 
+    With `statuses`, this stores new events: a fresh record and its locator.
+    Without, it replaces the body, format version and `internal_metadata` of
+    events that are already stored, and keeps the rest of their records (status
+    codes, the auth closure). An event with no record is then skipped.
+
     With a `transaction`, the write is staged in it instead of applied: nothing
     is visible until the transaction commits, and it disappears if the
     transaction aborts. `sync` is then ignored (a staged write has nothing to
@@ -274,31 +286,39 @@ def put_event_json_batch(
     fsyncing per event is a whole-device cache flush each time.
     """
     with mirror_timing("event_json_put"):
-        from synapse.synapse_rust.mtxdb_engine import event_json_body_put
-
-        publish_locator = statuses is not None
-        resolved_statuses = statuses
-        if resolved_statuses is None and rows:
-            from synapse.storage.databases.main.embedded_event_status import (
-                get_event_statuses,
-            )
-
-            existing = get_event_statuses([row[0] for row in rows])
-            resolved_statuses = {
-                event_id: (
-                    existing[event_id].outlier,
-                    existing[event_id].rejected,
-                    existing[event_id].soft_failed,
+        _et = time.monotonic()
+        if statuses is None:
+            updates = [
+                (
+                    room_id,
+                    event_id,
+                    -1 if format_version is None else format_version,
+                    internal_metadata.encode("utf-8"),
+                    json.encode("utf-8"),
                 )
-                if event_id in existing
-                else (False, False, False)
-                for event_id, *_ in rows
-            }
-        assert resolved_statuses is not None
+                for event_id, room_id, internal_metadata, json, format_version in rows
+            ]
+            if transaction is not None:
+                transaction.event_json_update(updates)
+            else:
+                from synapse.synapse_rust.mtxdb_engine import event_json_update
+
+                retry_on_contention(
+                    lambda: event_json_update(updates), label="event_json"
+                )
+            ffi_timing("ffi_event_json_put", time.monotonic() - _et)
+            if transaction is None and (sync or _FORCE_SYNC_EVENT_JSON):
+                sync_event_dag_now()
+            return
+
+        from synapse.synapse_rust.mtxdb_engine import (
+            event_json_body_put,
+            event_locator_put,
+        )
 
         tuples = []
         for event_id, room_id, internal_metadata, json, format_version in rows:
-            outlier, rejected, soft_failed = resolved_statuses[event_id]
+            outlier, rejected, soft_failed = statuses[event_id]
             tuples.append(
                 (
                     room_id,
@@ -314,20 +334,14 @@ def put_event_json_batch(
                     ),
                 )
             )
-        _et = time.monotonic()
+        locators = [(room_id, event_id) for event_id, room_id, *_ in rows]
         if transaction is not None:
             transaction.event_json_body_put(tuples)
-            if publish_locator:
-                transaction.event_locator_put(
-                    [(room_id, event_id) for event_id, room_id, *_ in rows]
-                )
+            transaction.event_locator_put(locators)
             ffi_timing("ffi_event_json_put", time.monotonic() - _et)
             return
         event_json_body_put(tuples)
-        if publish_locator:
-            from synapse.synapse_rust.mtxdb_engine import event_locator_put
-
-            event_locator_put([(room_id, event_id) for event_id, room_id, *_ in rows])
+        event_locator_put(locators)
         ffi_timing("ffi_event_json_put", time.monotonic() - _et)
 
         if sync or _FORCE_SYNC_EVENT_JSON:

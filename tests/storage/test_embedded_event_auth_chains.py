@@ -29,8 +29,10 @@ from synapse.storage.databases.main.embedded_event_auth_chains import (
     ClosureCache,
     IncompleteAuthGraph,
     _closure_bytes,
+    _room_generation,
     bump_room_generation,
     get_forward_reachable_short_ids,
+    replacing_short_ids,
 )
 
 ROOM_ID = "!room:example.org"
@@ -48,6 +50,8 @@ class FakeEngine(ModuleType):
         self._forward: dict[tuple[str, str], int] = {}
         self._reverse: dict[tuple[str, int], str] = {}
         self._auth: dict[tuple[str, int], list[int]] = {}
+        self.closures: dict[tuple[str, str], bytes] = {}
+        self.edge_reads: set[int] = set()
 
     def _short_id(self, room_id: str, event_id: str) -> int:
         key = (room_id, event_id)
@@ -85,7 +89,17 @@ class FakeEngine(ModuleType):
     def adjacency_get_auth(
         self, room_id: str, short_ids: list[int]
     ) -> list[list[int] | None]:
+        self.edge_reads.update(short_ids)
         return [self._auth.get((room_id, short_id)) for short_id in short_ids]
+
+    def event_closures_get(
+        self, room_id: str, event_ids: list[str]
+    ) -> list[bytes | None]:
+        return [self.closures.get((room_id, event_id)) for event_id in event_ids]
+
+    def event_closures_put(self, room_id: str, rows: list[tuple[str, bytes]]) -> None:
+        for event_id, closure in rows:
+            self.closures[(room_id, event_id)] = closure
 
     def adjacency_scan_auth_children(self, room_id: str, event_id: str) -> list[str]:
         target = self._forward.get((room_id, event_id))
@@ -101,6 +115,7 @@ class FakeEngine(ModuleType):
         self._forward = {k: v for k, v in self._forward.items() if k[0] != room_id}
         self._reverse = {k: v for k, v in self._reverse.items() if k[0] != room_id}
         self._auth = {k: v for k, v in self._auth.items() if k[0] != room_id}
+        self.closures = {k: v for k, v in self.closures.items() if k[0] != room_id}
         self._counters.pop(room_id, None)
 
 
@@ -243,6 +258,77 @@ class ClosureWalkTests(TestCase):
         results = self.cache.get_closures_batch(None, ROOM_ID, [b_id, c_id])
         self.assertEqual(set(results[b_id]), {a_id, create_id})
         self.assertEqual(set(results[c_id]), {a_id, create_id})
+
+    def test_the_writer_stores_what_it_walked_and_reads_it_back(self) -> None:
+        graph = {"$create": [], "$a": ["$create"], "$b": ["$a"], "$c": ["$b"]}
+        ids = self._embed_graph(graph)
+        expected = BitMap([ids["$create"], ids["$a"]])
+
+        # A worker computes the closure but stores nothing.
+        self.assertEqual(self.cache.get_closure(None, ROOM_ID, ids["$b"]), expected)
+        self.assertEqual(self.engine.closures, {})
+
+        writer = ClosureCache(writable=True)
+        self.assertEqual(writer.get_closure(None, ROOM_ID, ids["$b"]), expected)
+        self.assertEqual(list(self.engine.closures), [(ROOM_ID, "$b")])
+
+        # The stored closure ends the walk: nothing below `$b` is read.
+        self.engine.edge_reads.clear()
+        self.assertEqual(
+            ClosureCache().get_closure(None, ROOM_ID, ids["$c"]),
+            expected | BitMap([ids["$b"]]),
+        )
+        self.assertEqual(self.engine.edge_reads, {ids["$c"]})
+
+    def test_a_large_batch_reads_stored_closures_only_for_shared_ancestors(
+        self,
+    ) -> None:
+        members = [f"$member{i}" for i in range(20)]
+        ids = self._embed_graph(
+            {"$create": [], "$power": ["$create"], **{m: ["$power"] for m in members}}
+        )
+        writer = ClosureCache(writable=True)
+        writer.get_closure(None, ROOM_ID, ids["$power"])
+        self.engine.edge_reads.clear()
+
+        roots = [ids[m] for m in members]
+        with patch(
+            "synapse.storage.databases.main.embedded_event_auth_chains"
+            "._MAX_STORED_LOOKUP",
+            10,
+        ):
+            closures = ClosureCache(writable=True).get_closures_batch(
+                None, ROOM_ID, roots
+            )
+        expected = BitMap([ids["$create"], ids["$power"]])
+        self.assertEqual(closures, dict.fromkeys(roots, expected))
+        self.assertEqual(self.engine.edge_reads, set(roots))
+        self.assertEqual(list(self.engine.closures), [(ROOM_ID, "$power")])
+
+    def test_nothing_is_stored_once_short_ids_are_being_replaced(self) -> None:
+        ids = self._embed_graph({"$create": [], "$a": ["$create"]})
+        writer = ClosureCache(writable=True)
+        with replacing_short_ids(ROOM_ID):
+            writer.get_closure(None, ROOM_ID, ids["$a"])
+        self.assertEqual(self.engine.closures, {})
+
+        # One computed before the replacement started must not be stored after it.
+        closure = writer.get_closure(None, ROOM_ID, ids["$create"])
+        self.engine.closures.clear()
+        generation = _room_generation(ROOM_ID)
+        with replacing_short_ids(ROOM_ID):
+            pass
+        writer._store(None, ROOM_ID, generation, {ids["$create"]: closure})
+        self.assertEqual(self.engine.closures, {})
+
+    def test_a_gap_only_leaves_out_the_events_above_it(self) -> None:
+        self._embed_graph(
+            {"$create": [], "$a": ["$create"], "$gap": ["$lost"], "$b": ["$gap", "$a"]}
+        )
+        complete = self.cache.get_complete_closures(
+            None, ROOM_ID, ["$gap", "$b", "$a", "$create", "$unknown"]
+        )
+        self.assertEqual(set(complete), {"$a", "$create"})
 
     def test_get_closures_batch_shares_memo_across_roots(self) -> None:
         ids = self._embed_graph(

@@ -19,9 +19,12 @@ Each event's direct `auth_events` are stored once, in its room's CSR adjacency
 transitive is computed here:
 
   * `ClosureCache` turns direct edges into an event's *closure*: the short ids of
-    all its auth ancestors, not including itself, as a `pyroaring.BitMap`.
-    Closures live only in RAM, in an LRU bounded by bytes, and only complete ones
-    are kept.
+    all its auth ancestors, not including itself, as a `pyroaring.BitMap`. It
+    keeps them in RAM, in an LRU bounded by bytes.
+  * A state event's closure is also stored in its event record, beside the JSON.
+    It is written when the event is persisted. If an auth ancestor was missing
+    then, a later lookup on the events writer fills it in. Only complete closures
+    are cached or stored.
   * `get_forward_reachable_short_ids` answers the opposite question, for state
     resolution v2.1, by inverting the direct edges of a bounded set of events.
 
@@ -29,19 +32,25 @@ An event with no auth events has an empty edge row. An event with *no* row was
 never recorded, and a walk that reaches one raises `IncompleteAuthGraph` instead
 of returning a partial answer.
 
-`room_generation` is part of the cache key and lives only in this process. A room
-purge drops the room's short ids, which may then be handed out again for other
-events, so `bump_room_generation` must be called around it.
+`room_generation` is part of the cache key and lives only in this process.
+Dropping a room's edges drops its short ids, which may then be handed out again
+for other events, so it must happen inside `replacing_short_ids`. The engine
+removes the room's stored closures before it drops the ids.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+from array import array
 from collections import OrderedDict
-from typing import Any, Collection, Iterable, cast
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Collection, Iterable, Iterator, cast
 
 from pyroaring import BitMap
+
+if TYPE_CHECKING:
+    from synapse.synapse_rust.mtxdb_engine import MtxdbTransaction
 
 logger = logging.getLogger(__name__)
 
@@ -341,6 +350,46 @@ def get_auth_event_ids_batch(
     return result
 
 
+def get_stored_closures(
+    engine_name: str | None, room_id: str, short_ids: Collection[int]
+) -> dict[int, BitMap]:
+    """The closures stored in the records of these events. An event without one is
+    absent from the result.
+    """
+    short_ids = list(short_ids)
+    names = resolve_short_ids_to_event_ids(engine_name, room_id, short_ids)
+    known = {name: short_id for name, short_id in zip(names, short_ids) if name}
+    if not known:
+        return {}
+    stored = _engine(engine_name).event_closures_get(room_id, list(known))
+    return {
+        short_id: BitMap(array("I", closure))
+        for short_id, closure in zip(known.values(), stored)
+        if closure is not None
+    }
+
+
+def put_stored_closures(
+    engine_name: str | None,
+    room_id: str,
+    closures: dict[str, BitMap],
+    transaction: MtxdbTransaction | None = None,
+) -> None:
+    """Store complete closures in the records of their events. The engine skips
+    events that are not stored, or are not state events.
+    """
+    if not closures:
+        return
+    rows = [
+        (event_id, array("I", closure).tobytes())
+        for event_id, closure in closures.items()
+    ]
+    if transaction is not None:
+        transaction.event_closures_put(room_id, rows)
+    else:
+        _engine(engine_name).event_closures_put(room_id, rows)
+
+
 def scan_auth_children(
     engine_name: str | None, room_id: str, event_id: str
 ) -> list[str]:
@@ -353,6 +402,10 @@ def scan_auth_children(
 
 # Purely in-process (see the module docstring).
 _room_generations: dict[str, int] = {}
+_rooms_replacing_short_ids: set[str] = set()
+# Held while a closure computed earlier is stored, so that a room's short ids
+# cannot start to be replaced between checking its generation and writing.
+_short_ids_lock = threading.Lock()
 
 
 def _room_generation(room_id: str) -> int:
@@ -366,13 +419,38 @@ def bump_room_generation(room_id: str) -> None:
     served afterwards, and again once the purge is done, because a concurrent read
     may have cached such a closure in between.
     """
-    _room_generations[room_id] = _room_generations.get(room_id, 0) + 1
+    with _short_ids_lock:
+        _room_generations[room_id] = _room_generations.get(room_id, 0) + 1
+
+
+@contextmanager
+def replacing_short_ids(room_id: str) -> Iterator[None]:
+    """Hold off closures of a room while its edges and short ids are dropped.
+
+    Nothing computed from the old edges is served or stored afterwards, even if
+    the drop fails partway.
+    """
+    with _short_ids_lock:
+        _rooms_replacing_short_ids.add(room_id)
+    bump_room_generation(room_id)
+    try:
+        yield
+    finally:
+        bump_room_generation(room_id)
+        with _short_ids_lock:
+            _rooms_replacing_short_ids.discard(room_id)
 
 
 # What one cache entry costs besides its bitmap's containers: the key tuple, the
 # `BitMap` object and the dict slot. An estimate; it stops a very large number of
 # tiny closures from counting as almost nothing.
 _CLOSURE_OVERHEAD_BYTES = 400
+
+
+# Reading a stored closure loads the whole event record, so for many events at once
+# it is cheaper to batch-read their edges, and look for the stored closures of the
+# far fewer events they share as ancestors.
+_MAX_STORED_LOOKUP = 500
 
 
 def _closure_bytes(closure: BitMap) -> int:
@@ -393,8 +471,12 @@ class ClosureCache:
     Reads run on database threads, so every public method takes the lock.
     """
 
-    def __init__(self, max_bytes: int = 64 * 1024 * 1024) -> None:
+    def __init__(
+        self, max_bytes: int = 64 * 1024 * 1024, *, writable: bool = False
+    ) -> None:
         self._max_bytes = max_bytes
+        # Whether this process may store the closures it computes.
+        self._writable = writable
         self._bytes = 0
         # OrderedDict as a simple LRU: move-to-end on access, pop oldest
         # on overflow. Deliberately not synapse.util.caches.lrucache's
@@ -488,9 +570,54 @@ class ClosureCache:
         The returned closures are the cached objects: callers must not modify them.
         """
         with self._lock:
-            return self._get_closures_batch_locked(
+            generation = _room_generation(room_id)
+            closures, walked = self._get_closures_batch_locked(
                 engine_name, room_id, event_short_ids, unrecorded
             )
+        # A larger batch did not look for stored closures, so most are not missing.
+        if self._writable and 0 < len(walked) <= _MAX_STORED_LOOKUP:
+            self._store(engine_name, room_id, generation, walked)
+        return closures
+
+    def get_complete_closures(
+        self, engine_name: str | None, room_id: str, event_ids: list[str]
+    ) -> dict[str, BitMap]:
+        """The closures of those events whose whole auth chain is recorded."""
+        short_ids = resolve_event_ids_to_short_ids(engine_name, room_id, event_ids)
+        known = {
+            short_id: event_id
+            for event_id, short_id in zip(event_ids, short_ids)
+            if short_id is not None
+        }
+        with self._lock:
+            closures, _ = self._get_closures_batch_locked(
+                engine_name, room_id, known, None, skip_incomplete=True
+            )
+        return {known[short_id]: closure for short_id, closure in closures.items()}
+
+    def _store(
+        self,
+        engine_name: str | None,
+        room_id: str,
+        generation: int,
+        closures: dict[int, BitMap],
+    ) -> None:
+        """Store closures that had to be walked, so the next lookup need not."""
+        names = resolve_short_ids_to_event_ids(engine_name, room_id, closures)
+        rows = {
+            name: closure for name, closure in zip(names, closures.values()) if name
+        }
+        with _short_ids_lock:
+            if (
+                room_id in _rooms_replacing_short_ids
+                or _room_generation(room_id) != generation
+            ):
+                return
+            try:
+                put_stored_closures(engine_name, room_id, rows)
+            except BlockingIOError:
+                # The lookup itself succeeded, and a later one will try again.
+                logger.debug("could not store auth closures in %s yet", room_id)
 
     def _get_closures_batch_locked(
         self,
@@ -498,7 +625,13 @@ class ClosureCache:
         room_id: str,
         event_short_ids: Collection[int],
         unrecorded: set[int] | None,
-    ) -> dict[int, BitMap]:
+        skip_incomplete: bool = False,
+    ) -> tuple[dict[int, BitMap], dict[int, BitMap]]:
+        """The closures, and which of them were found by walking edges.
+
+        With `skip_incomplete`, an event with a gap in its auth chain is left out
+        instead of raising.
+        """
         generation = _room_generation(room_id)
         # Closures found in the LRU while preloading. `_put` below may evict
         # them before the walk reaches them; the preload skipped loading their
@@ -518,6 +651,7 @@ class ClosureCache:
 
         memo: dict[int, tuple[BitMap, bool]] = {}
         out: dict[int, BitMap] = {}
+        walked: dict[int, BitMap] = {}
         for short_id in event_short_ids:
             cached = pinned.get(short_id)
             if cached is not None:
@@ -531,6 +665,8 @@ class ClosureCache:
                     room_id, short_id, generation, memo, direct_edges, pinned
                 )
             except IncompleteAuthGraph as e:
+                if skip_incomplete:
+                    continue
                 missing = e.args[0] if e.args else short_id
                 if isinstance(missing, int):
                     resolved = resolve_short_ids_to_event_ids(
@@ -551,7 +687,8 @@ class ClosureCache:
                 )
             self._put(room_id, generation, short_id, closure)
             out[short_id] = closure
-        return out
+            walked[short_id] = closure
+        return out, walked
 
     def _load_direct_edges(
         self,
@@ -562,6 +699,9 @@ class ClosureCache:
         pinned: dict[int, BitMap],
     ) -> dict[int, list[int] | None]:
         """Collect direct auth edges from mtxdb for the requested closures.
+
+        An event whose closure is stored needs no edges: its closure is added to
+        `pinned`, and the walk stops there.
 
         An explicit empty list is the durable leaf marker. `None` means the
         event has no record at all, which the caller reports as an incomplete
@@ -587,7 +727,15 @@ class ClosureCache:
                     uncached.add(short_id)
                 else:
                     pinned[short_id] = cached
-            layer = uncached
+            stored = (
+                get_stored_closures(engine_name, room_id, uncached)
+                if len(uncached) <= _MAX_STORED_LOOKUP
+                else {}
+            )
+            for short_id, closure in stored.items():
+                pinned[short_id] = closure
+                self._put(room_id, generation, short_id, closure)
+            layer = uncached - stored.keys()
             if not layer:
                 continue
 

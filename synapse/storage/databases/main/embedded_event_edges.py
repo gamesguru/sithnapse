@@ -69,6 +69,9 @@ from synapse.storage.databases.main.embedded_common import (
     retry_on_contention,
     sync_now,
 )
+from synapse.storage.databases.main.embedded_event_auth_chains import (
+    replacing_short_ids,
+)
 
 if TYPE_CHECKING:
     from synapse.events import EventBase
@@ -179,12 +182,16 @@ def put_event_edges_batch(
 
 
 def purge_event_edges_room(room_id: str) -> None:
-    """Drop a purged room's whole adjacency scope."""
+    """Drop a room's whole adjacency scope, and the auth closures stored in its
+    event records, which are made of the short ids that go with it."""
     from synapse.synapse_rust.mtxdb_engine import adjacency_purge_room
 
     with mirror_timing("event_edges_purge_room"):
         _et = time.monotonic()
-        retry_on_contention(lambda: adjacency_purge_room(room_id), label="event_edges")
+        with replacing_short_ids(room_id):
+            retry_on_contention(
+                lambda: adjacency_purge_room(room_id), label="event_edges"
+            )
         ffi_timing("ffi_event_edges_purge_room", time.monotonic() - _et)
     sync_now(pools=[Pool.EVENT_DAG, Pool.STATE])
 

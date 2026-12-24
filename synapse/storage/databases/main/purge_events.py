@@ -38,9 +38,6 @@ from synapse.storage.databases.main.embedded_common import (
     retry_on_contention,
     sync_now,
 )
-from synapse.storage.databases.main.embedded_event_auth_chains import (
-    bump_room_generation,
-)
 from synapse.storage.databases.main.embedded_event_edges import (
     get_event_edges_forward_batch,
     purge_event_edges_room,
@@ -1009,19 +1006,9 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         if getattr(self, "_embedded_db_engine", None) is not None:
             # The edges are keyed by room and may exist without any SQL event
             # rows, so purge them either way.
-            bump_room_generation(room_id)
-
-            def purge_edges() -> None:
-                try:
-                    purge_event_edges_room(room_id)
-                finally:
-                    # An auth closure computed since the bump above came from
-                    # edges that are now gone, and was cached under the current
-                    # generation. Advance it again so it cannot be served, even
-                    # if the delete fails partway.
-                    bump_room_generation(room_id)
-
-            room_cleanups.append(("event edges", purge_edges))
+            room_cleanups.append(
+                ("event edges", lambda: purge_event_edges_room(room_id))
+            )
         if getattr(self, "_embedded_db_engine", None) is not None:
             room_cleanups.append(
                 (

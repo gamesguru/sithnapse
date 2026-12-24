@@ -44,7 +44,15 @@ from synapse.storage.databases.main import (
 )
 from synapse.storage.databases.main.embedded_common import Pool, SyncTier
 from synapse.storage.databases.main.embedded_event_auth_chains import (
+    ClosureCache,
     get_auth_event_ids_batch,
+    get_stored_closures,
+    resolve_event_ids_to_short_ids,
+    resolve_short_ids_to_event_ids,
+)
+from synapse.storage.databases.main.embedded_event_edges import (
+    purge_event_edges_room,
+    put_event_edges_batch,
 )
 from synapse.storage.databases.main.embedded_event_status import get_event_statuses
 from synapse.types import JsonDict, StateMap
@@ -728,6 +736,97 @@ class EventsTestCase(HomeserverTestCase):
         )
         self.assertEqual(state[("m.room.power_levels", "")], power)
         self.assertEqual(state[("m.room.topic", "")], topic_1)
+
+    def _stored_auth_chains(
+        self, room_id: str, event_ids: list[str]
+    ) -> dict[str, set[str | None]]:
+        """The auth closure in each event's record, as event IDs."""
+        short_ids = resolve_event_ids_to_short_ids("mtxdb", room_id, event_ids)
+        by_short_id = {i: e for i, e in zip(short_ids, event_ids) if i is not None}
+        return {
+            by_short_id[short_id]: set(
+                resolve_short_ids_to_event_ids("mtxdb", room_id, closure)
+            )
+            for short_id, closure in get_stored_closures(
+                "mtxdb", room_id, by_short_id
+            ).items()
+        }
+
+    @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
+    def test_state_events_are_stored_with_their_auth_closure(self) -> None:
+        user_id = self.register_user("closures", "pass")
+        token = self.login("closures", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=token)
+        self.helper.send_state(room_id, "m.room.topic", {"topic": "a"}, tok=token)
+        message_id = self.helper.send(room_id, "hello", tok=token)["event_id"]
+        store = self._store
+
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state_ids(room_id)
+        )
+        state_ids = list(state.values())
+        auth = get_auth_event_ids_batch("mtxdb", room_id, [*state_ids, message_id])
+
+        def chain(event_id: str) -> set[str]:
+            found: set[str] = set()
+            pending = [event_id]
+            while pending:
+                for auth_id in auth[pending.pop()] - found:
+                    if auth_id not in auth:
+                        auth.update(
+                            get_auth_event_ids_batch("mtxdb", room_id, [auth_id])
+                        )
+                    found.add(auth_id)
+                    pending.append(auth_id)
+            return found
+
+        expected = {event_id: chain(event_id) for event_id in state_ids}
+        topic_id = state[("m.room.topic", "")]
+        self.assertGreater(len(expected[topic_id]), 2)
+        # The message has no closure of its own.
+        self.assertEqual(
+            self._stored_auth_chains(room_id, [*state_ids, message_id]), expected
+        )
+
+        # Rewriting the body leaves the closure where it was.
+        def censor(txn: LoggingTransaction) -> None:
+            store._censor_event_txn(txn, topic_id, '{"state_key":""}')
+
+        self.get_success(store.db_pool.runInteraction("censor", censor))
+        found = embedded_event_json.get_event_json_batch("mtxdb", [topic_id])
+        self.assertEqual(found[topic_id][1], '{"state_key":""}')
+        self.assertEqual(
+            self._stored_auth_chains(room_id, [topic_id]),
+            {topic_id: expected[topic_id]},
+        )
+
+        # Rebuild the edges in another order, so that short IDs change hands.
+        everything = sorted(auth)
+        before = resolve_event_ids_to_short_ids("mtxdb", room_id, everything)
+        order = [e for _, e in sorted(zip(before, everything), reverse=True)]
+        purge_event_edges_room(room_id)
+        put_event_edges_batch([(room_id, e, None, sorted(auth[e])) for e in order])
+        after = resolve_event_ids_to_short_ids("mtxdb", room_id, everything)
+        self.assertNotEqual(before, after)
+        self.assertEqual(self._stored_auth_chains(room_id, state_ids), {})
+
+        # A lookup works from the new edges, and stores the closure again.
+        self.assertEqual(
+            self.get_success(store.get_auth_chain_ids(room_id, [topic_id])),
+            expected[topic_id],
+        )
+        self.assertEqual(
+            self._stored_auth_chains(room_id, state_ids),
+            {topic_id: expected[topic_id]},
+        )
+        # Which another process, with nothing cached, reads back.
+        [short_id] = resolve_event_ids_to_short_ids("mtxdb", room_id, [topic_id])
+        assert short_id is not None
+        closure = ClosureCache().get_closure("mtxdb", room_id, short_id)
+        self.assertEqual(
+            set(resolve_short_ids_to_event_ids("mtxdb", room_id, closure)),
+            expected[topic_id],
+        )
 
     def test_get_senders_for_event_ids(self) -> None:
         """Tests the `get_senders_for_event_ids` storage function."""

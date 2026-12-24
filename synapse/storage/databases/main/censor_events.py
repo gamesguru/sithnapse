@@ -227,30 +227,6 @@ class CensorEventsStore(EventsWorkerStore, CacheInvalidationWorkerStore, SQLBase
                         sync=sync,
                     )
                     mirrored = True
-            else:
-                row = self.db_pool.simple_select_one_txn(
-                    txn,
-                    table="event_json",
-                    keyvalues={"event_id": event_id},
-                    retcols=("room_id", "internal_metadata", "format_version"),
-                    allow_none=True,
-                )
-                if row:
-                    room_id, internal_metadata, format_version = row
-                    put_event_json_batch(
-                        self._embedded_db_engine,
-                        [
-                            (
-                                event_id,
-                                room_id,
-                                internal_metadata,
-                                pruned_json,
-                                format_version,
-                            )
-                        ],
-                        sync=sync,
-                    )
-                    mirrored = True
 
         # Update SQL event_json table if the row exists (for legacy/vanilla rows)
         self.db_pool.simple_update_txn(

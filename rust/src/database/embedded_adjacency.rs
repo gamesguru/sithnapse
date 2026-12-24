@@ -34,9 +34,10 @@ use mtxdb::{NodeData, NodeId, StorageEngine};
 use pyo3::prelude::*;
 
 use super::mtxdb_syn::{
-    csr_reader, csr_writer, event_body_rooms, event_dag_room_id, event_locator_collection_id,
-    event_node_id, flush_adjacency_tails_io, is_retryable_contention, map_read_storage_error,
-    mark_adjacency_tail_dirty, opened_read_only, state_db, EVENT_LOCATOR_WRITE_LOCK,
+    csr_reader, csr_writer, drop_auth_closures, event_body_rooms, event_dag_room_id,
+    event_locator_collection_id, event_node_id, flush_adjacency_tails_io, is_retryable_contention,
+    map_read_storage_error, mark_adjacency_tail_dirty, opened_read_only, state_db,
+    EVENT_LOCATOR_WRITE_LOCK,
 };
 
 /// One event's adjacency row as the caller supplies it:
@@ -438,13 +439,13 @@ pub fn adjacency_scan_auth_children(
 pub fn adjacency_purge_room(py: Python<'_>, room_id: String) -> PyResult<()> {
     let database = csr_writer()?;
     py.detach(|| {
-        adjacency_for(&event_dag_room_id(&room_id))
-            .purge(&database)
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "mtxdb adjacency purge error: {e}"
-                ))
-            })?;
+        let collection = event_dag_room_id(&room_id);
+        // Events recorded after this get new short ids, so stored closures over
+        // the old ones must not outlive them.
+        drop_auth_closures(&collection)?;
+        adjacency_for(&collection).purge(&database).map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb adjacency purge error: {e}"))
+        })?;
         // Make the tombstone durable and prune the edge log now. Entries still
         // in the log for this room would be replayed after the tombstone by a
         // later recovery and bring the purged room's edges back.
