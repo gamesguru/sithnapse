@@ -53,6 +53,8 @@ echo "--- Prepare the mtxdb fixture for export"
 # roots, migrate SQL auth edges, and import prev-event adjacency explicitly.
 uv run synapse_auth_edges_migrate --config "$SQLITE_EXPORT_CONFIG"
 uv run python .ci/scripts/prepare_export_data_mtxdb.py --config "$SQLITE_EXPORT_CONFIG"
+uv run python scripts-dev/mtxdb/mtxdb_edges_rebuild.py \
+  --config "$SQLITE_EXPORT_CONFIG" --rekey-complete
 
 # Event status is recorded in the EventDag locator headers, and admin_cmd's
 # startup gate refuses a store that predates the status migration. The fixture
@@ -88,6 +90,8 @@ uv run update_synapse_database --database-config "$POSTGRES_EXPORT_CONFIG" --run
 # The completion marker lives in SQL: confirm it survived the SQLite -> Postgres
 # port before admin_cmd's startup gate reads it.
 uv run synapse_event_status_migrate --config "$POSTGRES_EXPORT_CONFIG"
+uv run python scripts-dev/mtxdb/mtxdb_edges_rebuild.py \
+  --config "$POSTGRES_EXPORT_CONFIG" --rekey-complete
 
 # Run the export-data command on postgres database
 uv run python -m synapse.app.admin_cmd -c "$POSTGRES_EXPORT_CONFIG" export-data @anon-20191002_181700-832:localhost:8800 \
