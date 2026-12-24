@@ -1637,6 +1637,8 @@ class EventFederationGetMissingEventsStateDAGTestCase(
 
 @attr.s(auto_attribs=True)
 class FakeEvent:
+    room_version = RoomVersions.V10
+
     event_id: str
     room_id: str
     auth_events: list[str]

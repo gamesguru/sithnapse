@@ -26,10 +26,6 @@ from unittest import TestCase
 from synapse.storage.databases.main.embedded_event_json import (
     _encode_event_json_record,
 )
-from synapse.storage.databases.main.embedded_event_to_state_group import (
-    _event_to_state_group_key,
-    _state_group_refcount_key,
-)
 from synapse.storage.databases.state.bg_updates import _encode_state_hamt_root
 from synapse.synapse_rust import mtxdb_engine, state_hamt
 
@@ -73,15 +69,6 @@ class DesaltKeyTestCase(TestCase):
             self.desalt.old_state_group_refcount_key("example.org", 7),
             b"state_group_refcount:bfabc37432958b063360d3ad6461c9c4:"
             + struct.pack(">q", 7),
-        )
-
-    def test_new_keys_match_the_running_build(self) -> None:
-        self.assertEqual(
-            self.desalt.new_event_to_state_group_key("$abc"),
-            _event_to_state_group_key("$abc"),
-        )
-        self.assertEqual(
-            self.desalt.new_state_group_refcount_key(7), _state_group_refcount_key(7)
         )
 
     def test_framing_rejects_truncated_and_miscounted_dumps(self) -> None:
@@ -223,14 +210,12 @@ class DesaltRestoreTestCase(TestCase):
             written, self.desalt.count_records(self.desalt.read_dump(path))
         )
 
-        # The running build reads what the restore wrote, through its own keys.
         self.assertEqual(
             self.restore.verify_dump(mtxdb_engine, sql, "sqlite3", path, 2), []
         )
-        found = dict(mtxdb_engine.batch_get([_event_to_state_group_key("$one")]))
-        self.assertEqual(
-            struct.unpack(">q", found[_event_to_state_group_key("$one")])[0], 41
-        )
+        key = self.desalt.new_event_to_state_group_key("$one")
+        found = dict(mtxdb_engine.batch_get([key]))
+        self.assertEqual(struct.unpack(">q", found[key])[0], 41)
         roots = mtxdb_engine.get_state_hamt_roots_for_room(room_prefix, [41])
         self.assertIsNotNone(roots[0])
         self.assertEqual(
@@ -248,7 +233,7 @@ class DesaltRestoreTestCase(TestCase):
         path = self._dump()
         sql = self._EventStatusSql()
         self.restore.apply_dump(mtxdb_engine, sql, "sqlite3", path, batch_size=10)
-        mtxdb_engine.batch_delete([_state_group_refcount_key(41)])
+        mtxdb_engine.batch_delete([self.desalt.new_state_group_refcount_key(41)])
 
         bad = self.restore.verify_dump(mtxdb_engine, sql, "sqlite3", path, 10)
 

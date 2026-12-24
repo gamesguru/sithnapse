@@ -104,8 +104,6 @@ from synapse.storage.databases.main.embedded_event_timeline import (
     timeline_writes_enabled,
 )
 from synapse.storage.databases.main.embedded_event_to_state_group import (
-    get_state_group_for_events_batch,
-    increment_state_group_refcounts_batch,
     put_event_to_state_group_batch,
 )
 from synapse.storage.databases.main.embedded_redactions import (
@@ -4130,20 +4128,8 @@ class PersistEventsStore:
 
         if getattr(self, "_embedded_event_json_enabled", False):
             # Exclusive by configured engine, not a dual-write -- see
-            # embedded_event_to_state_group.py. This is an upsert (a retried
-            # transaction can re-persist an event already in
-            # event_to_state_groups), so the refcount -- which must only
-            # count each event once -- needs to know which of these
-            # event_ids are genuinely new before deciding what to
-            # increment.
-            existing = get_state_group_for_events_batch(
-                self._embedded_db_engine,
-                list(state_groups.keys()),
-                purpose="persist_existence_check",
-            )
-            new_event_ids = [
-                event_id for event_id in state_groups if event_id not in existing
-            ]
+            # embedded_event_to_state_group.py. A retried transaction can
+            # persist an event again; that counts its reference only once.
             put_event_to_state_group_batch(
                 self._embedded_db_engine,
                 list(non_null_state_groups.items()),
@@ -4160,14 +4146,6 @@ class PersistEventsStore:
                     for event, _ in events_and_contexts
                     if event.event_id in non_null_state_groups
                 )
-            increment_state_group_refcounts_batch(
-                self._embedded_db_engine,
-                [
-                    non_null_state_groups[event_id]
-                    for event_id in new_event_ids
-                    if event_id in non_null_state_groups
-                ],
-            )
             # `_persist_events_txn` publishes STATE immediately for live events
             # with mappings, and otherwise marks it dirty for coalescing.
         else:

@@ -47,6 +47,12 @@ from synapse.storage.databases.main.embedded_event_json import (  # noqa: E402
     get_event_json_batch,
     put_event_json_batch,
 )
+from synapse.storage.databases.main.embedded_event_to_state_group import (  # noqa: E402
+    delete_event_to_state_group_batch,
+    get_referenced_state_groups_batch,
+    get_state_group_for_events_batch,
+    put_event_to_state_group_batch,
+)
 from synapse.synapse_rust import mtxdb_engine  # noqa: E402
 
 logging.disable(logging.NOTSET)
@@ -82,6 +88,8 @@ def main() -> None:
         mtxdb_engine.open_client(path)
     else:
         mtxdb_engine.open_client_read_only(path)
+    # Opening the store syncs its run collection; count only what follows.
+    fsyncs_at_open = _fsyncs()
     print("READY", flush=True)
     transaction = None
 
@@ -148,8 +156,28 @@ def main() -> None:
                 (prev_event_id,) = args
                 forward = get_event_edges_forward_batch([prev_event_id])
                 reply = json.dumps(forward)
+            elif command == "state_group_put":
+                # state_group_put <event_id> <state_group>
+                put_event_to_state_group_batch("mtxdb", [(args[0], int(args[1]))])
+                reply = "ok"
+            elif command == "state_group_delete":
+                delete_event_to_state_group_batch("mtxdb", [args[0]])
+                reply = "ok"
+            elif command == "state_groups":
+                # state_groups <event_id>...
+                reply = json.dumps(get_state_group_for_events_batch("mtxdb", args))
+            elif command == "referenced":
+                # referenced <state_group>...
+                groups = [int(arg) for arg in args]
+                reply = json.dumps(
+                    sorted(get_referenced_state_groups_batch("mtxdb", groups))
+                )
+            elif command == "checkpoint":
+                mtxdb_engine.sync()
+                mtxdb_engine.checkpoint_all()
+                reply = "ok"
             elif command == "fsyncs":
-                reply = str(_fsyncs())
+                reply = str(_fsyncs() - fsyncs_at_open)
             elif command == "exit":
                 print("bye", flush=True)
                 return

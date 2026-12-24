@@ -1042,17 +1042,12 @@ class PurgeTests(HomeserverTestCase):
         # is on, since real writes wouldn't touch SQL at all in that case.
         if getattr(self.store, "_embedded_db_engine", None):
             from synapse.storage.databases.main.embedded_event_to_state_group import (
-                increment_state_group_refcounts_batch,
                 put_event_to_state_group_batch,
             )
 
             put_event_to_state_group_batch(
                 self.store._embedded_db_engine,
                 [("$new_event", referenced_chain_state_group)],
-            )
-            increment_state_group_refcounts_batch(
-                self.store._embedded_db_engine,
-                [referenced_chain_state_group],
             )
         else:
             self.get_success(

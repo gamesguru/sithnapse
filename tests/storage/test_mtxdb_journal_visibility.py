@@ -373,3 +373,45 @@ class MtxdbEventEdgesVisibilityTestCase(_VisibilityTestCase):
         children = reader.edges_get("$pe3:test").get("$pe3:test") or []
         self.assertEqual(set(children), {"$child1:test", "$child2:test"})
         self.assertEqual(self.writer.call("fsyncs"), "0")
+
+
+class MtxdbStateGroupVisibilityTestCase(_VisibilityTestCase):
+    """A worker's view of the event-to-state-group map, which the writer keeps in
+    sorted runs: new writes reach the worker through the journal, and older ones
+    through run files the writer publishes after the worker opened."""
+
+    namespace = "vis-state-groups"
+    store_prefix = "test-mtxdb-state-groups-vis-"
+
+    def _check(
+        self, reader: _Process, groups: dict[str, int], referenced: list[int]
+    ) -> None:
+        for process in (self.writer, reader):
+            self.assertEqual(
+                json.loads(process.call("state_groups $sg1 $sg2 $sg3")), groups
+            )
+            self.assertEqual(
+                json.loads(process.call("referenced 11 12 13")), referenced
+            )
+
+    def test_changes_are_visible_before_and_after_a_checkpoint(self) -> None:
+        reader = self._reader()
+        self._check(reader, {}, [])
+
+        self.writer.call("state_group_put $sg1 11")
+        self.writer.call("state_group_put $sg2 12")
+        self._check(reader, {"$sg1": 11, "$sg2": 12}, [11, 12])
+        self.writer.call("checkpoint")
+        self._check(reader, {"$sg1": 11, "$sg2": 12}, [11, 12])
+
+        # Change and remove records that are now in a run file.
+        self.writer.call("state_group_put $sg1 13")
+        self.writer.call("state_group_delete $sg2")
+        self._check(reader, {"$sg1": 13}, [13])
+        self.writer.call("checkpoint")
+        self._check(reader, {"$sg1": 13}, [13])
+
+        self.writer.call("state_group_put $sg3 11")
+        self._check(reader, {"$sg1": 13, "$sg3": 11}, [11, 13])
+        # A worker that starts now sees the same thing.
+        self._check(self._new_reader(), {"$sg1": 13, "$sg3": 11}, [11, 13])

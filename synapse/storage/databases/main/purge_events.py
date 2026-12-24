@@ -54,7 +54,6 @@ from synapse.storage.databases.main.embedded_event_timeline import (
     remove_timeline_rows,
 )
 from synapse.storage.databases.main.embedded_event_to_state_group import (
-    decrement_state_group_refcounts_batch,
     delete_event_to_state_group_batch,
     get_state_group_for_events_batch,
 )
@@ -589,7 +588,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             # this purge batch's temp table, which mtxdb answers directly;
             # it is not the reverse "is state_group X still referenced
             # elsewhere" question (that's get_referenced_state_groups,
-            # backed by the separate refcount).
+            # backed by the separate reference counts).
             txn.execute(unlink_sql)
             purge_set_event_ids = [event_id for (event_id,) in txn]
 
@@ -614,7 +613,6 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 % (unlink_sql,)
             )
 
-            # Only mtxdb entries are refcounted, so only those are decremented.
             event_id_to_state_group = get_state_group_for_events_batch(
                 self._embedded_db_engine,
                 purge_set_event_ids,
@@ -626,20 +624,11 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             )
 
             state_group_keys = list(event_id_to_state_group.keys())
-            state_group_values = list(event_id_to_state_group.values())
             post_commit.append(
                 (
                     "event_to_state_group delete",
                     lambda: delete_event_to_state_group_batch(
                         self._embedded_db_engine, state_group_keys
-                    ),
-                )
-            )
-            post_commit.append(
-                (
-                    "state group refcounts",
-                    lambda: decrement_state_group_refcounts_batch(
-                        self._embedded_db_engine, state_group_values
                     ),
                 )
             )
@@ -1042,28 +1031,11 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             )
         post_commit.extend(room_cleanups)
         if room_event_ids:
-            # Same for event_to_state_groups: fetch state_groups before
-            # deleting so the refcount can be rebalanced.
-            event_id_to_state_group = get_state_group_for_events_batch(
-                self._embedded_db_engine,
-                room_event_ids,
-                purpose="purge_traversal",
-            )
-            room_state_group_keys = list(event_id_to_state_group.keys())
-            room_state_group_values = list(event_id_to_state_group.values())
             post_commit.append(
                 (
                     "event_to_state_group delete",
                     lambda: delete_event_to_state_group_batch(
-                        self._embedded_db_engine, room_state_group_keys
-                    ),
-                )
-            )
-            post_commit.append(
-                (
-                    "state group refcounts",
-                    lambda: decrement_state_group_refcounts_batch(
-                        self._embedded_db_engine, room_state_group_values
+                        self._embedded_db_engine, room_event_ids
                     ),
                 )
             )

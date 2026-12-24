@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -7,6 +7,10 @@ use std::time::Duration;
 
 use mtxdb::csr_adjacency::{sync_all_tails, CsrAdjacency};
 use mtxdb::edge_log::EdgeLog;
+use mtxdb::interop::{
+    decode_state_group_refcount, encode_state_group_refcount, event_state_group_runs,
+    homeserver_pool_policies, homeserver_runs_on_disk, state_group_refcount_id,
+};
 use mtxdb::short_id::{GraphReader, ReadOnlyGraph};
 use mtxdb::storage::{DigestAlgorithm, StorageError};
 use mtxdb::{
@@ -255,22 +259,19 @@ fn check_already_open(path: &str) -> PyResult<bool> {
     }
 }
 
-/// Serialize all read-modify-write cycles through the embedded engine.
-/// The mtxdb `StorageEngine` trait has no atomic increment or transaction API,
-/// so we hold this across get→put_many for counters.
-/// Only one SQL transaction runs at a time via the DB pool, so contention is
-/// negligible.
+/// Serialize state-group reference count updates in this process, so that two
+/// of them wait for each other instead of making each other's commit stale.
 pub(crate) static RMW_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
-struct RepointTestHook {
-    event_id: String,
+struct StateGroupTestHook {
+    event: NodeId,
     staged: std::sync::mpsc::Sender<()>,
     resume: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(test)]
-static REPOINT_TEST_HOOK: Mutex<Option<RepointTestHook>> = Mutex::new(None);
+static STATE_GROUP_TEST_HOOK: Mutex<Option<StateGroupTestHook>> = Mutex::new(None);
 
 /// Semantic counters for state-group refcount RMWs. These deliberately live
 /// beside the Synapse wrapper rather than in generic mtxdb runtime stats:
@@ -2063,19 +2064,23 @@ mod wal_env_tests {
 
     #[test]
     fn wal_matrix_pool_policies_disable_state_and_server_info_compression() {
-        let policies = super::synapse_pool_policies();
+        let policies = mtxdb::interop::homeserver_pool_policies();
         assert!(!policies.for_shard(ShardType::State).compress);
         assert!(policies.for_shard(ShardType::EventDag).compress);
         assert!(!policies.for_shard(ShardType::ServerInfo).compress);
     }
 }
 
-/// The mtxdb Matrix pool policies, unmodified.
-///
-/// Edge records share the State pool, whose default policy already keeps
-/// compression off for their small, dense payloads, so no override is needed.
-fn synapse_pool_policies() -> mtxdb::PoolPolicies {
-    mtxdb::matrix_pool_policies()
+/// What to add to a failed open if the store predates the sorted-run
+/// event-to-state-group collection, or nothing if that is not the cause.
+fn old_format_hint(root: &std::path::Path) -> &'static str {
+    let has_runs = DatabaseLayout::open_read_only(root.to_path_buf())
+        .and_then(|layout| homeserver_runs_on_disk(&layout.pool_path(ShardType::State)));
+    if matches!(has_runs, Ok(None)) {
+        " (this store may be in an old format: convert it with `mtxdb migrate-format`)"
+    } else {
+        ""
+    }
 }
 
 #[pyfunction]
@@ -2095,13 +2100,16 @@ pub fn open_client(py: Python<'_>, path: String) -> PyResult<()> {
         // shared WAL and writer lock. Open the root once so each pool attaches
         // as a shared member; opening the pools individually would make the
         // second pool try to acquire the root lock a second time.
-        let shared_database =
-            Database::open_with_policies(std::path::PathBuf::from(&path), synapse_pool_policies())
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "failed to open shared mtxdb database: {e}"
-                    ))
-                })?;
+        let shared_database = Database::open_with_policies(
+            std::path::PathBuf::from(&path),
+            homeserver_pool_policies(),
+        )
+        .map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "failed to open shared mtxdb database: {e}{}",
+                old_format_hint(std::path::Path::new(&path))
+            ))
+        })?;
         let shared_database = Arc::new(shared_database);
         // Rebuild CSR rows a crash left behind (the edge log is journaled with
         // the WAL, the tail is not) before anything can read or write.
@@ -2231,22 +2239,37 @@ pub fn open_client_read_only(py: Python<'_>, path: String) -> PyResult<()> {
                     "failed to resolve mtxdb {name} pool directory: {e}"
                 ))
             })?;
-            let store = if wal_enabled() {
-                PackfileStorage::open_read_committed_shared(
-                    pool_dir.clone(),
+            let config = mtxdb::RuntimeConfig::default();
+            // Without WAL, workers read the durable pack/index snapshot.
+            // They intentionally do not observe uncheckpointed writer
+            // mutations; this keeps WAL-disabled operation independent of
+            // a root wal.bin file.
+            let store = match (pool == ShardType::State, wal_enabled()) {
+                (true, true) => PackfileStorage::open_read_committed_shared_with_run_collection(
+                    pool_dir,
                     layout.shared_wal_path(),
                     pool,
-                )
-            } else {
-                // Without WAL, workers read the durable pack/index snapshot.
-                // They intentionally do not observe uncheckpointed writer
-                // mutations; this keeps WAL-disabled operation independent of
-                // a root wal.bin file.
-                PackfileStorage::open_read_only(pool_dir.clone()).map_err(StorageError::Io)
+                    &config,
+                    event_state_group_runs(),
+                ),
+                (true, false) => PackfileStorage::open_read_only_with_run_collection(
+                    pool_dir,
+                    &config,
+                    event_state_group_runs(),
+                ),
+                (false, true) => PackfileStorage::open_read_committed_shared(
+                    pool_dir,
+                    layout.shared_wal_path(),
+                    pool,
+                ),
+                (false, false) => {
+                    PackfileStorage::open_read_only(pool_dir).map_err(StorageError::Io)
+                }
             }
             .map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "failed to open mtxdb {name} pool read-only: {e}"
+                    "failed to open mtxdb {name} pool read-only: {e}{}",
+                    old_format_hint(std::path::Path::new(&path))
                 ))
             })?;
             Ok(Arc::new(store))
@@ -4073,39 +4096,75 @@ pub fn materialize_state_hamts(
     })
 }
 
-/// Key for the embedded `event_id -> state_group` mapping, matching
-/// `_event_to_state_group_key` in `embedded_event_to_state_group.py`.
-fn event_to_state_group_key(event_id: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(b"event_to_state_group:".len() + event_id.len());
-    key.extend_from_slice(b"event_to_state_group:");
-    key.extend_from_slice(event_id.as_bytes());
-    key
+/// How many mapping changes go in one transaction.
+const STATE_GROUP_CHANGES_PER_TRANSACTION: usize = 5_000;
+
+fn decode_event_state_group(bytes: &[u8]) -> Result<i64, StorageError> {
+    bytes
+        .try_into()
+        .map(i64::from_be_bytes)
+        .map_err(|_| StorageError::Corrupt("invalid event_to_state_group record".to_owned()))
 }
 
-/// Key for one state group's event reference count, matching
-/// `_state_group_refcount_key` in `embedded_event_to_state_group.py`.
-fn state_group_refcount_key(state_group: i64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(b"state_group_refcount:".len() + 8);
-    key.extend_from_slice(b"state_group_refcount:");
-    key.extend_from_slice(&state_group.to_be_bytes());
-    key
-}
-
-/// Atomically point an event at a different state group and move the state
-/// group reference counts with it.
-///
-/// The mapping write and both counter updates are staged in one mtxdb
-/// transaction, so a crash or error cannot expose the new mapping with the
-/// old reference counts (or only half of a decrement/increment pair). The
-/// engine's `increment_counters` stages the version preconditions, so a
-/// concurrent counter writer makes the commit stale; that retries the whole
-/// operation (the primitive itself never retries).
+/// Read each event's state group; `None` for an event without one.
 #[pyfunction]
-pub fn repoint_event_state_group(
+pub fn get_event_state_groups(
     py: Python<'_>,
-    event_id: String,
-    state_group: i64,
-) -> PyResult<Option<i64>> {
+    event_ids: Vec<String>,
+) -> PyResult<Vec<Option<i64>>> {
+    py.detach(|| {
+        let nodes: Vec<NodeId> = event_ids.iter().map(|id| event_node_id(id)).collect();
+        state_db()?
+            .get_read_committed(&event_state_group_runs().collection_id, &nodes)
+            .and_then(|found| {
+                found
+                    .into_iter()
+                    .map(|data| {
+                        data.map(|data| decode_event_state_group(&data.bytes))
+                            .transpose()
+                    })
+                    .collect()
+            })
+            .map_err(map_read_storage_error)
+    })
+}
+
+/// Read how many events reference each state group.
+#[pyfunction]
+pub fn get_state_group_refcounts(py: Python<'_>, state_groups: Vec<i64>) -> PyResult<Vec<i64>> {
+    py.detach(|| {
+        let nodes: Vec<NodeId> = state_groups
+            .iter()
+            .map(|group| state_group_refcount_id(*group))
+            .collect();
+        state_db()?
+            .get_read_committed(&kv_room_id(), &nodes)
+            .and_then(|found| {
+                state_groups
+                    .iter()
+                    .zip(found)
+                    .map(|(group, data)| {
+                        data.map_or(Ok(0), |data| {
+                            decode_state_group_refcount(*group, &data.bytes)
+                        })
+                    })
+                    .collect()
+            })
+            .map_err(map_read_storage_error)
+    })
+}
+
+/// Point events at state groups (`None` removes the mapping) and move the
+/// state groups' reference counts with them.
+///
+/// Every mapping is written in the same mtxdb transaction as the counts it
+/// changes, so a crash or error cannot leave a count that disagrees with the
+/// mappings. A count moves only when a mapping really changes, so repeating a
+/// call is harmless. If an event is listed twice, the last entry wins.
+///
+/// A large call is split into several transactions, each complete in itself.
+#[pyfunction]
+pub fn set_event_state_groups(py: Python<'_>, changes: Vec<(String, Option<i64>)>) -> PyResult<()> {
     assert_writable()?;
     py.detach(|| {
         let _guard = RMW_LOCK
@@ -4114,93 +4173,128 @@ pub fn repoint_event_state_group(
         let pools = pools()?;
         let database = pools.shared_database.as_ref().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err(
-                "mtxdb repoint requires the shared WAL opened by open_client",
+                "mtxdb state group writes require the shared WAL opened by open_client",
             )
         })?;
-        let collection = kv_room_id();
-        let mapping_node = kv_node_id(&event_to_state_group_key(&event_id));
-        let new_mapping = NodeData::new(bytes::Bytes::copy_from_slice(&state_group.to_be_bytes()));
+        let wanted: BTreeMap<NodeId, Option<i64>> = changes
+            .into_iter()
+            .map(|(event_id, group)| (event_node_id(&event_id), group))
+            .collect();
+        let wanted: Vec<_> = wanted.into_iter().collect();
 
         // A racing writer can make several consecutive reads stale before
         // either side gets a quiet commit window. Each retry is cheap, so keep
         // enough headroom for a hot counter without turning contention into a
         // hard error.
         const MAX_ATTEMPTS: usize = 64;
-        for attempt in 0..MAX_ATTEMPTS {
-            let txn = database.begin_transaction();
-            let (records, versions) = txn
-                .get_with_record_versions(ShardType::State, &collection, &[mapping_node])
-                .map_err(|e| map_transaction_error("read event_to_state_group", e))?;
-            txn.expect_record_version(ShardType::State, collection, mapping_node, versions[0])
-                .map_err(|e| map_transaction_io_error("expect event_to_state_group version", e))?;
-
-            let old = match records[0].as_ref() {
-                Some(data) if data.bytes.is_empty() => None,
-                Some(data) => {
-                    let bytes: [u8; 8] = data.bytes.as_ref().try_into().map_err(|_| {
-                        pyo3::exceptions::PyRuntimeError::new_err(
-                            "invalid event_to_state_group record",
-                        )
-                    })?;
-                    Some(i64::from_be_bytes(bytes))
+        for chunk in wanted.chunks(STATE_GROUP_CHANGES_PER_TRANSACTION) {
+            let mut attempt = 1;
+            while let Err(error) = set_event_state_groups_once(database, chunk) {
+                let retryable = matches!(error, StorageError::StaleRead { .. })
+                    || is_retryable_contention(&error);
+                if !retryable || attempt == MAX_ATTEMPTS {
+                    return Err(map_transaction_error("set event state groups", error));
                 }
-                None => None,
-            };
-
-            txn.put(ShardType::State, collection, mapping_node, &new_mapping)
-                .map_err(|e| map_transaction_io_error("stage event_to_state_group", e))?;
-
-            // The engine owns the counter read-modify-write and its conflict
-            // tracking; a concurrent writer surfaces as a stale commit below.
-            if old != Some(state_group) {
-                let mut deltas: Vec<(NodeId, i64)> = Vec::with_capacity(2);
-                if let Some(old) = old {
-                    deltas.push((kv_node_id(&state_group_refcount_key(old)), -1));
-                }
-                deltas.push((kv_node_id(&state_group_refcount_key(state_group)), 1));
-                txn.increment_counters(ShardType::State, collection, &deltas)
-                    .map_err(|e| map_transaction_error("increment state_group_refcount", e))?;
-            }
-
-            #[cfg(test)]
-            if attempt == 0 {
-                // Only consume a hook meant for this event: concurrent or
-                // unrelated repoints must not swallow the test's rendezvous.
-                let hook = {
-                    let mut guard = REPOINT_TEST_HOOK.lock().ok();
-                    let matches = guard.as_ref().is_some_and(|slot| {
-                        slot.as_ref().is_some_and(|hook| hook.event_id == event_id)
-                    });
-                    if matches {
-                        guard.as_mut().and_then(|slot| slot.take())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(hook) = hook {
-                    // Channels, not barriers: if the test side is gone, neither
-                    // call can block forever.
-                    let _ = hook.staged.send(());
-                    let _ = hook.resume.recv();
-                }
-            }
-
-            match txn.commit() {
-                Ok(()) => return Ok(old),
-                Err(StorageError::StaleRead { .. }) if attempt + 1 < MAX_ATTEMPTS => {
-                    std::thread::yield_now();
-                }
-                Err(error) if attempt + 1 < MAX_ATTEMPTS && is_retryable_contention(&error) => {
-                    std::thread::yield_now();
-                }
-                Err(error) => return Err(map_transaction_error("commit", error)),
+                attempt += 1;
+                std::thread::yield_now();
             }
         }
-
-        Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "mtxdb repoint_event_state_group did not settle after repeated contention",
-        ))
+        Ok(())
     })
+}
+
+/// One attempt at [`set_event_state_groups`] in a single transaction.
+fn set_event_state_groups_once(
+    database: &Database,
+    wanted: &[(NodeId, Option<i64>)],
+) -> Result<(), StorageError> {
+    let state = ShardType::State;
+    let mappings = event_state_group_runs().collection_id;
+    let counters = kv_room_id();
+    let txn = database.begin_transaction();
+
+    let nodes: Vec<NodeId> = wanted.iter().map(|(node, _)| *node).collect();
+    let (records, versions) = txn.get_with_record_versions(state, &mappings, &nodes)?;
+    let mut removed = Vec::new();
+    let mut deltas: BTreeMap<i64, i64> = BTreeMap::new();
+    for (((node, new), record), version) in wanted.iter().zip(records).zip(versions) {
+        let old = record
+            .map(|data| decode_event_state_group(&data.bytes))
+            .transpose()?;
+        if old == *new {
+            continue;
+        }
+        txn.expect_record_version(state, mappings, *node, version)
+            .map_err(StorageError::Io)?;
+        if let Some(old) = old {
+            *deltas.entry(old).or_default() -= 1;
+        }
+        if let Some(new) = new {
+            *deltas.entry(*new).or_default() += 1;
+            let value = NodeData::from_slice(&new.to_be_bytes());
+            txn.put(state, mappings, *node, &value)
+                .map_err(StorageError::Io)?;
+        } else {
+            removed.push(*node);
+        }
+    }
+    if deltas.is_empty() {
+        return txn.abort();
+    }
+    txn.remove_many(state, mappings, &removed)
+        .map_err(StorageError::Io)?;
+
+    deltas.retain(|_, delta| *delta != 0);
+    let nodes: Vec<NodeId> = deltas
+        .keys()
+        .map(|group| state_group_refcount_id(*group))
+        .collect();
+    let (records, versions) = txn.get_with_record_versions(state, &counters, &nodes)?;
+    for ((((group, delta), node), record), version) in
+        deltas.iter().zip(&nodes).zip(records).zip(versions)
+    {
+        let old = match record {
+            Some(data) => {
+                REFCOUNT_EXISTING.fetch_add(1, Ordering::Relaxed);
+                decode_state_group_refcount(*group, &data.bytes)?
+            }
+            None => {
+                REFCOUNT_INITS.fetch_add(1, Ordering::Relaxed);
+                0
+            }
+        };
+        let count = old + delta;
+        if count < 0 {
+            return Err(StorageError::Corrupt(format!(
+                "state group {group} has fewer counted references than events"
+            )));
+        }
+        txn.expect_record_version(state, counters, *node, version)
+            .map_err(StorageError::Io)?;
+        if count == 0 {
+            txn.remove(state, counters, *node)
+        } else {
+            let value = NodeData::from_slice(&encode_state_group_refcount(*group, count));
+            txn.put(state, counters, *node, &value)
+        }
+        .map_err(StorageError::Io)?;
+    }
+
+    #[cfg(test)]
+    {
+        // Only consume a hook meant for one of these events: unrelated writes
+        // must not swallow the test's rendezvous.
+        let hook = STATE_GROUP_TEST_HOOK.lock().ok().and_then(|mut slot| {
+            slot.take_if(|hook| wanted.iter().any(|(node, _)| *node == hook.event))
+        });
+        if let Some(hook) = hook {
+            // Channels, not barriers: if the test side is gone, neither call
+            // can block forever.
+            let _ = hook.staged.send(());
+            let _ = hook.resume.recv();
+        }
+    }
+    txn.commit()
 }
 
 pub type PySelectiveQuery = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<(String, String)>);
@@ -4235,63 +4329,6 @@ pub fn lookup_state_hamts(
 }
 
 pub type PyRootRecord = (i64, Vec<u8>, Vec<u8>, String, Vec<u8>);
-
-#[pyfunction]
-pub fn increment_counters_batch(pairs: Vec<(Vec<u8>, i64)>) -> PyResult<Vec<i64>> {
-    assert_writable()?;
-    Python::attach(|py| {
-        py.detach(|| {
-            let _guard = RMW_LOCK.lock().map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("lock poison: {e}"))
-            })?;
-            let engine = state_db()?;
-            let room_id = kv_room_id();
-            let mut results = Vec::with_capacity(pairs.len());
-            let mut puts = Vec::with_capacity(pairs.len());
-
-            for (key, delta) in pairs {
-                let node_id = kv_node_id(&key);
-                let current = match engine.get(&room_id, &node_id) {
-                    Ok(Some(data)) => {
-                        if key.starts_with(b"state_group_refcount:") {
-                            REFCOUNT_EXISTING.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if data.bytes.len() == 8 {
-                            i64::from_be_bytes(data.bytes.as_ref().try_into().unwrap())
-                        } else {
-                            0
-                        }
-                    }
-                    Ok(None) => {
-                        if key.starts_with(b"state_group_refcount:") {
-                            REFCOUNT_INITS.fetch_add(1, Ordering::Relaxed);
-                        }
-                        0
-                    }
-                    Err(e) => {
-                        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "mtxdb get error reading counter: {e}"
-                        )))
-                    }
-                };
-                let new_value = current + delta;
-                results.push(new_value);
-                puts.push((
-                    node_id,
-                    NodeData::new(bytes::Bytes::copy_from_slice(&new_value.to_be_bytes())),
-                ));
-            }
-
-            if !puts.is_empty() {
-                engine.put_many(&room_id, &puts).map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!("mtxdb put error: {e}"))
-                })?;
-            }
-
-            Ok(results)
-        })
-    })
-}
 
 /// Batch-read HAMT nodes from the native mtxdb store using the same
 /// `(room_prefix, structural_hash)` key encoding that `put_state_hamt_nodes`
@@ -5125,8 +5162,9 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(delete_state_hamt_roots_for_room, m)?)?;
     m.add_function(wrap_pyfunction!(put_room_index, m)?)?;
     m.add_function(wrap_pyfunction!(get_room_index, m)?)?;
-    m.add_function(wrap_pyfunction!(increment_counters_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(repoint_event_state_group, m)?)?;
+    m.add_function(wrap_pyfunction!(get_event_state_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(get_state_group_refcounts, m)?)?;
+    m.add_function(wrap_pyfunction!(set_event_state_groups, m)?)?;
     m.add_function(wrap_pyfunction!(sync, m)?)?;
     m.add_function(wrap_pyfunction!(sync_state, m)?)?;
     m.add_function(wrap_pyfunction!(sync_event_dag, m)?)?;
@@ -5478,163 +5516,124 @@ pub(crate) mod test_store {
         assert_eq!(roots, vec![Some(value)]);
     }
 
-    #[test]
-    fn repoint_event_state_group_moves_mapping_and_refcounts() {
-        ensure_open();
-        let event_id = "$repoint-atomic";
-        let old_group: i64 = 71;
-        let new_group: i64 = 72;
-        let collection = kv_room_id();
-
-        batch_put_impl(vec![
-            (
-                event_to_state_group_key(event_id),
-                old_group.to_be_bytes().to_vec(),
-            ),
-            (
-                state_group_refcount_key(old_group),
-                3i64.to_be_bytes().to_vec(),
-            ),
-        ])
-        .expect("seed mapping and old refcount");
-
-        let read_group = |key: Vec<u8>| -> Option<i64> {
-            state_db()
-                .expect("state db")
-                .get_read_committed(&collection, &[kv_node_id(&key)])
-                .expect("read record")
-                .remove(0)
-                .filter(|data| !data.bytes.is_empty())
-                .map(|data| i64::from_be_bytes(data.bytes.as_ref().try_into().unwrap()))
-        };
-
-        let old = pyo3::Python::attach(|py| {
-            repoint_event_state_group(py, event_id.to_owned(), new_group)
-        })
-        .expect("repoint");
-        assert_eq!(old, Some(old_group));
-        assert_eq!(
-            read_group(event_to_state_group_key(event_id)),
-            Some(new_group)
-        );
-        assert_eq!(read_group(state_group_refcount_key(old_group)), Some(2));
-        assert_eq!(read_group(state_group_refcount_key(new_group)), Some(1));
-
-        // Repeating the same repoint must not move either counter again.
-        let old = pyo3::Python::attach(|py| {
-            repoint_event_state_group(py, event_id.to_owned(), new_group)
-        })
-        .expect("idempotent repoint");
-        assert_eq!(old, Some(new_group));
-        assert_eq!(read_group(state_group_refcount_key(old_group)), Some(2));
-        assert_eq!(read_group(state_group_refcount_key(new_group)), Some(1));
-
-        // A previously unmapped event only adds a reference to its new group.
-        let missing_event_id = "$repoint-atomic-missing";
-        let old = pyo3::Python::attach(|py| {
-            repoint_event_state_group(py, missing_event_id.to_owned(), 73)
-        })
-        .expect("insert repoint");
-        assert_eq!(old, None);
-        assert_eq!(
-            read_group(event_to_state_group_key(missing_event_id)),
-            Some(73)
-        );
-        assert_eq!(read_group(state_group_refcount_key(73)), Some(1));
-
-        // A malformed refcount must abort the whole rewrite rather than being
-        // treated as zero and silently resetting the counter.
-        let corrupt_event_id = "$repoint-atomic-corrupt";
-        batch_put_impl(vec![
-            (
-                event_to_state_group_key(corrupt_event_id),
-                74i64.to_be_bytes().to_vec(),
-            ),
-            (state_group_refcount_key(74), vec![1, 2, 3]),
-        ])
-        .expect("seed corrupt refcount");
-        let result = pyo3::Python::attach(|py| {
-            repoint_event_state_group(py, corrupt_event_id.to_owned(), 75)
-        });
-        assert!(result.is_err());
-        assert_eq!(
-            read_group(event_to_state_group_key(corrupt_event_id)),
-            Some(74)
-        );
+    fn set_groups(changes: &[(&str, Option<i64>)]) -> pyo3::PyResult<()> {
+        let changes = changes
+            .iter()
+            .map(|(event_id, group)| ((*event_id).to_owned(), *group))
+            .collect();
+        pyo3::Python::attach(|py| set_event_state_groups(py, changes))
     }
 
-    /// Force a counter write between the repoint's versioned read and commit.
-    /// The first commit must be stale, and the helper must retry the whole operation.
+    fn groups(event_ids: &[&str]) -> Vec<Option<i64>> {
+        let ids = event_ids.iter().map(|id| (*id).to_owned()).collect();
+        pyo3::Python::attach(|py| get_event_state_groups(py, ids)).expect("read mappings")
+    }
+
+    fn counts(state_groups: &[i64]) -> Vec<i64> {
+        pyo3::Python::attach(|py| get_state_group_refcounts(py, state_groups.to_vec()))
+            .expect("read counts")
+    }
+
     #[test]
-    fn repoint_event_state_group_retries_stale_counter_commits() {
+    fn state_group_changes_move_mappings_and_counts_together() {
         ensure_open();
-        let (old_group, new_group): (i64, i64) = (81, 82);
-        let event_id = "$repoint-race-one";
-        let collection = kv_room_id();
-        batch_put_impl(vec![
-            (
-                event_to_state_group_key(event_id),
-                old_group.to_be_bytes().to_vec(),
-            ),
-            (
-                state_group_refcount_key(old_group),
-                1i64.to_be_bytes().to_vec(),
-            ),
-        ])
-        .expect("seed mapping and old refcount");
+        let [a, b, c] = ["$sg-a", "$sg-b", "$sg-c"];
+        set_groups(&[(a, Some(71)), (b, Some(71)), (c, Some(72))]).expect("insert");
+        assert_eq!(groups(&[c, a, "$sg-none"]), [Some(72), Some(71), None]);
+        assert_eq!(counts(&[71, 72, 73]), [2, 1, 0]);
+
+        // Repeating a write does not count the event twice.
+        set_groups(&[(a, Some(71)), (c, Some(72))]).expect("repeat");
+        assert_eq!(counts(&[71, 72]), [2, 1]);
+
+        // One call can move, remove and swap. The last entry for an event wins.
+        set_groups(&[(a, Some(99)), (a, Some(72)), (b, None), (c, Some(71))]).expect("change");
+        assert_eq!(groups(&[a, b, c]), [Some(72), None, Some(71)]);
+        assert_eq!(counts(&[71, 72, 99]), [1, 1, 0]);
+
+        // Removing an event without a mapping changes nothing.
+        set_groups(&[(b, None), ("$sg-none", None)]).expect("remove nothing");
+        set_groups(&[(a, None), (c, None)]).expect("remove all");
+        assert_eq!(groups(&[a, b, c]), [None, None, None]);
+        assert_eq!(counts(&[71, 72]), [0, 0]);
+    }
+
+    #[test]
+    fn a_large_state_group_change_spans_transactions() {
+        ensure_open();
+        let total = STATE_GROUP_CHANGES_PER_TRANSACTION + 10;
+        let ids: Vec<String> = (0..total).map(|n| format!("$sg-large-{n}")).collect();
+        let put: Vec<_> = ids.iter().map(|id| (id.as_str(), Some(76))).collect();
+        set_groups(&put).expect("insert");
+        assert_eq!(counts(&[76]), [i64::try_from(total).unwrap()]);
+        let remove: Vec<_> = ids.iter().map(|id| (id.as_str(), None)).collect();
+        set_groups(&remove).expect("remove");
+        assert_eq!(counts(&[76]), [0]);
+    }
+
+    /// A malformed count must abort the whole change, not be taken as zero.
+    #[test]
+    fn a_malformed_count_leaves_the_mapping_alone() {
+        ensure_open();
+        let event_id = "$sg-corrupt";
+        set_groups(&[(event_id, Some(74))]).expect("insert");
+        batch_put_impl(vec![(
+            [b"state_group_refcount:".as_slice(), &74_i64.to_be_bytes()].concat(),
+            1_i64.to_be_bytes().to_vec(),
+        )])
+        .expect("overwrite the count");
+        assert!(set_groups(&[(event_id, Some(75))]).is_err());
+        assert_eq!(groups(&[event_id]), [Some(74)]);
+        assert_eq!(counts(&[75]), [0]);
+    }
+
+    /// Force a count write between the versioned read and the commit. The
+    /// first commit must be stale, and the whole change must be retried.
+    #[test]
+    fn a_stale_state_group_commit_is_retried() {
+        ensure_open();
+        let event_id = "$sg-race";
+        set_groups(&[(event_id, Some(81))]).expect("insert");
 
         let (staged_tx, staged_rx) = std::sync::mpsc::channel::<()>();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
-        *REPOINT_TEST_HOOK.lock().expect("test hook lock") = Some(RepointTestHook {
-            event_id: event_id.to_owned(),
+        *STATE_GROUP_TEST_HOOK.lock().expect("test hook lock") = Some(StateGroupTestHook {
+            event: event_node_id(event_id),
             staged: staged_tx,
             resume: resume_rx,
         });
-        let event_id_owned = event_id.to_owned();
-        let worker = std::thread::spawn(move || {
-            pyo3::Python::attach(|py| repoint_event_state_group(py, event_id_owned, new_group))
-        });
+        let worker = std::thread::spawn(move || set_groups(&[(event_id, Some(82))]));
 
-        // The repoint has read and staged both counters, but cannot publish
-        // yet. If the worker exits before staging (so the hook never fires),
-        // report its result instead of blocking the test forever.
+        // If the worker exits before staging, report its result instead of
+        // blocking the test forever.
         if staged_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .is_err()
         {
             drop(resume_tx);
             let result = worker.join().expect("worker panicked before staging");
-            panic!("repoint finished without staging a commit: {result:?}");
+            panic!("the change finished without staging a commit: {result:?}");
         }
         let pools = pools().expect("pools");
         let database = pools.shared_database.as_ref().expect("shared database");
-        let target_node = kv_node_id(&state_group_refcount_key(new_group));
         let writer = database.begin_transaction();
         let writer_result = writer
-            .increment_counters(ShardType::State, collection, &[(target_node, 1)])
-            .map(|_| ())
+            .put(
+                ShardType::State,
+                kv_room_id(),
+                state_group_refcount_id(82),
+                &NodeData::from_slice(&encode_state_group_refcount(82, 1)),
+            )
+            .map_err(StorageError::Io)
             .and_then(|()| writer.commit());
-        // Always let the repoint resume, so a failed competing write cannot
-        // leave the worker blocked.
-        resume_tx.send(()).expect("resume the repoint");
+        // Always let the worker resume, so a failed competing write cannot
+        // leave it blocked.
+        resume_tx.send(()).expect("resume the change");
         writer_result.expect("concurrent writer commits first");
 
-        assert_eq!(
-            worker.join().expect("join").expect("repoint"),
-            Some(old_group)
-        );
-        let read = |key: Vec<u8>| -> i64 {
-            let record = state_db()
-                .expect("state db")
-                .get_read_committed(&collection, &[kv_node_id(&key)])
-                .expect("read")
-                .remove(0)
-                .expect("present");
-            i64::from_be_bytes(record.bytes.as_ref().try_into().unwrap())
-        };
-        assert_eq!(read(event_to_state_group_key(event_id)), new_group);
-        assert_eq!(read(state_group_refcount_key(old_group)), 0);
-        assert_eq!(read(state_group_refcount_key(new_group)), 2);
+        worker.join().expect("join").expect("change");
+        assert_eq!(groups(&[event_id]), [Some(82)]);
+        assert_eq!(counts(&[81, 82]), [0, 2]);
     }
 }
 

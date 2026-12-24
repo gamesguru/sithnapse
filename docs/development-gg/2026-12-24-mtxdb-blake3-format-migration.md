@@ -52,9 +52,8 @@ Implement items 1–5 as one format change and one mtxdb-only migration:
    reads back equal.
 
 5. Move `event_to_state_group` out of flat-KV into sorted runs, in this same
-   change and migration. Worker support is built in mtxdb. The sithnapse and
-   migration parts are not built yet, so the format is not final and must not be
-   run on prod.
+   change and migration. The mapping and its state-group refcount change in one
+   transaction.
 
 ## Auth edges in CSR (2026-12-24)
 
@@ -140,9 +139,12 @@ cost of point reads in a sealed segment, not multi-megabyte readahead.
 - The old SHA-256 `scripts-dev/gg/migrate_mtxdb.py`,
   `dump_desalt-*`/`restore_desalt-*` and `rehearse_upgrade.sh` flow remain
   historical tooling only; they are not the BLAKE3 migration.
-- Item 5 (`event_to_state_group` in sorted runs): mtxdb worker support is built.
-  Sithnapse and `migrate-format` still use flat-KV and must be changed before
-  the first migration.
+- Item 5 (`event_to_state_group` in sorted runs): built in mtxdb, sithnapse and
+  `migrate-format`, which recounts the refcounts from the mappings. The `mtxdb`
+  CLI commands that write to a single pool (`put`, `repack`, `sync`, deletes)
+  refuse the State pool for now.
+- Not final yet: whether auth closures are stored in the event record is still
+  being designed. Do not migrate production data until that is settled.
 
 ## Remaining before prod use
 

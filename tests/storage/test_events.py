@@ -22,6 +22,7 @@
 import json
 import logging
 from collections.abc import Iterable
+from typing import Any
 from unittest import mock
 
 from twisted.internet.testing import MemoryReactor
@@ -46,11 +47,12 @@ from synapse.storage.databases.main.embedded_event_auth_chains import (
     get_auth_event_ids_batch,
 )
 from synapse.storage.databases.main.embedded_event_status import get_event_statuses
-from synapse.types import StateMap
+from synapse.types import JsonDict, StateMap
 from synapse.util.clock import Clock
 
 from tests.storage.event_status import assert_statuses_match_sql
 from tests.test_utils.event_builders import make_test_event, make_test_pdu_event
+from tests.test_utils.event_injection import inject_event
 from tests.unittest import HomeserverTestCase, skip_unless
 from tests.utils import EMBEDDED_DB_ENGINE
 
@@ -650,6 +652,82 @@ class EventsTestCase(HomeserverTestCase):
         self._stage_json_in_persist(committed, fail=False)
         self.assertFalse(self._json_present(failed))
         self.assertTrue(self._json_present(committed))
+
+    def test_message_merging_two_branches_resolves_state_events_only(self) -> None:
+        """A message with two prev events gets the resolution of the state at each.
+
+        The auth difference is worked out from the state events in those state sets.
+        Neither the merging message nor the messages it follows take part in it.
+        """
+        user_id = self.register_user("merger", "pass")
+        token = self.login("merger", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=token, room_version="10")
+        store = self.hs.get_datastores().main
+
+        def inject(
+            prevs: list[str], type: str, content: JsonDict, **kwargs: Any
+        ) -> str:
+            event = self.get_success(
+                inject_event(
+                    self.hs,
+                    prev_event_ids=prevs,
+                    room_id=room_id,
+                    sender=user_id,
+                    type=type,
+                    content=content,
+                    **kwargs,
+                )
+            )
+            # Give the next event a later timestamp.
+            self.reactor.advance(1)
+            return event.event_id
+
+        def message(prevs: list[str], body: str) -> str:
+            return inject(prevs, "m.room.message", {"msgtype": "m.text", "body": body})
+
+        fork = message(
+            list(self.get_success(store.get_latest_event_ids_in_room(room_id))), "fork"
+        )
+
+        # One branch changes the power levels and then the topic. The other changes
+        # the topic later, but under the old power levels, so its topic loses. The
+        # branches are first resolved when the second one arrives, and the result
+        # is cached, so watch from here rather than only around the merge.
+        with mock.patch.object(
+            store,
+            "get_auth_chain_difference_extended",
+            wraps=store.get_auth_chain_difference_extended,
+        ) as difference:
+            power = inject(
+                [fork],
+                "m.room.power_levels",
+                {"users": {user_id: 100}, "events_default": 10},
+                state_key="",
+            )
+            topic_1 = inject([power], "m.room.topic", {"topic": "1"}, state_key="")
+            tip_1 = message([topic_1], "tip 1")
+            topic_2 = inject([fork], "m.room.topic", {"topic": "2"}, state_key="")
+            tip_2 = message([topic_2], "tip 2")
+            merge = message([tip_1, tip_2], "merge")
+
+        difference.assert_called()
+        compared = {
+            event_id
+            for call in difference.call_args_list
+            for state_set in call.args[1]
+            for event_id in state_set
+        }
+        # `topic_2` was still being persisted when the branches were resolved, so the
+        # resolver used the auth events it cites in its place.
+        self.assertLessEqual({power, topic_1}, compared)
+        self.assertFalse(compared & {fork, tip_1, tip_2, merge})
+
+        # Read back through the stored event to state group mapping.
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_state_ids_for_event(merge)
+        )
+        self.assertEqual(state[("m.room.power_levels", "")], power)
+        self.assertEqual(state[("m.room.topic", "")], topic_1)
 
     def test_get_senders_for_event_ids(self) -> None:
         """Tests the `get_senders_for_event_ids` storage function."""

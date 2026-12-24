@@ -41,6 +41,15 @@ echo "--- Generate the signing key"
 # Generate the server's signing key.
 uv run synapse_homeserver --generate-keys -c .ci/sqlite-config.yaml
 
+echo "--- Seed the BLAKE3 mtxdb event records from the SQL fixture"
+
+# The checked-in SQL fixture predates BLAKE3 event records and the State-pool
+# run collection. Seed event bodies and locators with the production record
+# writer before any command opens the embedded store; the helper verifies the
+# records and writes the format marker last. The later migrations populate the
+# HAMT, status, and CSR data that export-data needs.
+uv run python .ci/scripts/prepare_export_data_mtxdb.py --config "$SQLITE_EXPORT_CONFIG"
+
 echo "--- Prepare test database"
 
 # Upgrade the fixture with mtxdb enabled so the state HAMT backfill is written
