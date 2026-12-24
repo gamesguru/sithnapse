@@ -216,6 +216,11 @@ class RetryDestinationLimiter:
         self.backoff_on_failure = backoff_on_failure
         self.backoff_on_all_error_codes = backoff_on_all_error_codes
 
+        # Set while it isn't yet known whether the request succeeded, e.g. as the
+        # response body is still to be parsed. Leaving the context without an
+        # exception then does nothing; an exception still counts as a failure.
+        self.defer_success = False
+
         self.notifier = notifier
         self.replication_client = replication_client
 
@@ -270,6 +275,9 @@ class RetryDestinationLimiter:
         previously_failing = bool(self.failure_ts)
 
         if success:
+            if self.defer_success:
+                return
+
             # We connected successfully.
             if not self.retry_interval:
                 return

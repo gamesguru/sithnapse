@@ -431,8 +431,14 @@ async def _handle_response(
     return value
 
 
+@attr.s(slots=True, auto_attribs=True)
+class _PendingBackoff:
+    """Holds the retry limiter of a request whose response is still to be parsed."""
+
+    limiter: synapse.util.retryutils.RetryDestinationLimiter | None = None
+
+
 async def _handle_response_with_backoff(
-    hs: "HomeServer",
     clock: Clock,
     reactor: IReactorTime,
     timeout_sec: float,
@@ -440,50 +446,31 @@ async def _handle_response_with_backoff(
     response: IResponse,
     start_ms: int,
     parser: ByteParser[T],
-    ignore_backoff: bool = False,
-    backoff_on_failure: bool = True,
+    pending_backoff: _PendingBackoff,
 ) -> T:
-    """Parse a federation response and mark malformed responses as failures.
+    """Parse a federation response, and only then record whether the request worked.
 
-    The HTTP request's destination limiter is exited as soon as response headers
-    arrive. Parsing (including Content-Type validation) happens afterwards, so a
-    2xx response with malformed headers/body would otherwise count as a success
-    and clear any existing destination backoff. Treat response parsing failures
-    as destination failures too, so repeated malformed responses back off.
+    `_send_request` returns as soon as the response headers arrive. A malformed
+    header or body found after that is still a failure of the destination, so it
+    must increase any backoff that the destination already had, not clear it.
+
+    Args:
+        pending_backoff: What was passed to `_send_request` for this request.
     """
+    limiter = pending_backoff.limiter
+    assert limiter is not None
+
     try:
-        return await _handle_response(
+        body = await _handle_response(
             clock, reactor, timeout_sec, request, response, start_ms, parser
         )
-    except RequestSendFailed as e:
-        try:
-            limiter = await synapse.util.retryutils.get_retry_limiter(
-                destination=request.destination,
-                our_server_name=hs.hostname,
-                hs=hs,
-                clock=clock,
-                store=hs.get_datastores().main,
-                ignore_backoff=ignore_backoff,
-                backoff_on_failure=backoff_on_failure,
-                notifier=hs.get_notifier(),
-                replication_client=hs.get_replication_command_handler(),
-            )
-        except synapse.util.retryutils.NotRetryingDestination:
-            # A concurrent request already marked this destination down.
-            raise e
-        except Exception:
-            logger.warning(
-                "Failed to get retry limiter for malformed response from %s; "
-                "preserving the response error",
-                request.destination,
-                exc_info=True,
-            )
-            raise e
-
-        # Raising inside the limiter records this malformed response using the
-        # same configured destination backoff as a transport-level failure.
+    except RequestSendFailed:
         with limiter:
             raise
+
+    limiter.defer_success = False
+    with limiter:
+        return body
 
 
 class BinaryIOWrapper:
@@ -660,6 +647,7 @@ class MatrixFederationHttpClient:
         backoff_on_all_error_codes: bool = False,
         backoff_on_failure: bool = True,
         follow_redirects: bool = False,
+        pending_backoff: _PendingBackoff | None = None,
     ) -> IResponse:
         """
         Sends a request to the given server.
@@ -707,6 +695,10 @@ class MatrixFederationHttpClient:
             follow_redirects: True to follow the Location header of 307/308 redirect
                 responses. This does not recurse.
 
+            pending_backoff: If given, a successful response does not clear the
+                destination's backoff. Its limiter is stored here instead, for
+                `_handle_response_with_backoff` to use once the body is parsed.
+
         Returns:
             Resolves with the HTTP response object on success.
 
@@ -753,6 +745,9 @@ class MatrixFederationHttpClient:
             backoff_on_all_error_codes=backoff_on_all_error_codes,
             backoff_on_failure=backoff_on_failure,
         )
+        if pending_backoff is not None:
+            limiter.defer_success = True
+            pending_backoff.limiter = limiter
 
         method_bytes = request.method.encode("ascii")
         destination_bytes = request.destination.encode("ascii")
@@ -896,6 +891,7 @@ class MatrixFederationHttpClient:
                             backoff_on_all_error_codes,
                             # Do not continue following redirects.
                             follow_redirects=False,
+                            pending_backoff=pending_backoff,
                         )
                     else:
                         logger.info(
@@ -1181,6 +1177,7 @@ class MatrixFederationHttpClient:
         )
 
         start_ms = self.clock.time_msec()
+        pending_backoff = _PendingBackoff()
 
         response = await self._send_request_with_optional_trailing_slash(
             request,
@@ -1190,6 +1187,7 @@ class MatrixFederationHttpClient:
             long_retries=long_retries,
             timeout=timeout,
             backoff_on_all_error_codes=backoff_on_all_error_codes,
+            pending_backoff=pending_backoff,
         )
 
         if timeout is not None:
@@ -1201,7 +1199,6 @@ class MatrixFederationHttpClient:
             parser = cast(ByteParser[T], JsonParser())
 
         body = await _handle_response_with_backoff(
-            self.hs,
             self.clock,
             self.reactor,
             _sec_timeout,
@@ -1209,7 +1206,7 @@ class MatrixFederationHttpClient:
             response,
             start_ms,
             parser=parser,
-            ignore_backoff=ignore_backoff,
+            pending_backoff=pending_backoff,
         )
 
         return body
@@ -1299,12 +1296,14 @@ class MatrixFederationHttpClient:
         )
 
         start_ms = self.clock.time_msec()
+        pending_backoff = _PendingBackoff()
 
         response = await self._send_request(
             request,
             long_retries=long_retries,
             timeout=timeout,
             ignore_backoff=ignore_backoff,
+            pending_backoff=pending_backoff,
         )
 
         if timeout is not None:
@@ -1316,7 +1315,6 @@ class MatrixFederationHttpClient:
             parser = cast(ByteParser[T], JsonParser())
 
         body = await _handle_response_with_backoff(
-            self.hs,
             self.clock,
             self.reactor,
             _sec_timeout,
@@ -1324,7 +1322,7 @@ class MatrixFederationHttpClient:
             response,
             start_ms,
             parser=parser,
-            ignore_backoff=ignore_backoff,
+            pending_backoff=pending_backoff,
         )
         return body
 
@@ -1522,6 +1520,7 @@ class MatrixFederationHttpClient:
         )
 
         start_ms = self.clock.time_msec()
+        pending_backoff = _PendingBackoff()
 
         response = await self._send_request_with_optional_trailing_slash(
             request,
@@ -1531,6 +1530,7 @@ class MatrixFederationHttpClient:
             retry_on_dns_fail=retry_on_dns_fail,
             timeout=timeout,
             backoff_on_failure=backoff_on_failure,
+            pending_backoff=pending_backoff,
         )
 
         headers = dict(response.headers.getAllRawHeaders())
@@ -1544,7 +1544,6 @@ class MatrixFederationHttpClient:
             parser = cast(ByteParser[T], JsonParser())
 
         body = await _handle_response_with_backoff(
-            self.hs,
             self.clock,
             self.reactor,
             _sec_timeout,
@@ -1552,8 +1551,7 @@ class MatrixFederationHttpClient:
             response,
             start_ms,
             parser=parser,
-            ignore_backoff=ignore_backoff,
-            backoff_on_failure=backoff_on_failure,
+            pending_backoff=pending_backoff,
         )
 
         return body, headers
@@ -1607,12 +1605,14 @@ class MatrixFederationHttpClient:
         )
 
         start_ms = self.clock.time_msec()
+        pending_backoff = _PendingBackoff()
 
         response = await self._send_request(
             request,
             long_retries=long_retries,
             timeout=timeout,
             ignore_backoff=ignore_backoff,
+            pending_backoff=pending_backoff,
         )
 
         if timeout is not None:
@@ -1621,7 +1621,6 @@ class MatrixFederationHttpClient:
             _sec_timeout = self.default_timeout_seconds
 
         body = await _handle_response_with_backoff(
-            self.hs,
             self.clock,
             self.reactor,
             _sec_timeout,
@@ -1629,7 +1628,7 @@ class MatrixFederationHttpClient:
             response,
             start_ms,
             parser=JsonParser(),
-            ignore_backoff=ignore_backoff,
+            pending_backoff=pending_backoff,
         )
         return body
 
@@ -1682,12 +1681,14 @@ class MatrixFederationHttpClient:
         )
 
         start_ms = self.clock.time_msec()
+        pending_backoff = _PendingBackoff()
 
         try:
             response = await self._send_request(
                 request,
                 ignore_backoff=True,
                 timeout=timeout,
+                pending_backoff=pending_backoff,
             )
         except RequestSendFailed as e:
             if isinstance(e.inner_exception, HttpResponseException):
@@ -1700,7 +1701,6 @@ class MatrixFederationHttpClient:
             _sec_timeout = self.default_timeout_seconds
 
         return await _handle_response_with_backoff(
-            self.hs,
             self.clock,
             self.reactor,
             _sec_timeout,
@@ -1708,7 +1708,7 @@ class MatrixFederationHttpClient:
             response,
             start_ms,
             parser=JsonParser(),
-            ignore_backoff=True,
+            pending_backoff=pending_backoff,
         )
 
     async def get_file(

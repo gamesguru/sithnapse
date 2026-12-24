@@ -88,6 +88,10 @@ MAX_OLD_VERIFY_KEYS_PER_RESPONSE = 3000
 PREFETCH_CONCURRENCY = 100
 PREFETCH_TIMEOUT_SECONDS = 30.0
 
+# How many key bodies we remember having marked as event-backed. Forgetting one
+# only means that we mark it again.
+MAX_EVENT_BACKED_MARKS = 10_000
+
 # List of Unpadded Base64 server signing keys that are known to be vulnerable to attack.
 # Incoming requests from homeservers using any of these keys should be refused.
 # Events containing signatures using any of these keys should be refused.
@@ -386,7 +390,8 @@ class Keyring:
 
             self._is_mine_server_name = hs.is_mine_server_name
             self._store = hs.get_datastores().main
-            self._event_backed_marked: set[tuple[str, str, str]] = set()
+            # (server_name, key_id, key hash), least recently used first.
+            self._event_backed_marked: dict[tuple[str, str, str], None] = {}
             self._refresh_limiter = KeyRefreshLimiter(
                 hs.get_clock(), hs.config.key.key_fetch_backoff_floor_ms
             )
@@ -768,14 +773,22 @@ class Keyring:
                 verified_key_id,
                 hashlib.sha256(verified_verify_key.encode()).hexdigest(),
             )
-            if mark_key not in self._event_backed_marked:
+            if mark_key in self._event_backed_marked:
+                # Keep the most recently used last.
+                del self._event_backed_marked[mark_key]
+                self._event_backed_marked[mark_key] = None
+            else:
                 try:
                     if await self._store.mark_server_key_event_backed(
                         verify_request.server_name,
                         verified_key_id,
                         verified_verify_key,
                     ):
-                        self._event_backed_marked.add(mark_key)
+                        self._event_backed_marked[mark_key] = None
+                        if len(self._event_backed_marked) > MAX_EVENT_BACKED_MARKS:
+                            del self._event_backed_marked[
+                                next(iter(self._event_backed_marked))
+                            ]
                 except Exception as e:
                     logger.debug("Failed to mark event-backed signing key: %s", e)
 

@@ -21,7 +21,7 @@
 import json
 import time
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import attr
 import canonicaljson
@@ -392,6 +392,45 @@ class KeyringTestCase(unittest.HomeserverTestCase):
             "retained alternate key body",
             "\n".join(logs.output),
         )
+
+    def test_event_backed_marks_are_bounded(self) -> None:
+        """We forget the least recently used mark once we have too many."""
+        key = signedjson.key.generate_signing_key("1")
+        verify_key = get_verify_key(key)
+
+        async def get_keys(
+            server_name: str, key_ids: list[str], minimum_valid_until_ts: int
+        ) -> dict[str, FetchKeyResult]:
+            return {get_key_id(key): FetchKeyResult(verify_key, 1200)}
+
+        mock_fetcher = Mock()
+        mock_fetcher.get_keys = Mock(side_effect=get_keys)
+        kr = keyring.Keyring(self.hs, test_only_key_fetchers=[mock_fetcher])
+        mark = AsyncMock(return_value=True)
+
+        def verify_event(server_name: str) -> None:
+            signed: JsonDict = {}
+            signedjson.sign.sign_json(signed, server_name, key)
+            self.get_success(
+                kr.process_request(
+                    keyring.VerifyJsonRequest(
+                        server_name, lambda: signed, 0, [get_key_id(key)], "$event"
+                    )
+                )
+            )
+
+        with (
+            patch.object(keyring, "MAX_EVENT_BACKED_MARKS", 2),
+            patch.object(kr._store, "mark_server_key_event_backed", mark),
+        ):
+            # Using `a` again makes `b` the one to forget when `c` arrives.
+            for server_name in ("a", "b", "a", "c", "a", "b"):
+                verify_event(server_name)
+
+        self.assertEqual(
+            [c.args[0] for c in mark.await_args_list], ["a", "b", "c", "b"]
+        )
+        self.assertEqual(len(kr._event_backed_marked), 2)
 
     def test_verify_json_dedupes_key_requests(self) -> None:
         """Two requests for the same key should be deduped."""
