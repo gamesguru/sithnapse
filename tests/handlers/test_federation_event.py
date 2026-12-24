@@ -18,7 +18,7 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
-from typing import Callable, cast
+from typing import Any, Callable, cast
 from unittest import mock
 
 from parameterized import parameterized
@@ -2405,6 +2405,67 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
                 )
             )
             self.assertEqual(state, dict(self.state))
+
+    def test_incomplete_answer_from_sender_loses_to_a_later_complete_one(self) -> None:
+        self._join(f"@user:{self.NOTARY}")
+        # Without the member event, so that we can tell which answer was used.
+        member = self.state[("m.room.member", self.sender)]
+        self.answers[self.OTHER_SERVER_NAME] = [
+            *(e for e in self._state_ids() if e != member),
+            "$unverifiable",
+        ]
+        self.answers[self.NOTARY] = HttpResponseException(500, "Oops", b"{}")
+        self.answers[self.THIRD] = self._state_ids()
+        event = self._event(["$gap"])
+        self._pull(event)
+        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.NOTARY, self.THIRD])
+        self.assertTrue(self._in_timeline(event))
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_state_ids_for_event(
+                event.event_id
+            )
+        )
+        self.assertEqual(state, dict(self.state))
+
+    def test_incomplete_answer_is_not_used_if_the_search_was_cut_short(self) -> None:
+        """Someone we did not get to ask may have the complete state."""
+        self._join(f"@user:{self.NOTARY}")
+        self.answers[self.OTHER_SERVER_NAME] = [*self._state_ids(), "$unverifiable"]
+        self.answers[self.THIRD] = self._state_ids()
+
+        async def slow_notary(destination: str, *args: Any, **kwargs: Any) -> JsonDict:
+            if destination == self.NOTARY:
+                self.reactor.advance(STATE_FALLBACK_MAX_DURATION_MS / 1000)
+            return await self._get_room_state_ids(destination, *args, **kwargs)
+
+        self.transport.get_room_state_ids.side_effect = slow_notary
+        event = self._event(["$gap"])
+        self._pull(event)
+        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.NOTARY])
+        self.assertFalse(self._in_timeline(event))
+        stored = self._stored(event)
+        assert stored is not None
+        self.assertTrue(stored.internal_metadata.is_outlier())
+        self.assertEqual(self._failed_attempts(event), 1)
+
+    @parameterized.expand([("parent", False), ("event", True)])
+    def test_everyone_is_asked_before_using_an_incomplete_answer(
+        self, _name: str, before_event: bool
+    ) -> None:
+        """This is so even if recent searches in the room found nothing."""
+        for i in range(STATE_FALLBACK_MAX_FAILURES_PER_ROOM):
+            self._pull(self._event([f"$lost{i}"]))
+        self.asked.clear()
+
+        event = self._event(["$gap"])
+        incomplete = [*self._state_ids(), "$unverifiable"]
+        if before_event:
+            self.state_before[event.event_id] = incomplete
+        else:
+            self.answers[self.OTHER_SERVER_NAME] = incomplete
+        self._pull(event)
+        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.THIRD])
+        self.assertTrue(self._in_timeline(event))
 
     def test_incomplete_answer_without_create_event_is_never_used(self) -> None:
         create = self.state[("m.room.create", "")]

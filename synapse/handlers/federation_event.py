@@ -2276,9 +2276,10 @@ class FederationEventHandler:
                 state is required.
             ask_other_servers: If True, ask other servers in the room for the state
                 if `dest` gives us an incomplete answer, or if neither it nor our own
-                database has any state at the prev_events. If nobody has a complete
-                answer then an incomplete one from `dest` is used, so long as it has
-                the room's create event. Only for backfill: this can be slow.
+                database has any state at the prev_events. If everyone was asked and
+                nobody has a complete answer then an incomplete one from `dest` is
+                used, so long as it has the room's create event. Only for backfill:
+                this can be slow.
 
         Returns:
             The event context.
@@ -2483,12 +2484,24 @@ class FederationEventHandler:
                     incomplete_prevs.keys() if any(state_maps) else missing_prevs
                 )
                 if prevs_to_ask:
-                    complete = await self._get_state_from_other_servers(
-                        dest, event, prevs_to_ask
+                    # An incomplete answer is a last resort, so only use it once
+                    # everyone else has been asked.
+                    have_last_resort = any(
+                        (EventTypes.Create, "") in partial
+                        for partial in (
+                            partial_state_before_event,
+                            *incomplete_prevs.values(),
+                        )
+                    )
+                    complete, exhausted = await self._get_state_from_other_servers(
+                        dest,
+                        event,
+                        prevs_to_ask,
+                        ignore_recent_failures_in_room=have_last_resort,
                     )
                     state_maps.extend(complete.values())
                     for prev, partial in incomplete_prevs.items():
-                        if prev not in complete and (EventTypes.Create, "") in partial:
+                        if prev in exhausted and (EventTypes.Create, "") in partial:
                             logger.info(
                                 "Using the incomplete state at %s from %s, as no "
                                 "other server has it",
@@ -2498,6 +2511,7 @@ class FederationEventHandler:
                             state_maps.append(partial)
                     if (
                         not any(state_maps)
+                        and exhausted.issuperset(prevs_to_ask)
                         and (EventTypes.Create, "") in partial_state_before_event
                     ):
                         state_maps.append(partial_state_before_event)
@@ -2596,26 +2610,40 @@ class FederationEventHandler:
 
     @trace
     async def _get_state_from_other_servers(
-        self, dest: str, event: EventBase, missing_prevs: StrCollection
-    ) -> dict[str, StateMap[str]]:
+        self,
+        dest: str,
+        event: EventBase,
+        missing_prevs: StrCollection,
+        ignore_recent_failures_in_room: bool = False,
+    ) -> tuple[dict[str, StateMap[str]], set[str]]:
         """Ask servers other than `dest` for the state after `event`'s missing prevs.
 
         The state after each prev event is one server's whole answer. Answers which
         are incomplete are discarded rather than merged.
 
+        Args:
+            ignore_recent_failures_in_room: Search even if we recently found nothing
+                for other events in the room.
+
         Returns:
-            The state after each prev event for which a server had it, by event ID.
-            May be empty.
+            A tuple of:
+              * the state after each prev event for which a server had it, by event
+                ID. May be empty.
+              * the prev events for which we have asked every server, now or
+                recently, and none had the state. A prev event is in neither if we
+                gave up before asking everyone.
         """
         room_id = event.room_id
-        prevs = [
-            p
-            for p in sorted(missing_prevs)
-            if (room_id, p) not in self._failed_state_fallbacks
-        ]
+        exhausted = {
+            p for p in missing_prevs if (room_id, p) in self._failed_state_fallbacks
+        }
+        prevs = sorted(set(missing_prevs) - exhausted)
         failures_in_room = self._failed_state_fallbacks_in_room.get(room_id, 0)
-        if not prevs or failures_in_room >= STATE_FALLBACK_MAX_FAILURES_PER_ROOM:
-            return {}
+        if not prevs or (
+            failures_in_room >= STATE_FALLBACK_MAX_FAILURES_PER_ROOM
+            and not ignore_recent_failures_in_room
+        ):
+            return {}, exhausted
 
         servers = await self._get_state_fallback_servers(dest, event)
         state_maps: dict[str, StateMap[str]] = {}
@@ -2664,6 +2692,7 @@ class FederationEventHandler:
                     break
             else:
                 self._failed_state_fallbacks[(room_id, prev)] = True
+                exhausted.add(prev)
 
         state_fallback_counter.labels(
             outcome="recovered" if state_maps else "exhausted",
@@ -2679,7 +2708,7 @@ class FederationEventHandler:
                 dest,
                 "; ".join(failures) or "no other servers in the room",
             )
-        return state_maps
+        return state_maps, exhausted
 
     async def _store_backfilled_event_without_state(
         self, origin: str, event: EventBase
