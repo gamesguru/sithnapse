@@ -29,6 +29,7 @@ from typing import (
     Any,
     Collection,
     Iterable,
+    Mapping,
     Sequence,
     TypedDict,
     cast,
@@ -98,6 +99,7 @@ from synapse.storage.databases.main.embedded_event_json import (
 from synapse.storage.databases.main.embedded_event_status import (
     get_event_statuses,
     patch_event_statuses,
+    put_redacted_by,
 )
 from synapse.storage.databases.main.embedded_event_timeline import (
     put_timeline_rows,
@@ -1370,21 +1372,39 @@ class PersistEventsStore:
         # From this point onwards the events are only events that we haven't
         # seen before.
 
-        events_and_contexts = self._apply_existing_redaction_txn(
+        (
+            events_and_contexts,
+            redacted_new_events,
+        ) = self._apply_existing_redaction_txn(
             txn, room_id, room_version, events_and_contexts=events_and_contexts
         )
 
-        confirmed_redacted_already_persisted_event_ids = (
-            self._compute_newly_redacted_event_ids_txn(
+        confirmed_redacted_already_persisted_events = (
+            self._compute_newly_redacted_events_txn(
                 txn, room_id, room_version, events_and_contexts=events_and_contexts
             )
         )
-        if confirmed_redacted_already_persisted_event_ids:
+        if confirmed_redacted_already_persisted_events:
             # If any of our already-existing events being redacted are sticky,
             # we should remove the stickiness.
             self.store.delete_sticky_events_txn(
-                txn, confirmed_redacted_already_persisted_event_ids
+                txn, confirmed_redacted_already_persisted_events.keys()
             )
+            if self._embedded_event_json_enabled:
+                if mtxdb_txn is not None:
+                    put_redacted_by(
+                        room_id,
+                        confirmed_redacted_already_persisted_events,
+                        transaction=mtxdb_txn,
+                    )
+                else:
+                    # Not part of this transaction, so wait until it has committed.
+                    txn.call_after(
+                        put_redacted_by,
+                        room_id,
+                        confirmed_redacted_already_persisted_events,
+                    )
+                txn.call_after(mark_dirty, Pool.EVENT_DAG)
 
         # `_store_event_txn` writes the events and their JSON for every event,
         # rejected ones included; `_store_rejected_events_txn` below then drops
@@ -1395,7 +1415,10 @@ class PersistEventsStore:
             events_and_contexts or de_outliered_events
         )
         self._store_event_txn(
-            txn, events_and_contexts=events_and_contexts, mtxdb_txn=mtxdb_txn
+            txn,
+            events_and_contexts=events_and_contexts,
+            redacted_by=redacted_new_events,
+            mtxdb_txn=mtxdb_txn,
         )
         if self._embedded_db_engine and timeline_writes_enabled():
             # Rejected events are indexed too: they keep `outlier = FALSE` in
@@ -2914,7 +2937,7 @@ class PersistEventsStore:
         room_id: str,
         room_version: RoomVersion,
         events_and_contexts: list[EventPersistencePair],
-    ) -> list[EventPersistencePair]:
+    ) -> tuple[list[EventPersistencePair], dict[str, str]]:
         """
         If we have any redactions for the events we're about to persist,
         pre-applies those if they are appropriate.
@@ -2934,22 +2957,24 @@ class PersistEventsStore:
         an event sticky (`msc4354_sticky`) and applying this prior to persistence
         allows us to skip inserting the event into the sticky events stream.
 
-        Returns a copy of the `events_and_contexts` lists with redactions applied.
+        Returns:
+            A copy of the `events_and_contexts` lists with redactions applied, and
+            a map from the ID of each event in it that is redacted to the ID of its
+            redaction. The map includes redacted redaction events, though those are
+            returned unredacted.
         """
 
         assert all(ev.room_id == room_id for ev, _ in events_and_contexts)
 
-        # Get all the event IDs, whilst also filtering out redaction events
-        # which we don't want to redact immediately anyway
+        # Get all the event IDs, whilst also filtering out `m.room.create` events:
+        # we choose to ignore redactions of those, as in `_maybe_redact_event_row`.
         event_ids = {
-            ev.event_id
-            for ev, _ in events_and_contexts
-            if ev.type != EventTypes.Redaction
+            ev.event_id for ev, _ in events_and_contexts if ev.type != EventTypes.Create
         }
 
         if not event_ids:
             # nothing to do here
-            return events_and_contexts
+            return events_and_contexts, {}
 
         def get_persisted_redactions() -> list[_RedactionInfo]:
             """
@@ -2967,6 +2992,7 @@ class PersistEventsStore:
                 INNER JOIN events AS redaction_events
                     ON redactions.event_id = redaction_events.event_id
                     AND redaction_events.room_id = ?
+                    AND redaction_events.rejection_reason IS NULL
                 WHERE {event_id_in_list_clause}
                 """,
                 (room_id, *event_id_in_list_args),
@@ -3053,24 +3079,26 @@ class PersistEventsStore:
 
         out: list[EventPersistencePair] = []
         for event, context in events_and_contexts:
-            if redacted_by_event_id := redacted_event_id_map.get(event.event_id):
+            redacted_by_event_id = redacted_event_id_map.get(event.event_id)
+            # We don't want to redact redaction events immediately.
+            if redacted_by_event_id and event.type != EventTypes.Redaction:
                 redacted_event = redact_event(event)
                 redacted_event.internal_metadata.redacted_by = redacted_by_event_id
                 out.append((redacted_event, context))
             else:
                 out.append((event, context))
 
-        return out
+        return out, redacted_event_id_map
 
-    def _compute_newly_redacted_event_ids_txn(
+    def _compute_newly_redacted_events_txn(
         self,
         txn: LoggingTransaction,
         room_id: str,
         room_version: RoomVersion,
         events_and_contexts: list[EventPersistencePair],
-    ) -> set[str]:
+    ) -> dict[str, str]:
         """
-        If we are persisting any redactions, computes the set of already-persisted event IDs
+        If we are persisting any redactions, computes the already-persisted events
         that we can confirm are now redacted.
 
         Put another way: this function tells you about _known_ events that are getting
@@ -3093,17 +3121,21 @@ class PersistEventsStore:
             events_and_contexts: The batch of events (with their persistence contexts) being persisted
 
         Returns:
-            Set of already-persisted event IDs that are newly-redacted.
+            Map from the ID of each already-persisted event that is newly-redacted
+            to the ID of its redaction.
             The events have been verified to be in the same room.
         """
 
         redaction_events = [
             event
-            for event, _context in events_and_contexts
-            if event.redacts is not None and event.rejected_reason is None
+            for event, context in events_and_contexts
+            # `event.rejected_reason` is only set on events read from the database.
+            if event.type == EventTypes.Redaction
+            and event.redacts is not None
+            and not context.rejected
         ]
         if not redaction_events:
-            return set()
+            return {}
 
         # Fetch the events getting redacted, for 3 reasons:
         # - to check their event type (we don't apply redactions to `m.room.create` events)
@@ -3132,7 +3164,7 @@ class PersistEventsStore:
                 event_type,
             )
 
-        confirmed_redaction_events: list[EventBase] = []
+        redacted_by: dict[str, str] = {}
         for redaction_event in redaction_events:
             # unwrap: seen to be non-None above
             redacted_event_row = redacted_event_rows_by_event_id.get(
@@ -3165,21 +3197,25 @@ class PersistEventsStore:
                 # This redaction event is allowed. Mark as not needing a recheck.
                 redaction_event.internal_metadata.recheck_redaction = False
 
-            confirmed_redaction_events.append(redaction_event)
+            # An event stays redacted by the first redaction.
+            redacted_by.setdefault(
+                unwrap(redaction_event.redacts), redaction_event.event_id
+            )
 
-        return {
-            unwrap(redaction_event.redacts)
-            for redaction_event in confirmed_redaction_events
-        }
+        return redacted_by
 
     def _store_event_txn(
         self,
         txn: LoggingTransaction,
         events_and_contexts: Collection[EventPersistencePair],
+        redacted_by: Mapping[str, str] | None = None,
         mtxdb_txn: "MtxdbTransaction | None" = None,
     ) -> None:
         """Insert new events into the event, event_json, redaction and
         state_events tables.
+
+        `redacted_by` maps the ID of each event that is already redacted to the ID
+        of its redaction.
 
         With an `mtxdb_txn` the embedded event JSON is staged in it (committed
         by `_persist_events_txn`) instead of written straight away.
@@ -3236,6 +3272,7 @@ class PersistEventsStore:
                     )
                     for event, context in events_and_contexts
                 },
+                redacted_by=redacted_by,
             )
             if publishes_at_commit():
                 # Exclusive event JSON must be visible before its SQL row, never

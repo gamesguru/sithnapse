@@ -2721,6 +2721,8 @@ type EventStatusValue = (bool, bool, bool);
 const EVENT_RECORD_METADATA_VERSION: u8 = 1;
 const EVENT_META_REJECTION: u8 = 0x01;
 const EVENT_META_SOFT_FAIL: u8 = 0x02;
+/// The id of the redaction which redacted the event.
+const EVENT_META_REDACTED_BY: u8 = 0x03;
 const EVENT_META_OUTLIER: u8 = 0x04;
 /// Synapse's `internal_metadata` JSON, which nothing here interprets.
 const EVENT_META_INTERNAL_METADATA: u8 = 0x10;
@@ -2871,6 +2873,9 @@ enum RecordChange {
         internal_metadata: Vec<u8>,
         body: Vec<u8>,
     },
+    /// Record the redaction which redacted the event. An event stays redacted
+    /// by the first one.
+    RedactedBy(String),
     /// Set the auth closure of a state event. Other events do not get one.
     AuthClosure(Vec<u8>),
     DropAuthClosure,
@@ -2927,6 +2932,15 @@ fn change_record(
             set(EVENT_META_INTERNAL_METADATA, Some(internal_metadata));
             format_version = *new_version;
             body = new_body;
+        }
+        RecordChange::RedactedBy(redaction_id) => {
+            if entries
+                .iter()
+                .any(|(tag, _)| *tag == EVENT_META_REDACTED_BY)
+            {
+                return Ok(None);
+            }
+            entries.push((EVENT_META_REDACTED_BY, redaction_id.as_bytes().to_vec()));
         }
         RecordChange::AuthClosure(closure) => {
             if !is_state_event(body)? || !set(EVENT_META_AUTH_CLOSURE, Some(closure)) {
@@ -3078,6 +3092,21 @@ fn body_changes(rows: Vec<EventUpdateRow>) -> RecordChanges {
             ));
     }
     changes
+}
+
+/// `rows` are `(event_id, redaction_event_id)`.
+fn redaction_changes(room_id: &str, rows: Vec<(String, String)>) -> RecordChanges {
+    let changes = rows
+        .into_iter()
+        .map(|(event_id, redaction_id)| {
+            (
+                event_node_id(&event_id),
+                event_id,
+                RecordChange::RedactedBy(redaction_id),
+            )
+        })
+        .collect();
+    HashMap::from([(event_dag_room_id(room_id), changes)])
 }
 
 /// `rows` are `(event_id, closure)`, a closure being its room short ids as
@@ -3615,6 +3644,19 @@ pub fn event_status_patch(py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResu
     py.detach(|| apply_record_changes(status_changes(rows)?))
 }
 
+/// Record in stored events of a room which redaction redacted them, preserving
+/// everything else in their records. Missing events, and events which already
+/// name a redaction, are skipped.
+#[pyfunction]
+pub fn event_redacted_by_put(
+    py: Python<'_>,
+    room_id: String,
+    rows: Vec<(String, String)>,
+) -> PyResult<()> {
+    assert_writable()?;
+    py.detach(|| apply_record_changes(redaction_changes(&room_id, rows)))
+}
+
 /// Replace the body, format version and `internal_metadata` of stored events,
 /// preserving everything else in their records. Missing events are skipped.
 #[pyfunction]
@@ -3970,6 +4012,16 @@ impl PyMtxdbTransaction {
     /// Stage status-bit patches, preserving everything else in the records.
     fn event_status_patch(&self, py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResult<()> {
         py.detach(|| self.stage_changes(status_changes(rows)?))
+    }
+
+    /// Stage what the direct `event_redacted_by_put` would write.
+    fn event_redacted_by_put(
+        &self,
+        py: Python<'_>,
+        room_id: String,
+        rows: Vec<(String, String)>,
+    ) -> PyResult<()> {
+        py.detach(|| self.stage_changes(redaction_changes(&room_id, rows)))
     }
 
     /// Stage what the direct `event_json_update` would write.
@@ -5381,6 +5433,7 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(event_locator_put, m)?)?;
     m.add_function(wrap_pyfunction!(event_status_get, m)?)?;
     m.add_function(wrap_pyfunction!(event_status_patch, m)?)?;
+    m.add_function(wrap_pyfunction!(event_redacted_by_put, m)?)?;
     m.add_function(wrap_pyfunction!(event_json_update, m)?)?;
     m.add_function(wrap_pyfunction!(event_closures_put, m)?)?;
     m.add_function(wrap_pyfunction!(event_closures_get, m)?)?;

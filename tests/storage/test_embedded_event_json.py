@@ -27,6 +27,7 @@ from synapse.storage.databases.main.embedded_event_json import (
     get_event_json_batch,
     put_event_json_batch,
 )
+from synapse.storage.databases.main.embedded_event_status import put_redacted_by
 from synapse.synapse_rust import mtxdb_engine
 
 _TEST_ENGINE_TMPDIR = tempfile.mkdtemp(prefix="test-embedded-event-json-")
@@ -164,6 +165,33 @@ class EmbeddedEventJsonRecordTestCase(TestCase):
         _, body, tags = _parse_event_json_record(aborted)
         self.assertEqual(body, b'{"body":2}')
         self.assertIn(0x02, tags)
+
+    def test_event_keeps_its_first_redaction(self) -> None:
+        self._store(self.event_id, self._state_body(), (0x01, b"\x02"))
+
+        def redacted_by() -> bytes | None:
+            record = mtxdb_engine.event_json_body_get([(self.room_id, self.event_id)])
+            assert record[0] is not None
+            _, _, tags = _parse_event_json_record(record[0])
+            self.assertEqual(tags[0x01], b"\x02")
+            return tags.get(0x03)
+
+        transaction = mtxdb_engine.begin_transaction()
+        assert transaction is not None
+        put_redacted_by(self.room_id, {self.event_id: "$aborted"}, transaction)
+        transaction.abort()
+        self.assertIsNone(redacted_by())
+
+        put_redacted_by(self.room_id, {self.event_id: "$first", "$missing": "$first"})
+        put_redacted_by(self.room_id, {self.event_id: "$second"})
+        self.assertEqual(redacted_by(), b"$first")
+
+        # Rewriting the body, as censoring does, and the status keep it.
+        put_event_json_batch(
+            "mtxdb", [(self.event_id, self.room_id, "{}", '{"body":2}', 2)]
+        )
+        mtxdb_engine.event_status_patch([(self.event_id, 1, 1)])
+        self.assertEqual(redacted_by(), b"$first")
 
     def test_message_event_does_not_get_a_closure(self) -> None:
         message_id = f"{self.event_id}-message"

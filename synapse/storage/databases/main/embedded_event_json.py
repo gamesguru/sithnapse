@@ -74,7 +74,7 @@ import logging
 import os
 import struct
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Mapping
 
 from synapse.storage.databases.main.embedded_common import (
     Pool,
@@ -135,12 +135,15 @@ def _encode_metadata_tlv(
     outlier: bool,
     rejected: bool,
     soft_failed: bool,
+    redacted_by: str | None,
 ) -> bytes:
     entries: list[tuple[int, bytes]] = []
     if rejected:
         entries.append((_TAG_REJECTION, b"\x01"))
     if soft_failed:
         entries.append((_TAG_SOFT_FAIL, b"\x01"))
+    if redacted_by is not None:
+        entries.append((_TAG_REDACTED_BY, redacted_by.encode("utf-8")))
     if outlier:
         entries.append((_TAG_OUTLIER, b""))
     entries.append((_TAG_APPLICATION_METADATA, internal_metadata.encode("utf-8")))
@@ -190,18 +193,21 @@ def _encode_event_json_record(
     outlier: bool = False,
     rejected: bool = False,
     soft_failed: bool = False,
+    redacted_by: str | None = None,
 ) -> bytes:
     """Encode the single per-event binary record:
     `format_version(i32 BE, -1 = NULL) | metadata_len(u32 BE) | metadata TLV |
-    body bytes`. The metadata TLV carries status flags, the event id (for the
-    standalone mtxdb-only rekey migration), unknown preserved tags, and the
-    opaque application `internal_metadata` JSON."""
+    body bytes`. The metadata TLV carries status flags, the redaction which
+    redacted the event, the event id (for the standalone mtxdb-only rekey
+    migration), unknown preserved tags, and the opaque application
+    `internal_metadata` JSON."""
     metadata = _encode_metadata_tlv(
         internal_metadata,
         event_id,
         outlier=outlier,
         rejected=rejected,
         soft_failed=soft_failed,
+        redacted_by=redacted_by,
     )
     # format_version is nullable in the schema (older rows); -1 stands in for
     # NULL rather than adding a presence flag byte.
@@ -247,13 +253,15 @@ def put_event_json_batch(
     sync: bool = False,
     transaction: MtxdbTransaction | None = None,
     statuses: dict[str, tuple[bool, bool, bool]] | None = None,
+    redacted_by: Mapping[str, str] | None = None,
 ) -> None:
     """`rows`: `(event_id, room_id, internal_metadata, json, format_version)`.
 
     With `statuses`, this stores new events: a fresh record and its locator.
-    Without, it replaces the body, format version and `internal_metadata` of
+    `redacted_by` then names the redaction of each event that is already
+    redacted. Without `statuses`, it replaces the body, format version and `internal_metadata` of
     events that are already stored, and keeps the rest of their records (status
-    codes, the auth closure). An event with no record is then skipped.
+    codes, its redaction, the auth closure). An event with no record is then skipped.
 
     With a `transaction`, the write is staged in it instead of applied: nothing
     is visible until the transaction commits, and it disappears if the
@@ -331,6 +339,7 @@ def put_event_json_batch(
                         outlier=outlier,
                         rejected=rejected,
                         soft_failed=soft_failed,
+                        redacted_by=(redacted_by or {}).get(event_id),
                     ),
                 )
             )

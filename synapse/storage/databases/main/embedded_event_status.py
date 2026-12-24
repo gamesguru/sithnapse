@@ -14,13 +14,13 @@
 
 """Per-event status flags stored inline in each event record.
 
-Outlier, rejected and soft-failed bits live in the event record's metadata
-TLV, alongside its application metadata and body. The single State-pool
+Outlier, rejected and soft-failed bits, and the redaction which redacted the
+event, live in the event record's metadata TLV, alongside its application metadata and body. The single State-pool
 locator remains room-only.
 """
 
 import time
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
 
 from synapse.storage.databases.main.embedded_common import (
     ffi_timing,
@@ -103,6 +103,34 @@ def patch_event_statuses(
 
             retry_on_contention(lambda: event_status_patch(rows), label="event_status")
         ffi_timing("ffi_event_status_patch", time.monotonic() - _et)
+
+
+def put_redacted_by(
+    room_id: str,
+    redacted_by: Mapping[str, str],
+    transaction: "MtxdbTransaction | None" = None,
+) -> None:
+    """Record which redaction redacted each stored event of a room.
+
+    `redacted_by` maps the redacted event's id to the redaction's. Only pass
+    redactions that are known to be allowed (see
+    `EventsWorkerStore._maybe_redact_event_row`). An event keeps the first one it
+    was given, and an event with no record is skipped.
+    """
+    if not redacted_by:
+        return
+    rows = list(redacted_by.items())
+    with mirror_timing("event_redacted_by_put"):
+        _et = time.monotonic()
+        if transaction is not None:
+            transaction.event_redacted_by_put(room_id, rows)
+        else:
+            from synapse.synapse_rust.mtxdb_engine import event_redacted_by_put
+
+            retry_on_contention(
+                lambda: event_redacted_by_put(room_id, rows), label="event_redacted_by"
+            )
+        ffi_timing("ffi_event_redacted_by_put", time.monotonic() - _et)
 
 
 def _read_backfill_state(txn: Any) -> tuple[bool, str]:

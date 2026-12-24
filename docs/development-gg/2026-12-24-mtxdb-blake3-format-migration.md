@@ -36,7 +36,7 @@ Implement items 1–5 as one format change and one mtxdb-only migration:
    - `0x04` outlier: empty value (presence means true);
    - `0x01` rejection: one byte presence/code;
    - `0x02` soft_fail: one byte presence/code;
-   - `0x03` redacted_by: event id bytes;
+   - `0x03` redacted_by: event id bytes (see "Redacted status");
    - `0x05` arrival_ordering: `u64` big-endian. Absent tags mean unset; unknown
      tags are preserved on rewrite. Keep body placement per-room (`EVNT(room)`).
 3. Keep exactly one locator per event: the State-pool locator mapping node id to
@@ -157,6 +157,32 @@ cost of point reads in a sealed segment, not multi-megabyte readahead.
   and 10-14 ms walked. For thousands of events at once, loading every record
   costs more than reading their edges, so batches over 500 read edges for the
   first step and use stored closures only for shared ancestors.
+
+## Redacted status (2026-12-24)
+
+Tag `0x03` names the redaction that redacted an event. It is set only for a
+redaction the server applies when it reads the event
+(`_maybe_redact_event_row`): not rejected, in the same room, not of a create
+event, and from the same server where the room version leaves that check to the
+reader. The first such redaction is kept.
+
+- Saving an event sets it if the redaction is already stored or in the same
+  batch. Saving a redaction sets it on the stored event, in the same mtxdb
+  transaction. Rewriting a record (censoring, de-outliering) keeps it.
+- `migrate-format` applies the same rules to the stored events. It considers
+  every redaction of an event, not only the one the `redaction:` record names,
+  and prints how many redactions did not apply and why.
+- Reads still decide from SQL `redactions`. `mtxdb flags --flag redacted` lists
+  the tag.
+- `have_censored` stays in the `redaction:` record: it says whether the body has
+  been pruned yet, which the tag does not.
+- Known limits: the tag stays if a purge later removes the redaction but keeps
+  the event, or if a redaction is rejected after it was accepted. If several
+  redactions of an event apply, the tag may name another one than a read picks.
+
+An event's place in the timeline is not a status and has no tag. It belongs to
+the ordered timeline index, which the live store does not have: pagination reads
+SQL unless `SYNAPSE_MTXDB_TIMELINE` is set, and the orderings are only in SQL.
 
 ## Remaining before prod use
 
