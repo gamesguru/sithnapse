@@ -6,10 +6,13 @@
 > SQL fallback. mtxdb edge writes are staged in the persist transaction with
 > event JSON (or written directly before SQL COMMIT without a shared WAL). There
 > is no `edge_index_outbox`, source-version clock, active generation,
-> retired-generation GC, or forward-read SQL fallback. Backend changes use the
-> manual `synapse_auth_edges_migrate` / `synapse_event_status_migrate` commands,
-> and startup refuses a marker/config mismatch. The sections below are kept only
-> as design history.
+> retired-generation GC, or forward-read SQL fallback. Before an existing
+> database can start on mtxdb, stop Synapse and rebuild its event adjacency with
+> `scripts-dev/mtxdb/mtxdb_edges_rebuild.py --config <config> --rekey-complete`;
+> startup refuses until this has completed. The auth-chain and event-status
+> backends are changed separately, with the manual `synapse_auth_edges_migrate`
+> and `synapse_event_status_migrate` commands, and startup refuses a
+> marker/config mismatch. The sections below are kept only as design history.
 
 ---
 

@@ -263,6 +263,21 @@ async def _source_rows(
     return rows
 
 
+def _is_marked_complete_txn(txn: LoggingTransaction) -> bool:
+    txn.execute("SELECT completed FROM event_edges_csr_backfill WHERE lock = 'X'")
+    row = txn.fetchone()
+    return row is not None and bool(row[0])
+
+
+def _set_marker_txn(txn: LoggingTransaction, completed: bool) -> None:
+    """Record whether Synapse may start on the current edges."""
+    txn.execute(
+        "INSERT INTO event_edges_csr_backfill (lock, completed) VALUES (?, ?) "
+        "ON CONFLICT (lock) DO UPDATE SET completed = excluded.completed",
+        ("X", int(completed)),
+    )
+
+
 async def rebuild(
     hs: HomeServer,
     source_arg: str,
@@ -364,6 +379,17 @@ async def rebuild(
     if dry_run:
         return stats
 
+    # Synapse must not start if we are interrupted after resetting a room. This is
+    # committed before the first reset, and only undone once every room is verified.
+    was_complete = False
+    if rooms_to_rebuild:
+        was_complete = await store.db_pool.runInteraction(
+            "mtxdb_edges_rebuild_was_complete", _is_marked_complete_txn
+        )
+        await store.db_pool.runInteraction(
+            "mtxdb_edges_rebuild_clear_complete", _set_marker_txn, False
+        )
+
     for room_id in rooms_to_rebuild:
         # A room is rebuilt as a unit because CSR rows are add-only. Source
         # validation completed for every room before this destructive reset.
@@ -447,19 +473,16 @@ async def rebuild(
             after = event_ids[-1]
         logger.info("rebuilt CSR adjacency for room %s", room_id)
 
-    if (
-        not dry_run
-        and not rooms
+    checked_everything = (
+        not rooms
         and stats["events_without_body"] == 0
         and stats["rooms_not_rebuilt"] == 0
-    ):
+    )
+    # Repairing some of the rooms can't complete the backfill, but nor does it undo
+    # an earlier complete one.
+    if checked_everything or was_complete:
         await store.db_pool.runInteraction(
-            "mtxdb_edges_rebuild_mark_complete",
-            lambda txn: txn.execute(
-                "INSERT INTO event_edges_csr_backfill (lock, completed) VALUES (?, ?) "
-                "ON CONFLICT (lock) DO UPDATE SET completed = excluded.completed",
-                ("X", 1),
-            ),
+            "mtxdb_edges_rebuild_mark_complete", _set_marker_txn, True
         )
 
     return stats

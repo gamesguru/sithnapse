@@ -25,6 +25,7 @@ from typing import Any
 from unittest import TestCase, mock
 from uuid import uuid4
 
+from parameterized import parameterized
 from prometheus_client import REGISTRY
 
 from twisted.test.proto_helpers import MemoryReactor
@@ -57,7 +58,7 @@ REBUILD_SCRIPT = (
 )
 
 
-def _load_rebuild_edges() -> Any:
+def _load_rebuild_module() -> Any:
     """Load the offline rebuild script on demand.
 
     It lives in `scripts-dev/`, which some test trees (the Debian package
@@ -67,7 +68,7 @@ def _load_rebuild_edges() -> Any:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.rebuild_edges
+    return module
 
 
 if EMBEDDED_DB_ENGINE and EMBEDDED_DB_PATH:
@@ -720,7 +721,7 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
         """The offline rebuild re-derives a room's adjacency from its events."""
         if not REBUILD_SCRIPT.exists():
             self.skipTest("scripts-dev/mtxdb/mtxdb_edges_rebuild.py is absent")
-        rebuild_edges = _load_rebuild_edges()
+        rebuild_edges = _load_rebuild_module().rebuild_edges
 
         e1_id = self.helper.send(self.room_id, "first", tok=self.tok)["event_id"]
         e2_id = self.helper.send(self.room_id, "second", tok=self.tok)["event_id"]
@@ -745,6 +746,56 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
         # Running it again changes nothing.
         report = self.get_success(rebuild_edges(self.hs, rooms=[self.room_id]))
         self.assertEqual(report["written"], 0)
+
+    @parameterized.expand([("complete", True), ("incomplete", False)])
+    def test_rebuild_is_not_complete_while_a_room_is_reset(
+        self, _name: str, was_complete: bool
+    ) -> None:
+        """Synapse must not start on a store whose rebuild was interrupted."""
+        if not REBUILD_SCRIPT.exists():
+            self.skipTest("scripts-dev/mtxdb/mtxdb_edges_rebuild.py is absent")
+        module = _load_rebuild_module()
+        db_pool = self.hs.get_datastores().main.db_pool
+
+        def marker() -> bool:
+            return self.get_success(
+                db_pool.runInteraction("marker", module._is_marked_complete_txn)
+            )
+
+        def set_marker(completed: bool) -> None:
+            self.get_success(
+                db_pool.runInteraction("set", module._set_marker_txn, completed)
+            )
+
+        self.helper.send(self.room_id, "first", tok=self.tok)
+        set_marker(was_complete)
+        purge_event_edges_room(self.room_id)
+
+        # A dry run doesn't touch the marker.
+        self.get_success(
+            module.rebuild_edges(self.hs, rooms=[self.room_id], dry_run=True)
+        )
+        self.assertEqual(marker(), was_complete)
+
+        # Repairing one room leaves the marker as it was...
+        self.get_success(module.rebuild_edges(self.hs, rooms=[self.room_id]))
+        self.assertEqual(marker(), was_complete)
+
+        # ...unless we are interrupted, either by the reset or before verifying.
+        for step in ("purge_event_edges_room", "sync_now"):
+            set_marker(was_complete)
+            purge_event_edges_room(self.room_id)
+            with mock.patch.object(
+                module, step, side_effect=RuntimeError("interrupted")
+            ):
+                self.get_failure(
+                    module.rebuild_edges(self.hs, rooms=[self.room_id]), RuntimeError
+                )
+            self.assertFalse(marker(), step)
+
+        # A full run then completes it.
+        self.get_success(module.rebuild_edges(self.hs))
+        self.assertTrue(marker())
 
     def test_read_only_worker_reads_edges(self) -> None:
         """A read-only worker can read adjacency without failing assert_writable."""

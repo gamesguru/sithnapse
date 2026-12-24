@@ -137,7 +137,7 @@ install/build: ##H Build, pip-install $(INSTALL_SRC) to $(INSTALL_DIR)
 	# pip. Out-of-band pip upgrades need the same cleanup.
 	@set -euo pipefail; \
 	install_python="$$(cd "$(INSTALL_DIR)" && pwd)/bin/python"; \
-	pkg="$$($$install_python -I -c 'import importlib.util as u; s = u.find_spec("synapse"); print(s.submodule_search_locations[0] if s else "")')"; \
+	pkg="$$("$$install_python" -I -c 'import importlib.util as u; s = u.find_spec("synapse"); print(s.submodule_search_locations[0] if s else "")')"; \
 	if [ -n "$$pkg" ]; then sudo rm -f "$$pkg/_build_version.txt"; fi
 	sudo "$(INSTALL_DIR)/bin/pip" install "$(INSTALL_SRC)$(INSTALL_EXTRAS)"
 	@# A pip-installed copy has no git checkout, so record the branch and commit
