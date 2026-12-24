@@ -52,7 +52,7 @@ from synapse.handlers.federation_event import (
     STATE_FALLBACK_TIMEOUT_MS,
     is_state_dag_connected,
 )
-from synapse.logging.context import LoggingContext
+from synapse.logging.context import LoggingContext, PreserveLoggingContext
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
@@ -2249,11 +2249,7 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         self, destination: str, room_id: str, event_id: str, timeout: int | None = None
     ) -> JsonDict:
         self.asked_at.append((destination, event_id))
-        if (
-            destination == self.OTHER_SERVER_NAME
-            and destination not in self.answers
-            and event_id in self.state_before
-        ):
+        if destination == self.OTHER_SERVER_NAME and event_id in self.state_before:
             state = self.state_before[event_id]
             if state is None:
                 raise HttpResponseException(404, "Not Found", b"{}")
@@ -2467,6 +2463,37 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.THIRD])
         self.assertTrue(self._in_timeline(event))
 
+    def test_complete_state_before_event_beats_an_incomplete_parent(self) -> None:
+        # Without the member event, so that we can tell which answer was used.
+        member = self.state[("m.room.member", self.sender)]
+        partial = [*(e for e in self._state_ids() if e != member), "$unverifiable"]
+        event = self._event(["$gap"])
+
+        async def answer(
+            destination: str, room_id: str, event_id: str, timeout: int | None = None
+        ) -> JsonDict:
+            self.asked_at.append((destination, event_id))
+            state = self._state_ids() if event_id == event.event_id else partial
+            return {"pdu_ids": state, "auth_chain_ids": []}
+
+        self.transport.get_room_state_ids.side_effect = answer
+        self._pull(event)
+        # There is no need to ask anyone else.
+        self.assertEqual(
+            self.asked_at,
+            [
+                (self.OTHER_SERVER_NAME, "$gap"),
+                (self.OTHER_SERVER_NAME, event.event_id),
+            ],
+        )
+        self.assertTrue(self._in_timeline(event))
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_state_ids_for_event(
+                event.event_id
+            )
+        )
+        self.assertEqual(state, dict(self.state))
+
     def test_incomplete_answer_without_create_event_is_never_used(self) -> None:
         create = self.state[("m.room.create", "")]
         self.answers[self.OTHER_SERVER_NAME] = [
@@ -2537,6 +2564,46 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         self._pull(self._event(["$gap"]))
         # The sender is asked about the parent, then the event.
         self.assertEqual(self.asked, [self.OTHER_SERVER_NAME] * 2 + [self.NOTARY])
+
+    def test_deadline_applies_to_fetching_single_events(self) -> None:
+        # Keep the retry logic in `FederationClient.get_pdu` happy.
+        self.reactor.advance(60)
+        missing = {f"$unknown{i}" for i in range(12)}
+        state = self._state_ids()
+        # Few enough are missing that we do not ask for the whole state.
+        self.answers[self.THIRD] = [*state * 30, *sorted(missing)]
+        timeouts: list[int] = []
+
+        async def slow_event(
+            destination: str, event_id: str, timeout: int | None = None
+        ) -> JsonDict:
+            assert timeout is not None
+            timeouts.append(timeout)
+            with PreserveLoggingContext():
+                self.reactor.advance(8)
+            raise HttpResponseException(404, "Not Found", b"{}")
+
+        self.transport.get_event.side_effect = slow_event
+        event = self._event(["$gap"])
+        with mock.patch.object(
+            self.store,
+            "have_seen_events",
+            new=mock.AsyncMock(side_effect=lambda _r, ids: set(ids) - missing),
+        ):
+            self._pull(event)
+
+        # 30 seconds in all, and at most 10 for each.
+        self.assertEqual(timeouts, [10_000, 10_000, 10_000, 6_000])
+        # We gave up on the last of those, and never asked for the rest, so they
+        # must not be remembered as unfetchable.
+        unfetchable = [
+            e
+            for e in missing
+            if (self.THIRD, self.room_id, e) in self.handler._unfetchable_events
+        ]
+        self.assertEqual(len(unfetchable), 3)
+        # Nor do we know that nobody has the state.
+        self.assertNotIn((self.room_id, "$gap"), self.handler._failed_state_fallbacks)
 
     @parameterized.expand([("complete", False), ("incomplete", True)])
     def test_sender_lost_the_parent_but_has_state_before_the_event(
@@ -2658,14 +2725,14 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         """If nobody has the state then the event is stored but is still a gap."""
         event = self._event(["$gap"], depth=4)
         child = self._event([event.event_id], depth=5)
-        self.answers[self.OTHER_SERVER_NAME] = self._state_ids()
+        self.state_before[event.event_id] = self._state_ids()
         self._pull(child)
         self.assertTrue(self._in_timeline(child))
         self.assertEqual(self._backfill_points(), [event.event_id])
 
         # Forget that the sender told us the state at this event.
         self.reactor.advance(5 * 60)
-        self.answers.clear()
+        self.state_before[event.event_id] = None
         self._pull(event)
         stored = self._stored(event)
         assert stored is not None

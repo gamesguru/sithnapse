@@ -2452,9 +2452,9 @@ class FederationEventHandler:
             del ours
 
             partial_state_before_event: StateMap[str] = {}
-            if ask_other_servers and not any(state_maps) and not incomplete_prevs:
-                # `dest` has lost the parents, but it does have this event, so it may
-                # still know the state before it.
+            if ask_other_servers and not any(state_maps):
+                # `dest` can't give us the whole state at any of the parents, but it
+                # does have this event, so it may still know the state before it.
                 try:
                     state_before_event = (
                         await self._get_state_ids_after_missing_prev_event(
@@ -2467,6 +2467,8 @@ class FederationEventHandler:
                     )
                     self._check_state_has_create_event(state_before_event)
                     state_maps.append(state_before_event)
+                    # That is all of the state, so there is nothing left to replace.
+                    incomplete_prevs.clear()
                 except _STATE_LOOKUP_ERRORS as e:
                     logger.info(
                         "Unable to get the state before %s itself from %s: %s",
@@ -2671,6 +2673,7 @@ class FederationEventHandler:
                         prev,
                         require_complete_state=True,
                         timeout=STATE_FALLBACK_TIMEOUT_MS,
+                        deadline=deadline,
                     )
                     self._check_state_has_create_event(state_map)
                 except (NotRetryingDestination, RequestSendFailed) as e:
@@ -2681,6 +2684,13 @@ class FederationEventHandler:
                     if isinstance(e, HttpResponseException) and e.code == 404:
                         self._incomplete_state_lookups[lookup_key] = str(e)
                     failures.append(f"{server}: {e!r}")
+                    if (
+                        isinstance(e, IncompleteStateError)
+                        and self._clock.time_msec() >= deadline
+                    ):
+                        # We ran out of time to fetch the rest of its state, so
+                        # we can't say that it doesn't have it.
+                        break
                 else:
                     logger.info(
                         "Got the state at %s, before backfilled event %s, from %s",
@@ -2761,6 +2771,21 @@ class FederationEventHandler:
             event.room_id, [(event, context)], backfilled=True
         )
 
+    def _timeout_before_deadline(
+        self, timeout: int | None, deadline: int | None
+    ) -> int | None:
+        """Shorten a request's timeout so that it ends by `deadline`.
+
+        Raises:
+            IncompleteStateError: if the deadline has passed.
+        """
+        if deadline is None:
+            return timeout
+        remaining = deadline - self._clock.time_msec()
+        if remaining <= 0:
+            raise IncompleteStateError("ran out of time to fetch the state")
+        return remaining if timeout is None else min(timeout, remaining)
+
     @trace
     @tag_args
     async def _get_state_ids_after_missing_prev_event(
@@ -2770,6 +2795,7 @@ class FederationEventHandler:
         event_id: str,
         require_complete_state: bool = False,
         timeout: int | None = None,
+        deadline: int | None = None,
         before_event: bool = False,
     ) -> StateMap[str]:
         """Requests all of the room state at a given event from a remote homeserver.
@@ -2783,6 +2809,8 @@ class FederationEventHandler:
             timeout: How long to wait for each request, in ms. None for the defaults.
                 If set, we also do not fall back to fetching the whole state one event
                 at a time, as that could take far longer than the timeout.
+            deadline: When to stop making requests, in ms since the epoch. Also
+                shortens `timeout` for the last of them.
             before_event: Return the state *before* the event instead, and do not
                 fetch the event itself.
 
@@ -2808,7 +2836,10 @@ class FederationEventHandler:
                 state_ids_list,
                 auth_ids_list,
             ) = await self._federation_client.get_room_state_ids(
-                destination, room_id, event_id=event_id, timeout=timeout
+                destination,
+                room_id,
+                event_id=event_id,
+                timeout=self._timeout_before_deadline(timeout, deadline),
             )
             cached_response = (tuple(state_ids_list), tuple(auth_ids_list))
             self._state_ids_responses[state_ids_key] = cached_response
@@ -2897,6 +2928,7 @@ class FederationEventHandler:
                     room_id,
                     event_id,
                     timeout=timeout,
+                    deadline=deadline,
                     fetch_event=not before_event,
                 )
             except (
@@ -2928,6 +2960,7 @@ class FederationEventHandler:
                 room_id=room_id,
                 event_ids=missing_event_ids,
                 timeout=timeout,
+                deadline=deadline,
             )
 
         # Why this is not the complete state, if it isn't.
@@ -3047,6 +3080,7 @@ class FederationEventHandler:
         room_id: str,
         event_id: str,
         timeout: int | None = None,
+        deadline: int | None = None,
         fetch_event: bool = True,
     ) -> None:
         """Get the complete room state at a given event, and persist any new events
@@ -3057,7 +3091,7 @@ class FederationEventHandler:
             room_id,
             event_id=event_id,
             room_version=room_version,
-            timeout=timeout,
+            timeout=self._timeout_before_deadline(timeout, deadline),
         )
         logger.info("/state returned %i events", len(auth_events) + len(state_events))
 
@@ -3072,6 +3106,7 @@ class FederationEventHandler:
                 room_id=room_id,
                 event_ids=(event_id,),
                 timeout=timeout,
+                deadline=deadline,
             )
 
     @trace
@@ -3281,6 +3316,7 @@ class FederationEventHandler:
         room_id: str,
         event_ids: StrCollection,
         timeout: int | None = None,
+        deadline: int | None = None,
     ) -> None:
         """Fetch the given events from a server, and persist them as outliers.
 
@@ -3289,13 +3325,22 @@ class FederationEventHandler:
         any missing events from the auth chain.
 
         Logs a warning if we can't find the given event.
+
+        If `deadline` (in ms since the epoch) passes, any events which we have not
+        asked for yet are skipped.
         """
+
+        def past_deadline() -> bool:
+            return deadline is not None and self._clock.time_msec() >= deadline
 
         room_version = await self._store.get_room_version(room_id)
 
         events: list[EventBase] = []
 
         async def get_event(event_id: str) -> None:
+            if past_deadline():
+                return
+
             cache_key = (destination, room_id, event_id)
             if cache_key in self._unfetchable_events:
                 logger.info(
@@ -3311,7 +3356,7 @@ class FederationEventHandler:
                         [destination],
                         event_id,
                         room_version,
-                        timeout=timeout,
+                        timeout=self._timeout_before_deadline(timeout, deadline),
                     )
                     if pulled_pdu_info is None:
                         logger.warning(
@@ -3319,12 +3364,15 @@ class FederationEventHandler:
                             destination,
                             event_id,
                         )
-                        self._unfetchable_events[cache_key] = True
+                        # If we cut the request short, it may yet be fetchable.
+                        if not past_deadline():
+                            self._unfetchable_events[cache_key] = True
                         return
                     events.append(pulled_pdu_info.pdu)
 
                 except Exception as e:
-                    self._unfetchable_events[cache_key] = True
+                    if not past_deadline():
+                        self._unfetchable_events[cache_key] = True
                     logger.warning(
                         "Error fetching missing state/auth event %s: %s %s",
                         event_id,
