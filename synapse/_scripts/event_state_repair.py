@@ -195,9 +195,14 @@ def _event_rows_txn(
     txn: LoggingTransaction, room_ids: Collection[str] | None
 ) -> list[EventRow]:
     rows = []
-    where, args = "", []
+    # A partial-state room's local history and state are incomplete. Do not
+    # recompute from them, even for events whose own ancestry looks complete:
+    # their stored state may be a partial placeholder, not a wrong answer.
+    where = "WHERE e.room_id NOT IN (SELECT room_id FROM partial_state_rooms)"
+    args = []
     if room_ids is not None:
-        where = f"WHERE e.room_id IN ({', '.join('?' for _ in room_ids)})"
+        placeholders = ", ".join("?" for _ in room_ids)
+        where += f" AND e.room_id IN ({placeholders})"
         args = list(room_ids)
     txn.execute(
         f"""
@@ -560,7 +565,59 @@ async def apply_plan(hs: HomeServer, reviewed: JsonDict) -> JsonDict:
     }
 
 
+def _check_change(room_id: str, change: object) -> None:
+    """Check one plan entry has the exact shape this tool writes."""
+    if not isinstance(change, dict):
+        raise RepairRefused(f"{room_id}: a change is not an object")
+    for field in ("event_id", "type", "evidence", "support", "origin"):
+        if not isinstance(change.get(field), str):
+            raise RepairRefused(f"{room_id}: a change has no valid {field}")
+    if not change.get("event_id"):
+        raise RepairRefused(f"{room_id}: a change has an empty event ID")
+    if not isinstance(change.get("state_group"), int) or isinstance(
+        change["state_group"], bool
+    ):
+        raise RepairRefused(f"{room_id}: a change has no valid state group")
+    state = change.get("state")
+    if (
+        not isinstance(state, list)
+        or len(state) != 2
+        or not all(isinstance(value, str) for value in state)
+    ):
+        raise RepairRefused(f"{room_id}: a change has no valid state hashes")
+    rejected = change.get("rejected")
+    if (
+        not isinstance(rejected, list)
+        or len(rejected) != 2
+        or not all(isinstance(value, bool) for value in rejected)
+    ):
+        raise RepairRefused(f"{room_id}: a change has no valid verdicts")
+    changes = change.get("state_changes")
+    if not isinstance(changes, list):
+        raise RepairRefused(f"{room_id}: a change has no valid state changes")
+    for entry in changes:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 4
+            or not isinstance(entry[0], str)
+            or not isinstance(entry[1], str)
+            or not (entry[2] is None or isinstance(entry[2], str))
+            or not (entry[3] is None or isinstance(entry[3], str))
+        ):
+            raise RepairRefused(f"{room_id}: a change has an invalid state change")
+    if "replaces" in change:
+        replaces = change["replaces"]
+        if (
+            not isinstance(replaces, list)
+            or len(replaces) != 2
+            or not all(value is None or isinstance(value, str) for value in replaces)
+        ):
+            raise RepairRefused(f"{room_id}: a change has invalid replaces values")
+
+
 def _check_format(reviewed: JsonDict) -> None:
+    if not isinstance(reviewed, dict):
+        raise RepairRefused("the plan is not complete")
     if reviewed.get("version") != PLAN_VERSION:
         raise RepairRefused("the plan was written by another version of this tool")
     if not isinstance(reviewed.get("state_only"), bool) or not isinstance(
@@ -569,6 +626,18 @@ def _check_format(reviewed: JsonDict) -> None:
         raise RepairRefused("the plan is not complete")
     if not reviewed["rooms"]:
         raise RepairRefused("the plan is empty")
+    for room_id, changes in reviewed["rooms"].items():
+        if not isinstance(room_id, str) or not isinstance(changes, list):
+            raise RepairRefused("the plan is not complete")
+        for change in changes:
+            _check_change(room_id, change)
+            if (
+                reviewed["state_only"]
+                and change["rejected"][0] != change["rejected"][1]
+            ):
+                raise RepairRefused(
+                    f"{change['event_id']}: a state-only plan changes a verdict"
+                )
     refuse_unsupported(reviewed)
 
 

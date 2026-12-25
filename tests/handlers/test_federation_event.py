@@ -46,7 +46,6 @@ from synapse.events.snapshot import EventContext
 from synapse.federation.transport.client import StateRequestResponse
 from synapse.handlers.federation_event import (
     BACKFILL_BATCH_MAX_EVENTS,
-    BACKFILL_BATCH_STATE_LOOKUP_CONCURRENCY,
     STATE_FALLBACK_MAX_DURATION_MS,
     STATE_FALLBACK_MAX_FAILURES_PER_ROOM,
     STATE_FALLBACK_TIMEOUT_MS,
@@ -58,8 +57,7 @@ from synapse.rest.client import login, room
 from synapse.server import HomeServer
 from synapse.state import StateResolutionStore
 from synapse.state.v2 import _mainline_sort, _reverse_topological_power_sort
-from synapse.types import JsonDict
-from synapse.util.async_helpers import concurrently_execute
+from synapse.types import JsonDict, StateMap
 from synapse.util.clock import Clock
 
 from tests import unittest
@@ -365,12 +363,12 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
     def _backfilled_run(
         self, count: int = 3, state_at: int | None = None
     ) -> list[mock.Mock]:
-        """A depth-ordered run: each event has the previous one and a gap parent."""
+        """A depth-ordered run, which starts at a gap."""
         events = []
         for i in range(count):
             event = mock.Mock(room_id="!room:test", event_id=f"$e{i}", depth=2 * i)
             event.is_state.return_value = state_at == i
-            prevs = [f"$gap{i}"] + ([f"$e{i - 1}"] if i else ["$before"])
+            prevs = [f"$e{i - 1}"] if i else ["$before", "$gap"]
             event.prev_event_ids.return_value = prevs
             event.internal_metadata.is_outlier.return_value = False
             event.room_version.msc4242_state_dags = False
@@ -381,15 +379,10 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
         self,
         events: list[mock.Mock],
         *,
-        cached_failures: bool = True,
-        known_prevs: set[str] | None = None,
-        probe: mock.AsyncMock | None = None,
         persist_error: Exception | None = None,
-        in_backoff: dict[str, int] | None = None,
         reject: str | None = None,
     ) -> tuple[bool, mock.AsyncMock, dict[str, mock.AsyncMock]]:
         handler = self.hs.get_federation_event_handler()
-        store = self.hs.get_datastores().main
         first_context = mock.Mock(rejected=False, state_group=1, partial_state=False)
         persist = mock.AsyncMock(side_effect=persist_error)
 
@@ -404,34 +397,8 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
             "push": mock.AsyncMock(),
             "encrypted": mock.AsyncMock(),
         }
-        if probe is None:
-            probe = mock.AsyncMock(
-                side_effect=HttpResponseException(404, "Not Found", b"")
-            )
-        self.probe = probe
-        if cached_failures:
-            for event in events:
-                for prev in event.prev_event_ids():
-                    if prev.startswith("$gap"):
-                        handler._incomplete_state_lookups[
-                            ("remote", "!room:test", prev)
-                        ] = "no state"
-
         with (
             mock.patch.object(handler, "_sanity_check_event"),
-            mock.patch.object(
-                handler, "_get_state_ids_after_missing_prev_event", new=probe
-            ),
-            mock.patch.object(
-                store,
-                "get_event_ids_to_not_pull_from_backoff",
-                new=mock.AsyncMock(return_value=in_backoff or {}),
-            ),
-            mock.patch.object(
-                store,
-                "have_events_in_timeline",
-                new=mock.AsyncMock(return_value=known_prevs or set()),
-            ),
             mock.patch.object(
                 handler,
                 "_compute_event_context_with_maybe_missing_prevs",
@@ -485,58 +452,6 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
         # Every event shares the first event's state group.
         self.assertEqual({c.state_group for _, c in args[1]}, {1})
 
-    def test_backfilled_run_probes_each_unknown_gap_parent_once_and_batches(
-        self,
-    ) -> None:
-        """A cold cache is not a reason to decline: ask, like the serial path."""
-        result, persist, _ = self._run_backfilled_batch(
-            self._backfilled_run(), cached_failures=False
-        )
-        self.assertTrue(result)
-        persist.assert_awaited_once()
-        # Each gap parent beyond the first event's own is asked about once.
-        asked = sorted(call.args[2] for call in self.probe.await_args_list)
-        self.assertEqual(asked, ["$gap1", "$gap2"])
-        # The failures are remembered, so the serial path would skip them too.
-        handler = self.hs.get_federation_event_handler()
-        for gap in ("$gap1", "$gap2"):
-            self.assertIsNotNone(
-                handler._incomplete_state_lookups.get(("remote", "!room:test", gap))
-            )
-
-    def test_backfilled_run_declines_on_transient_gap_probe_error(self) -> None:
-        probe = mock.AsyncMock(side_effect=RuntimeError("temporary lookup failure"))
-        result, persist, _ = self._run_backfilled_batch(
-            self._backfilled_run(), cached_failures=False, probe=probe
-        )
-
-        self.assertFalse(result)
-        persist.assert_not_awaited()
-        handler = self.hs.get_federation_event_handler()
-        self.assertIsNone(
-            handler._incomplete_state_lookups.get(("remote", "!room:test", "$gap1"))
-        )
-
-    def test_backfilled_run_probes_a_bounded_number_of_gap_parents_at_once(
-        self,
-    ) -> None:
-        events = self._backfilled_run(count=30)
-        recorded: list[int] = []
-
-        async def recording_execute(func: object, args: object, limit: int) -> None:
-            recorded.append(limit)
-            await concurrently_execute(func, args, limit)  # type: ignore[arg-type]
-
-        with mock.patch(
-            "synapse.handlers.federation_event.concurrently_execute",
-            new=recording_execute,
-        ):
-            result, _, _ = self._run_backfilled_batch(events, cached_failures=False)
-
-        self.assertTrue(result)
-        self.assertEqual(recorded, [BACKFILL_BATCH_STATE_LOOKUP_CONCURRENCY])
-        self.assertLess(BACKFILL_BATCH_STATE_LOOKUP_CONCURRENCY, 29)
-
     def test_backfilled_run_falls_back_if_the_room_is_un_partial_stated(self) -> None:
         """The serial path retries this with a fresh context, so the batch must not
         let it escape as an error."""
@@ -559,37 +474,6 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
             self.assertEqual(result, batched, count)
             self.assertEqual(persist.await_count, 1 if batched else 0, count)
 
-    def test_backfilled_run_does_not_probe_remembered_failures(self) -> None:
-        result, persist, _ = self._run_backfilled_batch(self._backfilled_run())
-        self.assertTrue(result)
-        self.probe.assert_not_awaited()
-
-    def test_backfilled_run_falls_back_when_a_gap_parent_has_state(self) -> None:
-        """State at a gap parent has to be resolved into the context."""
-        result, persist, _ = self._run_backfilled_batch(
-            self._backfilled_run(),
-            cached_failures=False,
-            probe=mock.AsyncMock(return_value={}),
-        )
-        self.assertFalse(result)
-        persist.assert_not_awaited()
-
-    def test_backfilled_run_with_a_known_extra_parent_falls_back(self) -> None:
-        """A known extra parent has state of its own, so it needs resolving."""
-        result, persist, _ = self._run_backfilled_batch(
-            self._backfilled_run(), known_prevs={"$gap1"}
-        )
-        self.assertFalse(result)
-        persist.assert_not_awaited()
-
-    def test_backfilled_run_with_a_gap_parent_in_pull_backoff_falls_back(self) -> None:
-        """The serial path skips an event whose missing parent is in backoff."""
-        result, persist, _ = self._run_backfilled_batch(
-            self._backfilled_run(), in_backoff={"$gap1": 1}
-        )
-        self.assertFalse(result)
-        persist.assert_not_awaited()
-
     def test_backfilled_run_with_a_state_event_falls_back(self) -> None:
         for state_at in (0, 1):
             result, persist, _ = self._run_backfilled_batch(
@@ -602,6 +486,14 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
         result, persist, _ = self._run_backfilled_batch(
             self._backfilled_run(), reject="$e2"
         )
+        self.assertFalse(result)
+        persist.assert_not_awaited()
+
+    def test_backfilled_run_with_another_parent_falls_back(self) -> None:
+        """Whether we have it or not, the state there matters."""
+        events = self._backfilled_run()
+        events[1].prev_event_ids.return_value = ["$e0", "$elsewhere"]
+        result, persist, _ = self._run_backfilled_batch(events)
         self.assertFalse(result)
         persist.assert_not_awaited()
 
@@ -2380,27 +2272,40 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         for event in events:
             self.assertTrue(self._in_timeline(event))
 
-    @parameterized.expand([("single", 1), ("batch", 3)])
-    def test_incomplete_answer_from_sender_is_the_last_resort(
-        self, _name: str, count: int
+    @parameterized.expand([("parent", False), ("event", True)])
+    def test_incomplete_answer_is_never_used(
+        self, _name: str, before_event: bool
     ) -> None:
-        """An unverifiable state event must not hide all the history before it."""
-        self.answers[self.OTHER_SERVER_NAME] = [*self._state_ids(), "$unverifiable"]
-        # An incomplete answer from anyone else is not used.
-        self.answers[self.THIRD] = [self.state[("m.room.create", "")], "$other"]
-        events = [self._event(["$gap"])]
-        for i in range(1, count):
-            events.append(self._event([events[-1].event_id], depth=5 + i))
-        self._pull(*events)
+        """What is missing from it could be a ban of the sender."""
+        event = self._event(["$gap"])
+        incomplete = [*self._state_ids(), "$unverifiable"]
+        if before_event:
+            self.state_before[event.event_id] = incomplete
+        else:
+            self.answers[self.OTHER_SERVER_NAME] = incomplete
+        child = self._event([event.event_id], depth=6)
+        self._pull(event, child)
+        self.assertIn(self.THIRD, self.asked)
+        for e in (event, child):
+            self.assertFalse(self._in_timeline(e))
+        stored = self._stored(event)
+        assert stored is not None
+        self.assertTrue(stored.internal_metadata.is_outlier())
+        self.assertIsNone(stored.rejected_reason)
+
+    def test_known_parent_is_not_enough(self) -> None:
+        """The missing one could have changed the state."""
+        known = self.helper.send(self.room_id, "hello", tok=self.tok)["event_id"]
+        event = self._event([known, "$gap"])
+        self._pull(event)
         self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.THIRD])
-        for event in events:
-            self.assertTrue(self._in_timeline(event))
-            state = self.get_success(
-                self.hs.get_storage_controllers().state.get_state_ids_for_event(
-                    event.event_id
-                )
-            )
-            self.assertEqual(state, dict(self.state))
+        self.assertFalse(self._in_timeline(event))
+
+    def test_one_of_two_missing_parents_is_not_enough(self) -> None:
+        self.state_before["$found"] = self._state_ids()
+        event = self._event(["$found", "$gap"])
+        self._pull(event)
+        self.assertFalse(self._in_timeline(event))
 
     def test_incomplete_answer_from_sender_loses_to_a_later_complete_one(self) -> None:
         self._join(f"@user:{self.NOTARY}")
@@ -2443,25 +2348,6 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         assert stored is not None
         self.assertTrue(stored.internal_metadata.is_outlier())
         self.assertEqual(self._failed_attempts(event), 1)
-
-    @parameterized.expand([("parent", False), ("event", True)])
-    def test_everyone_is_asked_before_using_an_incomplete_answer(
-        self, _name: str, before_event: bool
-    ) -> None:
-        """This is so even if recent searches in the room found nothing."""
-        for i in range(STATE_FALLBACK_MAX_FAILURES_PER_ROOM):
-            self._pull(self._event([f"$lost{i}"]))
-        self.asked.clear()
-
-        event = self._event(["$gap"])
-        incomplete = [*self._state_ids(), "$unverifiable"]
-        if before_event:
-            self.state_before[event.event_id] = incomplete
-        else:
-            self.answers[self.OTHER_SERVER_NAME] = incomplete
-        self._pull(event)
-        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.THIRD])
-        self.assertTrue(self._in_timeline(event))
 
     def test_complete_state_before_event_beats_an_incomplete_parent(self) -> None:
         # Without the member event, so that we can tell which answer was used.
@@ -2617,6 +2503,10 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         self._pull(first, second)
         # We only need to ask anyone else if the answer is incomplete.
         self.assertEqual(self.asked.count(self.THIRD), int(unverifiable))
+        if unverifiable:
+            for event in (first, second):
+                self.assertFalse(self._in_timeline(event))
+            return
         for event in (first, second):
             self.assertTrue(self._in_timeline(event))
             state = self.get_success(
@@ -2705,13 +2595,6 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         event = self._event(["$gap"])
         self._pull(event)
         self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.NOTARY, self.THIRD])
-        self.assertTrue(self._in_timeline(event))
-
-    def test_known_parent_is_enough(self) -> None:
-        known = self.helper.send(self.room_id, "hello", tok=self.tok)["event_id"]
-        event = self._event([known, "$gap"])
-        self._pull(event)
-        self.assertEqual(self.asked, [self.OTHER_SERVER_NAME])
         self.assertTrue(self._in_timeline(event))
 
     def test_only_for_backfill(self) -> None:
@@ -2822,6 +2705,163 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         expected = [self.NOTARY, "creator"]
         expected += ["cocreator", "sender"] if has_co_creators else ["sender", "old"]
         self.assertEqual(servers, expected)
+
+    # The following compare what is stored with the true state, which only one server
+    # knows at first. The history is
+    #
+    #     known <------------ merge <- child
+    #     known <- change <- gap /
+    #
+    # and only `known` is stored.
+
+    def _state_at(self, event: EventBase | str) -> StateMap[str]:
+        event_id = event if isinstance(event, str) else event.event_id
+        return self.get_success(
+            self.hs.get_storage_controllers().state.get_state_ids_for_event(event_id)
+        )
+
+    def _present(self) -> tuple[object, ...]:
+        """What backfill may not change."""
+        return (
+            self.get_success(self.store.get_partial_current_state_ids(self.room_id)),
+            self.get_success(self.store.get_latest_event_ids_in_room(self.room_id)),
+            self.store.get_room_max_stream_ordering(),
+        )
+
+    def _restart(self) -> None:
+        """Forget what is only in memory."""
+        self.store._get_event_cache.clear()
+        for cache in (
+            self.handler._incomplete_state_lookups,
+            self.handler._failed_state_fallbacks,
+            self.handler._failed_state_fallbacks_in_room,
+        ):
+            cache._cache.clear()
+
+    def _branch(self, **change: Any) -> tuple[str, EventBase, EventBase]:
+        known = self.helper.send(self.room_id, "known", tok=self.tok)["event_id"]
+        first = self._event([known], depth=2, **change)
+        gap = self._event([first.event_id], depth=3)
+        return known, first, gap
+
+    def _user_of_third(self) -> str:
+        user = f"@victim:{self.OTHER_SERVER_NAME}"
+        self._join(user)
+        self.state = self.get_success(
+            self.store.get_partial_current_state_ids(self.room_id)
+        )
+        return user
+
+    def _allow_sender_to_change_state(self) -> None:
+        self.helper.send_state(
+            self.room_id,
+            "m.room.power_levels",
+            {
+                "users": {self.sender: 90},
+                "state_default": 50,
+                "ban": 50,
+                "users_default": 0,
+            },
+            tok=self.tok,
+        )
+        self.state = self.get_success(
+            self.store.get_partial_current_state_ids(self.room_id)
+        )
+
+    @parameterized.expand(
+        [
+            ("one_parent", True, False),
+            ("one_parent_restart", True, True),
+            ("all_parents", False, False),
+            ("all_parents_restart", False, True),
+        ]
+    )
+    def test_parents_arrive_later(self, _name: str, merge: bool, restart: bool) -> None:
+        self._allow_sender_to_change_state()
+        known, change, gap = self._branch(
+            type="m.room.topic", state_key="", content={"topic": "hidden"}
+        )
+        parents = [known, gap.event_id] if merge else [gap.event_id]
+        event = self._event(parents, depth=4)
+        child = self._event([event.event_id], depth=5)
+        present = self._present()
+
+        # Nobody has the state, so nothing may be made up.
+        self._pull(event, child)
+        self.assertFalse(self._in_timeline(event))
+        self.assertFalse(self._in_timeline(child))
+        stored = self._stored(event)
+        assert stored is not None
+        self.assertTrue(stored.internal_metadata.is_outlier())
+        self.assertEqual(self._present(), present)
+
+        if restart:
+            self._restart()
+        self.reactor.advance(24 * 60 * 60)
+        self._pull(change, gap, event, child)
+        true_state = {**self._state_at(known), ("m.room.topic", ""): change.event_id}
+        for e in (change, gap, event, child):
+            self.assertTrue(self._in_timeline(e), e.event_id)
+            self.assertEqual(self._state_at(e), true_state)
+        self.assertEqual(self._present(), present)
+
+    def test_ban_on_missing_branch(self) -> None:
+        """If the known parent were enough then this would accept a banned user."""
+        self._allow_sender_to_change_state()
+        victim = self._user_of_third()
+        known, ban, gap = self._branch(
+            type="m.room.member",
+            state_key=victim,
+            content={"membership": "ban"},
+            auth_events=[
+                self.state["m.room.power_levels", ""],
+                self.state["m.room.member", self.sender],
+                self.state["m.room.member", victim],
+            ],
+        )
+        message = self._event(
+            [known, gap.event_id],
+            depth=4,
+            sender=victim,
+            auth_events=[
+                self.state["m.room.power_levels", ""],
+                self.state["m.room.member", victim],
+            ],
+        )
+        child = self._event([message.event_id], depth=5)
+        present = self._present()
+        self._pull(message)
+        self.assertFalse(self._in_timeline(message))
+        self.assertEqual(self._present(), present)
+
+        self.reactor.advance(24 * 60 * 60)
+        self._pull(ban, gap, message, child)
+        stored = self._stored(message)
+        assert stored is not None
+        self.assertIsNotNone(stored.rejected_reason)
+        # What follows a rejected event has the state from before it.
+        true_state = {**self._state_at(known), ("m.room.member", victim): ban.event_id}
+        for e in (ban, gap, message, child):
+            self.assertEqual(self._state_at(e), true_state)
+        accepted = self._stored(child)
+        assert accepted is not None
+        self.assertIsNone(accepted.rejected_reason)
+        self.assertTrue(self._in_timeline(child))
+        self.assertEqual(self._present(), present)
+
+    def test_rejected_state_event_does_not_change_state(self) -> None:
+        """The sender may not set the topic here."""
+        known, topic, after = self._branch(
+            type="m.room.topic", state_key="", content={"topic": "not allowed"}
+        )
+        present = self._present()
+        self._pull(topic, after)
+        stored = self._stored(topic)
+        assert stored is not None
+        self.assertIsNotNone(stored.rejected_reason)
+        for e in (topic, after):
+            self.assertEqual(self._state_at(e), self._state_at(known))
+        self.assertEqual(self._present(), present)
 
 
 class IsStateDagConnectedTests(unittest.TestCase):

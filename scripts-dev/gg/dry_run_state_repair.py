@@ -27,7 +27,9 @@ from synapse._scripts.event_states import (
 )
 from synapse.synapse_rust import mtxdb_engine
 
-_TABLES = "events|rooms|current_state_events|event_forward_extremities"
+_TABLES = (
+    "events|rooms|current_state_events|event_forward_extremities|partial_state_rooms"
+)
 _COPY = re.compile(rf"COPY public\.({_TABLES}) \((.*)\) FROM stdin;")
 _ESCAPE = re.compile(r"\\(.)")
 _ESCAPED = {"t": "\t", "n": "\n", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
@@ -60,6 +62,14 @@ def read_dump(dump: Path) -> dict[str, list[dict[str, str | None]]]:
 def load(store: Path, dump: Path) -> tuple[list[Room], dict[str, set[str]]]:
     tables = read_dump(dump)
     versions = {row["room_id"]: row["room_version"] for row in tables["rooms"]}
+    partial = {
+        cast(str, row["room_id"]) for row in tables.get("partial_state_rooms", ())
+    }
+    events = [row for row in tables["events"] if row["room_id"] not in partial]
+    if len(events) != len(tables["events"]):
+        print(
+            f"left out: {len(tables['events']) - len(events)} events in partial-state rooms"
+        )
     # A store with a write-ahead log does not open without this.
     os.environ["SYNAPSE_MTXDB_WAL"] = "1"
     mtxdb_engine.open_client_read_only(str(store))
@@ -74,7 +84,7 @@ def load(store: Path, dump: Path) -> tuple[list[Room], dict[str, set[str]]]:
                 outlier=row["outlier"] == "t",
                 rejection_reason=row["rejection_reason"],
             )
-            for row in tables["events"]
+            for row in events
         ]
     )
     for version, count in unsupported.items():

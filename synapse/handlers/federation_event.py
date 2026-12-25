@@ -1700,8 +1700,17 @@ class FederationEventHandler:
             )
         )
 
+        if backfilled:
+            # Those after such an event need the state there, so they go with it.
+            event_ids_to_retry = set(event_ids_with_failed_pull_attempts)
+            for event in sorted(new_events, key=lambda x: x.depth):
+                if not event_ids_to_retry.isdisjoint(event.prev_event_ids()):
+                    event_ids_to_retry.add(event.event_id)
+        else:
+            event_ids_to_retry = event_ids_with_failed_pull_attempts
+
         events_with_failed_pull_attempts, fresh_events = partition(
-            new_events, lambda e: e.event_id in event_ids_with_failed_pull_attempts
+            new_events, lambda e: e.event_id in event_ids_to_retry
         )
         set_tag(
             SynapseTags.FUNC_ARG_PREFIX + "events_with_failed_pull_attempts",
@@ -1720,19 +1729,21 @@ class FederationEventHandler:
             str(len(fresh_events)),
         )
 
-        # Process previously failed backfill events in the background to not waste
-        # time on something that is likely to fail again.
-        if len(events_with_failed_pull_attempts) > 0:
-            self.hs.run_as_background_process(
-                "_process_new_pulled_events_with_failed_pull_attempts",
-                _process_new_pulled_events,
-                events_with_failed_pull_attempts,
-            )
-
-        # We can optimistically try to process and wait for the event to be fully
-        # persisted if we've never tried before.
-        if len(fresh_events) > 0:
-            await _process_new_pulled_events(fresh_events)
+        try:
+            # We can optimistically try to process and wait for the event to be fully
+            # persisted if we've never tried before.
+            if len(fresh_events) > 0:
+                await _process_new_pulled_events(fresh_events)
+        finally:
+            # Process previously failed backfill events in the background to not waste
+            # time on something that is likely to fail again. This is last because the
+            # fresh events may be the history which they were missing.
+            if len(events_with_failed_pull_attempts) > 0:
+                self.hs.run_as_background_process(
+                    "_process_new_pulled_events_with_failed_pull_attempts",
+                    _process_new_pulled_events,
+                    events_with_failed_pull_attempts,
+                )
 
     async def _try_process_pulled_events_as_batch(
         self, origin: str, events: list[EventBase]
@@ -2623,16 +2634,14 @@ class FederationEventHandler:
         Clients do not see it, and it is still a gap to backfill: if we find the state
         on a later attempt then it becomes a normal event.
         """
+        if event.is_state():
+            # Events could be authorised by this one, though it may turn out to be
+            # rejected once we have the state.
+            return
+
         if event.type == EventTypes.Redaction or relation_from_event(event):
             # These act on another event as soon as they are stored, even as an
             # outlier. That event may be visible, so wait until we have the state.
-            return
-
-        if (
-            event.type == EventTypes.Member
-            and self.hs.config.experimental.msc4293_enabled
-        ):
-            # Likewise, these can start or stop the redaction of a user's events.
             return
 
         # A backfilled outlier keeps its negative stream ordering when it becomes a

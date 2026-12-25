@@ -1345,7 +1345,8 @@ class PersistEventsStore:
                 sync=False,
                 transaction=mtxdb_txn,
             )
-            # The event keeps whatever rejection it was stored with.
+            # The event keeps whatever rejection it was stored with, unless it is
+            # rejected now.
             stored = get_event_statuses(
                 [event.event_id for event, _ in de_outliered_events]
             )
@@ -1358,10 +1359,11 @@ class PersistEventsStore:
                 raise RuntimeError(
                     f"no mtxdb status record for stored outlier events {missing}"
                 )
-            for event, _ in de_outliered_events:
+            for event, context in de_outliered_events:
                 patch_event_statuses(
                     [event.event_id],
                     outlier=False,
+                    rejected=True if context.rejected else None,
                     soft_failed=event.internal_metadata.is_soft_failed(),
                     transaction=mtxdb_txn,
                 )
@@ -1472,6 +1474,8 @@ class PersistEventsStore:
             mtxdb_txn=mtxdb_txn,
         )
 
+        new_events_and_contexts = events_and_contexts
+
         # _store_rejected_events_txn filters out any events which were
         # rejected, and returns the filtered list.
         events_and_contexts = self._store_rejected_events_txn(
@@ -1560,14 +1564,13 @@ class PersistEventsStore:
             # below because their event-DAG and auth-chain records are also
             # read by non-retrying worker requests.
             needs_state_barrier = any(
-                (
-                    ctx.state_group is not None
-                    or (ctx.rejected and ctx.state_group_before_event is not None)
-                )
+                # `state_group` can't be read for a rejected event.
+                (ctx.state_group_before_event if ctx.rejected else ctx.state_group)
+                is not None
                 and not ev.internal_metadata.is_outlier()
                 and ev.internal_metadata.stream_ordering is not None
                 and ev.internal_metadata.stream_ordering >= 0
-                for ev, ctx in events_and_contexts
+                for ev, ctx in new_events_and_contexts
             )
             # A de-outliered event is excluded from `events_and_contexts` above (it
             # was already in the events table) but its ex-outlier pass just wrote an
@@ -1578,10 +1581,9 @@ class PersistEventsStore:
             # live-event filter above would skip it; a de-outlier is always a live
             # operation, so it needs the STATE barrier regardless of stream ordering.
             needs_state_barrier = needs_state_barrier or any(
-                (
-                    ctx.state_group is not None
-                    or (ctx.rejected and ctx.state_group_before_event is not None)
-                )
+                # `state_group` can't be read for a rejected event.
+                (ctx.state_group_before_event if ctx.rejected else ctx.state_group)
+                is not None
                 and not ev.internal_metadata.is_outlier()
                 for ev, ctx in de_outliered_events
             )
@@ -2808,8 +2810,8 @@ class PersistEventsStore:
     ) -> tuple[list[EventPersistencePair], list[EventPersistencePair]]:
         """Update any outliers with new event info.
 
-        This turns outliers into ex-outliers (unless the new event was rejected), and
-        also removes any other events we have already seen from the list.
+        This turns outliers into ex-outliers (unless the new event is a rejected state
+        event), and also removes any other events we have already seen from the list.
 
         Args:
             txn: db connection
@@ -2863,9 +2865,9 @@ class PersistEventsStore:
 
             to_remove.add(event)
 
-            if context.rejected:
-                # If the incoming event is rejected then we don't care if the event
-                # was an outlier or not - what we have is at least as good.
+            if context.rejected and event.is_state():
+                # The state of the room may already depend on the outlier, so leave
+                # what we have.
                 continue
 
             if not event.internal_metadata.is_outlier() and outlier_persisted:
@@ -2895,7 +2897,11 @@ class PersistEventsStore:
                 # Add an entry to the ex_outlier_stream table to replicate the
                 # change in outlier status to our workers.
                 stream_order = event.internal_metadata.stream_ordering
-                state_group_id = context.state_group
+                state_group_id = (
+                    context.state_group_before_event
+                    if context.rejected
+                    else context.state_group
+                )
                 self.db_pool.simple_insert_txn(
                     txn,
                     table="ex_outlier_stream",
@@ -2911,6 +2917,14 @@ class PersistEventsStore:
                 txn.execute(sql, (event.event_id,))
                 event.internal_metadata.outlier = False
 
+                if context.rejected:
+                    # We accepted it when we did not know the state before it. If it
+                    # stayed an outlier then the events after it would never find
+                    # their parent.
+                    self.store.mark_event_rejected_txn(
+                        txn, event.event_id, context.rejected
+                    )
+
                 self.store.invalidate_get_event_cache_after_txn(txn, event.event_id)
                 self.store._send_invalidation_to_replication(
                     txn, "_get_event_cache", (event.event_id,)
@@ -2920,7 +2934,11 @@ class PersistEventsStore:
                 # event isn't an outlier any more.
                 self._update_backward_extremeties(txn, [event])
 
-                if self._msc4354_enabled and event.sticky_duration():
+                if (
+                    self._msc4354_enabled
+                    and event.sticky_duration()
+                    and not context.rejected
+                ):
                     # The de-outliered event is sticky. Update the sticky events table to ensure
                     # we deliver this down /sync.
                     self.store.insert_sticky_events_txn(txn, [event])

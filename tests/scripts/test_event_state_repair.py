@@ -14,12 +14,15 @@ from twisted.internet.testing import MemoryReactor
 from synapse._scripts.event_state_repair import (
     RepairRefused,
     RepairUnfinished,
+    _event_rows_txn,
     apply_plan,
+    build_plan,
     check_plan,
     make_plan,
     resume_plan,
     without_verdict_changes,
 )
+from synapse._scripts.event_states import EventRow, load_rooms
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
@@ -363,7 +366,50 @@ class EventStateRepairTestCase(unittest.HomeserverTestCase):
         for field in ("state_only", "rooms"):
             incomplete = {k: v for k, v in plan.items() if k != field}
             self.get_failure(apply_plan(self.hs, incomplete), RepairRefused)
+
+        shapes: list[Callable[[JsonDict], object]] = [
+            lambda p: p.__setitem__("rooms", []),
+            lambda p: p["rooms"].__setitem__(self.room_id, None),
+            lambda p: p["rooms"].__setitem__(self.room_id, [None]),
+            lambda p: p["rooms"][self.room_id][0].pop("state"),
+            lambda p: p["rooms"][self.room_id][0].__setitem__("state", ["a"]),
+            lambda p: p["rooms"][self.room_id][0].__setitem__("state_group", True),
+            lambda p: p["rooms"][self.room_id][0].__setitem__("rejected", [False]),
+            lambda p: p["rooms"][self.room_id][0].__setitem__(
+                "state_changes", [["m.room.topic", "", 1, None]]
+            ),
+            lambda p: p["rooms"][self.room_id][0].__setitem__("replaces", ["a"]),
+        ]
+        for change_shape in shapes:
+            edited = copy.deepcopy(plan)
+            change_shape(edited)
+            self.get_failure(apply_plan(self.hs, edited), RepairRefused)
+        self.get_failure(apply_plan(self.hs, []), RepairRefused)  # type: ignore[arg-type]
+        state_only = copy.deepcopy(plan)
+        state_only["state_only"] = True
+        state_only["rooms"][self.room_id][0]["rejected"] = [False, True]
+        self.get_failure(apply_plan(self.hs, state_only), RepairRefused)
         self.assertEqual(mtxdb_engine.get_event_state_groups(ids), before)
+
+    def test_refuses_partial_state_room(self) -> None:
+        self._give_present_state(self.message)
+        plan = self._plan()
+        self.assertIn(self.room_id, plan["rooms"])
+        self.get_success(
+            self.store.db_pool.runInteraction(
+                "partial_room",
+                lambda txn: txn.execute(
+                    "INSERT INTO partial_state_rooms (room_id) VALUES (?)",
+                    (self.room_id,),
+                ),
+            )
+        )
+        before = mtxdb_engine.get_event_state_groups([self.message])
+        self.assertEqual(self._plan()["rooms"], {})
+        self.get_failure(check_plan(self.hs, plan), RepairRefused)
+        self.get_failure(apply_plan(self.hs, plan), RepairRefused)
+        self.get_failure(resume_plan(self.hs, plan), RepairRefused)
+        self.assertEqual(mtxdb_engine.get_event_state_groups([self.message]), before)
 
     def _state_groups(self) -> set[int]:
         return set(
@@ -372,6 +418,45 @@ class EventStateRepairTestCase(unittest.HomeserverTestCase):
             )
         )
 
+    def test_no_proposal_across_missing_parents(self) -> None:
+        self._add_child(self.after_topic, self.message)
+        merge = self.current[("m.room.topic", "")]
+        self._add_child(merge)
+        descendant = self.current[("m.room.topic", "")]
+        event = self.get_success(self.store.get_event(merge, allow_rejected=True))
+        group = self.get_success(
+            self.state.store_state_group(
+                merge, self.room_id, event.room_version, None, None, dict(self.current)
+            )
+        )
+        self.get_success(self.store.repoint_event_state_group(merge, group))
+        full = self._plan()
+        proposed = {c["event_id"] for c in full["rooms"][self.room_id]}
+        self.assertIn(merge, proposed)
+
+        async def rows() -> list[EventRow]:
+            return await self.store.db_pool.runInteraction(
+                "rows", _event_rows_txn, [self.room_id]
+            )
+
+        all_rows = self.get_success(rows())
+        for missing in (
+            (self.after_topic,),
+            (self.message,),
+            (self.after_topic, self.message),
+        ):
+            kept = [row for row in all_rows if row.event_id not in missing]
+            rooms, _ = load_rooms(kept)
+            (room,) = rooms
+            plan = build_plan([room])
+            proposed = {
+                change["event_id"] for change in plan["rooms"].get(self.room_id, ())
+            }
+            for event_id in (merge, descendant):
+                self.assertNotIn(event_id, proposed)
+                self.assertNotEqual(room.results[event_id].basis, "complete")
+            self.assertIn(room.results[merge].blocker, missing)
+
     def test_failure_changes_nothing(self) -> None:
         self._give_present_state(self.topic)
         # Otherwise there is a state group with the right state to use again.
@@ -379,15 +464,83 @@ class EventStateRepairTestCase(unittest.HomeserverTestCase):
         before = mtxdb_engine.get_event_state_groups([self.topic])
         plan = self._plan()
         groups = self._state_groups()
-        with mock.patch(
-            "synapse._scripts.event_state_repair.put_event_to_state_group_batch",
-            side_effect=ValueError("broken"),
+        real_store = self.hs.get_datastores().state.store_state_group
+        made: list[int] = []
+
+        async def store(*args: Any, **kwargs: Any) -> int:
+            group = await real_store(*args, **kwargs)
+            made.append(group)
+            return group
+
+        with (
+            mock.patch.object(
+                self.hs.get_datastores().state,
+                "store_state_group",
+                side_effect=store,
+            ),
+            mock.patch(
+                "synapse._scripts.event_state_repair.put_event_to_state_group_batch",
+                side_effect=ValueError("broken"),
+            ),
         ):
             self.get_failure(apply_plan(self.hs, plan), ValueError)
+        self.assertTrue(made)
         self.assertEqual(mtxdb_engine.get_event_state_groups([self.topic]), before)
         self.assertEqual(self._state_groups(), groups)
+        self.assertTrue(
+            all(root is None for root in mtxdb_engine.get_state_hamt_roots_bulk(made))
+        )
         self.assertEqual(self._plan(), plan)
         self.get_failure(resume_plan(self.hs, plan), RepairRefused)
+
+    def test_failure_while_making_groups_cleans_them(self) -> None:
+        # Move every event to a wrong state so none has the right group already.
+        event_ids = self.get_success(
+            self.store.db_pool.simple_select_onecol(
+                "events", {"room_id": self.room_id}, "event_id"
+            )
+        )
+        for event_id in event_ids:
+            self._give_present_state(event_id)
+        plan = self._plan()
+        self.assertGreaterEqual(len(plan["rooms"][self.room_id]), 2)
+        before = {
+            event_id: mtxdb_engine.get_event_state_groups([event_id])[0]
+            for event_id in event_ids
+        }
+        groups = self._state_groups()
+        real_store = self.hs.get_datastores().state.store_state_group
+        made: list[int] = []
+        calls = 0
+
+        async def store(*args: Any, **kwargs: Any) -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ValueError("second state group failed")
+            group = await real_store(*args, **kwargs)
+            made.append(group)
+            return group
+
+        with mock.patch.object(
+            self.hs.get_datastores().state,
+            "store_state_group",
+            side_effect=store,
+        ):
+            self.get_failure(apply_plan(self.hs, plan), ValueError)
+        self.assertEqual(len(made), 1)
+        self.assertEqual(
+            {
+                event_id: mtxdb_engine.get_event_state_groups([event_id])[0]
+                for event_id in event_ids
+            },
+            before,
+        )
+        self.assertEqual(self._state_groups(), groups)
+        self.assertTrue(
+            all(root is None for root in mtxdb_engine.get_state_hamt_roots_bulk(made))
+        )
+        self.assertEqual(self._plan(), plan)
 
     def test_body_rewrite_failure_rolls_back(self) -> None:
         self._give_present_state(self.topic)
