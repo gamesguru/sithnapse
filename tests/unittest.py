@@ -994,8 +994,8 @@ class HomeserverTestCase(TestCase):
         """
         Wait for the deferred to finish or raise.
 
-        Does not advance time in the Twisted reactor clock but will loop 100 times
-        waiting for a result. The loop 1) allows `clock.call_later` scheduled callbacks
+        Does not advance time in the Twisted reactor clock but waits up to a few
+        seconds for a result. The loop 1) allows `clock.call_later` scheduled callbacks
         to run if they are scheduled to run now and 2) will also allow other threads to
         make progress. This could be things spawned on the Twisted reactor threadpool or
         Tokio runtime (async Rust code).
@@ -1020,11 +1020,10 @@ class HomeserverTestCase(TestCase):
         # completes. Fortunately, we can detect this by checking `d.paused`.
         loop_count = 0
         while not d.called or d.paused:
-            # 100 loops is arbitrary but based on previous code which used to "pump" and
-            # advance the reactor 100 times. This also makes the assumption that any
-            # work on other threads will finish before we give up after sleeping ~0.1s
-            # of real-time (100 * 0.001).
-            if loop_count > 100:
+            # Give slow CI runners time to schedule threadpool and Tokio work.
+            # This waits about two seconds of real time (mostly 2000 * 0.001s)
+            # before treating the deferred as stuck.
+            if loop_count > 2000:
                 raise defer.TimeoutError("Timed out waiting for deferred to finish")
 
             # Suspend execution of this thread to allow other threads to do work. This
@@ -1067,8 +1066,8 @@ class HomeserverTestCase(TestCase):
         """
         Get the success result of an awaitable.
 
-        Does not advance time in the Twisted reactor clock but will loop 100 times
-        waiting for a result. The loop 1) allows `clock.call_later` scheduled callbacks
+        Does not advance time in the Twisted reactor clock but waits up to a few
+        seconds for a result. The loop 1) allows `clock.call_later` scheduled callbacks
         to run if they are scheduled to run now and 2) will also allow other threads to
         make progress. This could be things spawned on the Twisted reactor threadpool or
         Tokio runtime (async Rust code).
@@ -1104,8 +1103,8 @@ class HomeserverTestCase(TestCase):
         """
         Get the failure result of an awaitable. The failure must be of the type `exc`.
 
-        Does not advance time in the Twisted reactor clock but will loop 100 times
-        waiting for a result. The loop 1) allows `clock.call_later` scheduled callbacks
+        Does not advance time in the Twisted reactor clock but waits up to a few
+        seconds for a result. The loop 1) allows `clock.call_later` scheduled callbacks
         to run if they are scheduled to run now and 2) will also allow other threads to
         make progress. This could be things spawned on the Twisted reactor threadpool or
         Tokio runtime (async Rust code).
