@@ -1554,6 +1554,101 @@ class StateStoreTestCase(HomeserverTestCase):
             final_state[final_sg][(EventTypes.JoinRules, "")], event4.event_id
         )
 
+    def test_batched_state_on_read_only_instance_uses_in_memory_before_state(
+        self,
+    ) -> None:
+        """A worker must not read a state group whose root is still pending."""
+        creation_event = self.inject_state_event(
+            self.room, self.u_alice, EventTypes.Create, "", {}
+        )
+        state_to_event = self.get_success(
+            self.storage.state.get_state_groups(
+                self.room.to_string(), [creation_event.event_id]
+            )
+        )
+        current_state_group = list(state_to_event.keys())[0]
+        state_map = dict(
+            self.get_success(
+                self.storage.state.get_state_ids_for_group(current_state_group)
+            )
+        )
+
+        builder1 = self.event_builder_factory.for_room_version(
+            RoomVersions.V1,
+            {
+                "type": EventTypes.Name,
+                "sender": self.u_alice.to_string(),
+                "state_key": "",
+                "room_id": self.room.to_string(),
+                "content": {"name": "first rename of room"},
+            },
+        )
+        event1, unpersisted_context1 = self.get_success(
+            self.event_creation_handler.create_new_client_event_for_batch(
+                builder1,
+                requester=create_requester(self.u_alice),
+                prev_event_ids=[creation_event.event_id],
+                state_map=dict(state_map),
+                current_state_group=current_state_group,
+            )
+        )
+        state_map[(event1.type, event1.state_key)] = event1.event_id
+
+        builder2 = self.event_builder_factory.for_room_version(
+            RoomVersions.V1,
+            {
+                "type": EventTypes.JoinRules,
+                "sender": self.u_alice.to_string(),
+                "state_key": "",
+                "room_id": self.room.to_string(),
+                "content": {"join_rule": "private"},
+            },
+        )
+        event2, unpersisted_context2 = self.get_success(
+            self.event_creation_handler.create_new_client_event_for_batch(
+                builder2,
+                requester=create_requester(self.u_alice),
+                prev_event_ids=[event1.event_id],
+                state_map=dict(state_map),
+                current_state_group=current_state_group,
+            )
+        )
+
+        with patch.object(self.state_datastore, "_embedded_db_is_writer", False):
+            processed = self.get_success(
+                UnpersistedEventContext.batch_persist_unpersisted_contexts(
+                    [(event1, unpersisted_context1), (event2, unpersisted_context2)],
+                    self.room.to_string(),
+                    current_state_group,
+                    self.state_datastore,
+                )
+            )
+
+        _, context2 = processed[1]
+        self.assertIsNotNone(context2.pending_embedded_hamt_mirror_roots)
+        expected_before = {
+            (EventTypes.Create, ""): creation_event.event_id,
+            (EventTypes.Name, ""): event1.event_id,
+        }
+        with patch.object(
+            self.storage.state,
+            "get_state_ids_for_group",
+            side_effect=AssertionError(
+                "read a state group whose root is still pending"
+            ),
+        ):
+            self.assertEqual(
+                self.get_success(context2.get_prev_state_ids()), expected_before
+            )
+            self.assertEqual(
+                self.get_success(
+                    context2.get_prev_state_ids(
+                        StateFilter.from_types([(EventTypes.Name, "")])
+                    )
+                ),
+                {(EventTypes.Name, ""): event1.event_id},
+            )
+
     def test_purge_room_state_concurrent_insertion_no_orphans(self) -> None:
         """Verify PostgreSQL READ COMMITTED concurrent insertion race during purge."""
         import threading
