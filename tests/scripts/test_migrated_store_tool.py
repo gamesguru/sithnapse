@@ -5,16 +5,28 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts-dev/gg/test_migrated_store.py"
-spec = importlib.util.spec_from_file_location("migrated_store_tool", SCRIPT)
-assert spec is not None and spec.loader is not None
-tool = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tool)
+
+
+def _load_tool() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("migrated_store_tool", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
 
 
 class MigrationRehearsalToolTests(unittest.TestCase):
+    tool: ModuleType
+
+    def setUp(self) -> None:
+        if not SCRIPT.exists():
+            self.skipTest("scripts-dev/gg is absent")
+        self.tool = _load_tool()
+
     def test_database_stops_after_load_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
@@ -26,9 +38,9 @@ class MigrationRehearsalToolTests(unittest.TestCase):
                 if "-f" in args:
                     raise failure
 
-            with mock.patch.object(tool, "execute", side_effect=execute) as run:
+            with mock.patch.object(self.tool, "execute", side_effect=execute) as run:
                 with self.assertRaises(RuntimeError) as caught:
-                    tool.Database(work, dump)
+                    self.tool.Database(work, dump)
             self.assertIs(caught.exception, failure)
             self.assertTrue(
                 any(
@@ -39,7 +51,7 @@ class MigrationRehearsalToolTests(unittest.TestCase):
 
     def test_server_ignores_inherited_store_paths(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            server = object.__new__(tool.Server)
+            server = object.__new__(self.tool.Server)
             server.work = Path(directory)
             with (
                 mock.patch.dict(
@@ -49,8 +61,8 @@ class MigrationRehearsalToolTests(unittest.TestCase):
                         "SYNAPSE_MTXDB_PATH": "/wrong",
                     },
                 ),
-                mock.patch.object(tool.subprocess, "Popen") as popen,
-                mock.patch.object(tool, "request", return_value={}),
+                mock.patch.object(self.tool.subprocess, "Popen") as popen,
+                mock.patch.object(self.tool, "request", return_value={}),
             ):
                 popen.return_value.poll.return_value = None
                 server.start()

@@ -10,6 +10,7 @@ import random
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest import skipUnless
 
 from synapse._scripts.event_states import (
     BLOCK,
@@ -125,6 +126,7 @@ class LoadTestCase(unittest.HomeserverTestCase):
             load_rooms(rows), ([], {"unknown": 2, "org.example.unknown": 1})
         )
 
+    @skipUnless(SCRIPT.exists(), "scripts-dev/gg is absent")
     def test_report_escapes_text_from_events(self) -> None:
         spec = importlib.util.spec_from_file_location("dry_run_state_repair", SCRIPT)
         assert spec is not None and spec.loader is not None
