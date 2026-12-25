@@ -897,17 +897,10 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
         if not REBUILD_SCRIPT.exists():
             self.skipTest("scripts-dev/mtxdb/mtxdb_edges_rebuild.py is absent")
         module = _load_rebuild_module()
-        db_pool = self.hs.get_datastores().main.db_pool
-
-        def marker() -> bool:
-            return self.get_success(
-                db_pool.runInteraction("marker", module._is_marked_complete_txn)
-            )
-
-        def set_marker(completed: bool) -> None:
-            self.get_success(
-                db_pool.runInteraction("set", module._set_marker_txn, completed)
-            )
+        marker = module._is_marked_complete
+        set_marker = module._set_marker
+        # Other tests in this process share the store.
+        self.addCleanup(set_marker, marker())
 
         self.helper.send(self.room_id, "first", tok=self.tok)
         set_marker(was_complete)

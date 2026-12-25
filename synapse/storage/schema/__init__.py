@@ -221,8 +221,6 @@ Changes in SCHEMA_VERSION = 97
       the last direct listing.
     - Add `embedded_purge_cleanup`, the queue of purged events and redactions
       still to be deleted from mtxdb.
-    - Add the `event_edges_csr_backfill` marker, recording that
-      `mtxdb_edges_rebuild.py` has completed for an upgraded database.
 """
 
 

@@ -15,12 +15,3 @@ ALTER TABLE server_signature_key_candidates
 UPDATE server_signature_key_candidates
 SET direct_active_until_ms = active_until_ms
 WHERE direct_ts_ms IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS event_edges_csr_backfill (
-    lock TEXT PRIMARY KEY,
-    completed INTEGER NOT NULL DEFAULT 0
-);
-
-INSERT INTO event_edges_csr_backfill (lock, completed)
-VALUES ('X', 0)
-ON CONFLICT (lock) DO NOTHING;

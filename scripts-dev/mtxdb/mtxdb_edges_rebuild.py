@@ -56,7 +56,12 @@ from synapse.storage.databases.main.embedded_event_edges import (
     put_event_edges_batch,
 )
 from synapse.storage.databases.main.embedded_event_json import get_event_json_batch
+from synapse.storage.databases.main.embedded_event_status import (
+    FORMAT_MARKER_KEY,
+    FORMAT_MARKER_VALUE,
+)
 from synapse.storage.engines import PostgresEngine
+from synapse.synapse_rust import mtxdb_engine
 from synapse.types import ISynapseReactor
 
 reactor = cast(ISynapseReactor, reactor_)
@@ -305,19 +310,17 @@ def _mismatches(
     return result
 
 
-def _is_marked_complete_txn(txn: LoggingTransaction) -> bool:
-    txn.execute("SELECT completed FROM event_edges_csr_backfill WHERE lock = 'X'")
-    row = txn.fetchone()
-    return row is not None and bool(row[0])
+def _is_marked_complete() -> bool:
+    return mtxdb_engine.format_marker_get() == FORMAT_MARKER_VALUE
 
 
-def _set_marker_txn(txn: LoggingTransaction, completed: bool) -> None:
-    """Record whether Synapse may start on the current edges."""
-    txn.execute(
-        "INSERT INTO event_edges_csr_backfill (lock, completed) VALUES (?, ?) "
-        "ON CONFLICT (lock) DO UPDATE SET completed = excluded.completed",
-        ("X", int(completed)),
-    )
+def _set_marker(completed: bool) -> None:
+    """Record, durably, whether Synapse may start on this store."""
+    if completed:
+        mtxdb_engine.format_marker_put()
+    else:
+        mtxdb_engine.batch_delete([FORMAT_MARKER_KEY])
+        mtxdb_engine.sync()
 
 
 async def rebuild(
@@ -411,16 +414,13 @@ async def rebuild(
     if dry_run:
         return stats
 
-    # Synapse must not start if we are interrupted after resetting a room. This is
-    # committed before the first reset, and only undone once every room is verified.
+    # Synapse must not start if we are interrupted after resetting a room. The store
+    # loses its marker before the first reset, and only gets it back once every room
+    # is verified.
     was_complete = False
     if rooms_to_rebuild:
-        was_complete = await store.db_pool.runInteraction(
-            "mtxdb_edges_rebuild_was_complete", _is_marked_complete_txn
-        )
-        await store.db_pool.runInteraction(
-            "mtxdb_edges_rebuild_clear_complete", _set_marker_txn, False
-        )
+        was_complete = _is_marked_complete()
+        _set_marker(False)
 
     for room_id in rooms_to_rebuild:
         # A room is rebuilt as a unit because CSR rows are add-only. Source
@@ -499,12 +499,10 @@ async def rebuild(
         and stats["events_without_body"] == 0
         and stats["rooms_not_rebuilt"] == 0
     )
-    # Repairing some of the rooms can't complete the backfill, but nor does it undo
-    # an earlier complete one.
+    # Repairing some of the rooms can't complete the store, but nor does it make a
+    # complete one incomplete.
     if checked_everything or was_complete:
-        await store.db_pool.runInteraction(
-            "mtxdb_edges_rebuild_mark_complete", _set_marker_txn, True
-        )
+        _set_marker(True)
 
     return stats
 

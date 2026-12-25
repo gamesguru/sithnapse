@@ -702,10 +702,6 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
         AuthChainBackendMismatchError,
         check_backend as check_auth_chain_backend,
     )
-    from synapse.storage.databases.main.embedded_event_edges import (
-        EventEdgesBackfillIncompleteError,
-        check_backfill as check_event_edges_backfill,
-    )
     from synapse.storage.databases.main.embedded_event_status import (
         EventFormatMigrationRequiredError,
         check_backfill as check_event_status_backfill,
@@ -719,11 +715,6 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
     try:
         await check_event_status_backfill(hs)
     except EventFormatMigrationRequiredError as e:
-        quit_with_error(str(e))
-
-    try:
-        await check_event_edges_backfill(hs)
-    except EventEdgesBackfillIncompleteError as e:
         quit_with_error(str(e))
 
     # Purge mirror deletes are recorded in SQL before commit. Finish any work
