@@ -2077,7 +2077,7 @@ fn old_format_hint(root: &std::path::Path) -> &'static str {
     let has_runs = DatabaseLayout::open_read_only(root.to_path_buf())
         .and_then(|layout| homeserver_runs_on_disk(&layout.pool_path(ShardType::State)));
     if matches!(has_runs, Ok(None)) {
-        " (this store may be in an old format: convert it with `mtxdb migrate-format`)"
+        " (this store may be in an old format: convert it with `mtxdb migrate-synapse`)"
     } else {
         ""
     }
@@ -2530,7 +2530,7 @@ fn kv_node_id(key: &[u8]) -> [u8; 16] {
 /// The store-level format marker, stored last by the offline BLAKE3
 /// migration in the State-pool flat-KV collection.
 const FORMAT_MARKER_KEY: &[u8] = b"mtxdb:format";
-const FORMAT_MARKER_VALUE: &[u8] = b"blake3-event-record-v1";
+const FORMAT_MARKER_VALUE: &[u8] = b"blake3-event-record-v2";
 
 /// Read the embedded store's format marker, or `None` when absent.
 #[pyfunction]

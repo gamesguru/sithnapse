@@ -4,7 +4,7 @@ and compare what it serves with the SQL.
 
     .venv/bin/python scripts-dev/gg/test_migrated_store.py STORE DUMP --server-name NAME
 
-STORE is the directory `mtxdb migrate-format --to` wrote and DUMP the plain-text
+STORE is the directory `mtxdb migrate-synapse --to` wrote and DUMP the plain-text
 `pg_dump` of the same moment. Neither is changed: the store is copied, and the dump
 is loaded into a private Postgres that only listens on a socket in the work directory.
 

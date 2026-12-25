@@ -37,7 +37,7 @@ _BACKFILL_LOCK = "X"
 
 
 FORMAT_MARKER_KEY = b"mtxdb:format"
-FORMAT_MARKER_VALUE = b"blake3-event-record-v1"
+FORMAT_MARKER_VALUE = b"blake3-event-record-v2"
 
 
 class EventFormatMigrationRequiredError(Exception):
@@ -189,7 +189,7 @@ async def check_backfill(hs: "HomeServer") -> None:
 
     A fresh database with no events initializes the marker itself. An existing
     non-empty store without the marker (or with a different marker) must be
-    converted with the offline mtxdb `migrate-format` command first. The marker
+    converted with the offline mtxdb `migrate-synapse` command first. The marker
     covers the whole store, event edges included: `mtxdb_edges_rebuild.py` takes
     it away while a room has none. The old
     SQL 97/10 status-locator backfill marker no longer gates startup.
@@ -206,7 +206,7 @@ async def check_backfill(hs: "HomeServer") -> None:
         raise EventFormatMigrationRequiredError(
             f"embedded mtxdb store has format marker {marker!r}, expected "
             f"{FORMAT_MARKER_VALUE!r}. Stop Synapse and run the offline "
-            "`mtxdb migrate-format` conversion before starting this build."
+            "`mtxdb migrate-synapse` conversion before starting this build."
         )
 
     store = hs.get_datastores().main
@@ -219,7 +219,7 @@ async def check_backfill(hs: "HomeServer") -> None:
         raise EventFormatMigrationRequiredError(
             "The database has events but the embedded mtxdb store has no BLAKE3 "
             "event-record format marker. Stop Synapse and run the offline `mtxdb "
-            "migrate-format` conversion before starting this build. If "
+            "migrate-synapse` conversion before starting this build. If "
             "`mtxdb_edges_rebuild.py` was interrupted on a converted store, run "
             "that again instead."
         )

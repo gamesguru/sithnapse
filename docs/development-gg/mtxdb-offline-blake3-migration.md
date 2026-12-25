@@ -18,11 +18,10 @@ event keys; the restore calls the target adapter, so its actual output depends
 on the target build's FFI rather than the runbook's stale SHA-256 description.
 
 The adapter, the standalone mtxdb conversion, inline status record and
-single-locator layout are implemented. The command requires operator-exported
-`--rejected` and `--outliers` text files for the source status that the old
-mtxdb records do not contain; it never connects to SQL itself. Keep this
-inventory precise; do not re-key families whose current BLAKE3 contract is
-already correct.
+single-locator layout are implemented. The command works out which events are
+outliers and which were rejected from the source store itself; it takes no lists
+and never connects to SQL. Keep this inventory precise; do not re-key families
+whose current BLAKE3 contract is already correct.
 
 ## Scope
 
@@ -67,12 +66,25 @@ skip, or silently accept a partial conversion.
 ## Status and metadata constraint
 
 The existing source record contains JSON `internal_metadata`; the current
-outlier and rejected status used by the November restore is obtained from SQL.
-Therefore an mtxdb-only converter cannot claim to reconstruct those statuses
-from the old store unless the source mtxdb records themselves contain them. The
-first implementation must inventory this for the actual source layout and fail
-closed if the target requires status that is absent. It must not mark an unknown
-event as accepted or turn an outlier into a timeline event.
+outlier and rejected status used by the November restore was obtained from SQL.
+The converter derives both from the source store instead:
+
+- An event with no state group is an outlier.
+- A state event with a state group was accepted if it is the value for its own
+  key in that group, and rejected if it is not.
+- Any other event is judged by the room version's auth rules, against its auth
+  events and then against the state in its group.
+- An event with an oversized field, or one that names a rejected auth event, is
+  rejected.
+
+If an event cannot be classified this way, for example because its state tree or
+auth events are missing, the conversion stops and names it. `--check` reports
+the same events. An unknown event is never marked as accepted, and an outlier is
+never turned into a timeline event.
+
+The store does not show the rejection reason `partial_state_auth_error`, so
+those events are written as `auth_error`. The server only tells the two apart
+while a room is still in a partial-state join.
 
 The target event-record format uses versioned binary metadata with typed status
 fields and opaque application metadata, preserving unknown fields on rewrite. No
@@ -100,10 +112,9 @@ explicitly compatible deployment path.
 ## Implemented command
 
 ```text
-mtxdb migrate-format --check --from <copy of stopped store> --server-name <name>
-mtxdb migrate-format --from <copy of stopped store> --to <fresh dest dir> \
-    --server-name <name> --rejected <exported rejected list> \
-    --outliers <exported outlier list>
+mtxdb migrate-synapse --check --from <copy of stopped store> --server-name <name>
+mtxdb migrate-synapse --from <copy of stopped store> --to <fresh dest dir> \
+    --server-name <name>
 ```
 
 - Reads the source read-only; never modifies it.
@@ -113,9 +124,13 @@ mtxdb migrate-format --from <copy of stopped store> --to <fresh dest dir> \
   redactions, HAMT roots/pointers/refcounts, auth-chain short-id records and the
   room-index sidecar. Legacy `PREV` adjacency is replaced by a CSR graph rebuilt
   from the converted event bodies (rejected events are omitted).
+- Files state under the room prefix the target server uses. For a room whose id
+  is itself a hash (room version 12) that is the first 8 bytes of that hash, as
+  in the source. For older rooms it is the first 8 bytes of BLAKE3 of the room
+  id, where the source used SHA-256. Room ids never change.
 - Writes into a fresh destination, verifies the reopened destination records,
   locators, marker and CSR graph, and only then publishes the destination.
-- Marker: `mtxdb:format = blake3-event-record-v1`, written last in the
+- Marker: `mtxdb:format = blake3-event-record-v2`, written last in the
   State-pool flat-KV collection.
 - `--check` remains the read-only inventory/identity probe.
 

@@ -15,7 +15,7 @@
 """Historical EventDag status-locator rewrite. Stop Synapse first.
 
 Superseded by the inline event-record status format and `mtxdb
-migrate-format`; startup no longer requires this migration's SQL marker.
+migrate-synapse`; startup no longer requires this migration's SQL marker.
 """
 
 import argparse

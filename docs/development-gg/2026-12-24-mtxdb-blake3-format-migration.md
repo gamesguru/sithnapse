@@ -129,11 +129,12 @@ cost of point reads in a sealed segment, not multi-megabyte readahead.
 
 - Synapse adapter: BLAKE3 node keys, binary TLV event records with event-id tag
   `0x11`, inline status in metadata, single room-only State-pool locator, and a
-  `mtxdb:format = blake3-event-record-v1` store marker checked at startup. The
+  `mtxdb:format = blake3-event-record-v2` store marker checked at startup. The
   old SQL 97/10 status-locator marker no longer gates startup.
-- mtxdb CLI: `migrate-format --check` and the full offline
-  `migrate-format --from <dir> --to <fresh dir> --server-name <name> --rejected <file> --outliers <file>`
-  conversion. It reads the source read-only, converts
+- mtxdb CLI: `migrate-synapse --check` and the full offline
+  `migrate-synapse --from <dir> --to <fresh dir> --server-name <name>`
+  conversion. It reads the source read-only, works out which events are outliers
+  and which were rejected (and stops, naming them, if it cannot tell), converts
   events/locators/flat-KV/STAT/room-index, checks and drops AUTH, rebuilds CSR
   adjacency (`prev` and `auth`) from event bodies, writes the marker last, and
   verifies the destination read-back.
@@ -141,16 +142,16 @@ cost of point reads in a sealed segment, not multi-megabyte readahead.
   `dump_desalt-*`/`restore_desalt-*` flow remain historical tooling only; they
   are not the BLAKE3 migration.
 - Item 5 (`event_to_state_group` in sorted runs): built in mtxdb, sithnapse and
-  `migrate-format`, which recounts the refcounts from the mappings. The `mtxdb`
+  `migrate-synapse`, which recounts the refcounts from the mappings. The `mtxdb`
   CLI commands that write to a single pool (`put`, `repack`, `sync`, deletes)
   refuse the State pool for now.
 - Auth closures in event records: built in mtxdb, sithnapse and
-  `migrate-format`, which checks each one against a separate walk of the event
+  `migrate-synapse`, which checks each one against a separate walk of the event
   bodies. Body rewrites keep the closure. Dropping a room's edges removes its
   closures first, because its short ids are then handed out again.
 - An event's room locator outlives the event. Backfill finds the events after a
   gap through the missing event's locator, so a history purge keeps it, and
-  `migrate-format` writes one for every previous event that is named but not
+  `migrate-synapse` writes one for every previous event that is named but not
   stored.
 - Measured through the server's own lookup path (synthetic rooms, warm): at the
   end of a 300-event power-level chain, one closure takes under 0.1 ms stored
@@ -169,7 +170,7 @@ reader. The first such redaction is kept.
 - Saving an event sets it if the redaction is already stored or in the same
   batch. Saving a redaction sets it on the stored event, in the same mtxdb
   transaction. Rewriting a record (censoring, de-outliering) keeps it.
-- `migrate-format` applies the same rules to the stored events. It considers
+- `migrate-synapse` applies the same rules to the stored events. It considers
   every redaction of an event, not only the one the `redaction:` record names,
   and prints how many redactions did not apply and why.
 - Reads still decide from SQL `redactions`. `mtxdb flags --flag redacted` lists
@@ -193,14 +194,14 @@ SQL unless `SYNAPSE_MTXDB_TIMELINE` is set, and the orderings are only in SQL.
 A purge on the live build deletes an event's record, locator and edge record,
 but not its mention in its previous events' child lists, nor its edge locator.
 Deleting a room also leaves the room's auth edges, room index entries and state
-tree nodes. `migrate-format` leaves all of it out and prints how much there was;
-`--check` counts it as "purged events still named by edges" and "state groups of
-deleted rooms". An event that only lost its body still has its edge record and
-locator, and either of them makes both commands fail.
+tree nodes. `migrate-synapse` leaves all of it out and prints how much there
+was; `--check` counts it as "purged events still named by edges" and "state
+groups of deleted rooms". An event that only lost its body still has its edge
+record and locator, and either of them makes both commands fail.
 
 ## Starting the server on a converted store
 
-The server starts on the format marker in the store. `migrate-format` writes it
+The server starts on the format marker in the store. `migrate-synapse` writes it
 after everything else, so it covers the edges too: there is no separate edge
 rebuild to run and no flag for it in SQL. (`auth_chain_backend` is still checked
 in SQL; the live database already has it set to `mtxdb`.)
@@ -233,10 +234,9 @@ Done on 2026-12-24, on copies:
 
 ## Remaining before prod use
 
-- Run the new converter on a matched stopped-state backup, including the
-  operator-exported rejected/outlier lists, then run `test_migrated_store.py` on
-  the result. Federation, `compare-room-state` and auth-check are not covered by
-  it.
+- Run the new converter on a matched stopped-state backup, then run
+  `test_migrated_store.py` on the result. Federation, `compare-room-state` and
+  auth-check are not covered by it.
 - Repair command for events that lost edges before the in-transaction write fix;
   dead SQL `event_edges` cleanup.
 - SQL-resident `events`, redactions, server keys and parts of rejections are

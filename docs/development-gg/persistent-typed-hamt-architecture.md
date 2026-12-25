@@ -3,10 +3,12 @@
 Status: adopted design. Persistent incremental updates are implemented via
 `apply_flat_state_updates` and `_persist_state_hamt_incremental_txn` in
 `rust/src/state_hamt.rs` (see the empirical validation table in
-[Empirical validation](#empirical-validation) below). The typed-root identity
-primitives and flat-to-typed migration remain in progress. This document is the
-reference to build against; PRs implementing pieces of it should link back here
-rather than re-deriving the design.
+[Empirical validation](#empirical-validation) below). The typed root (one
+subtree per event type) was never used by the server, and its code was removed
+on 2026-12-25: state is stored in the flat HAMT only. The parts about typed
+roots below are kept as design history. This document is the reference to build
+against; PRs implementing pieces of it should link back here rather than
+re-deriving the design.
 
 ## Summary
 

@@ -7,7 +7,7 @@
 > event JSON (or written directly before SQL COMMIT without a shared WAL). There
 > is no `edge_index_outbox`, source-version clock, active generation,
 > retired-generation GC, or forward-read SQL fallback. The offline
-> `mtxdb migrate-format` command builds the event adjacency of an existing
+> `mtxdb migrate-synapse` command builds the event adjacency of an existing
 > store, and startup refuses a store it has not converted. The auth-chain and
 > event-status backends are changed separately, with the manual
 > `synapse_auth_edges_migrate` and `synapse_event_status_migrate` commands, and

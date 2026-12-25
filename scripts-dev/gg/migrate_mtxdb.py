@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Historical two-phase runner for the obsolete SHA-256 de-salt migration.
 
-Superseded by `mtxdb migrate-format` (BLAKE3 inline event records, single
+Superseded by `mtxdb migrate-synapse` (BLAKE3 inline event records, single
 State-pool locator, mtxdb-only). Do not use this runner for the current
 format migration.
 

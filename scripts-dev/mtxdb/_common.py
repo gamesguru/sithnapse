@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shared helpers for the historical SHA-256 de-salt rewrite scripts.
 
-Superseded by `mtxdb migrate-format`; do not use these for the BLAKE3
+Superseded by `mtxdb migrate-synapse`; do not use these for the BLAKE3
 event-record migration (the target adapter rejects the older formats).
 """
 
