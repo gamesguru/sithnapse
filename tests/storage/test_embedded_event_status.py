@@ -155,6 +155,22 @@ class EmbeddedEventStatusTestCase(HomeserverTestCase):
         self.assertIn(self.chain[1], get_event_statuses([self.chain[1]]))
         self.assertEqual(self._which_are_prevs([self.chain[0]]), [])
 
+    def test_which_are_prevs_ignores_sql_outlier_with_stale_status(self) -> None:
+        child = self.chain[1]
+        self.get_success(
+            self.store.db_pool.simple_update_one(
+                "events", {"event_id": child}, {"outlier": True}, "mark_sql_outlier"
+            )
+        )
+        self.assertFalse(get_event_statuses([child])[child].outlier)
+        self.assertEqual(self._which_are_prevs([self.chain[0]]), [])
+        self.get_success(
+            self.store.db_pool.simple_update_one(
+                "events", {"event_id": child}, {"outlier": False}, "clear_sql_outlier"
+            )
+        )
+        self.assertEqual(self._which_are_prevs([self.chain[0]]), [self.chain[0]])
+
     def test_rolled_back_rejection_leaves_the_status_alone(self) -> None:
         def reject_then_fail(txn: LoggingTransaction) -> None:
             self.store.mark_event_rejected_txn(txn, self.chain[1], "auth_error")

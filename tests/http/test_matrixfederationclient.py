@@ -611,6 +611,34 @@ class FederationClientTests(HomeserverTestCase):
         else:
             self.assertGreater(timings.retry_interval, interval)
 
+    def test_body_failure_after_another_request_clears_backoff(self) -> None:
+        store = self.hs.get_datastores().main
+        minimum = self.hs.config.federation.destination_min_retry_interval_ms
+        interval = minimum * 4
+        self.get_success(
+            store.set_destination_retry_timings("testserv:8008", 1, 1, interval)
+        )
+        self.reactor.advance(interval / 1000 + 1)
+        d = defer.ensureDeferred(self.cl.get_json("testserv:8008", "foo/bar"))
+        self.pump()
+        client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
+        client.makeConnection(Mock())
+        client.dataReceived(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Content-Length: 2\r\n\r\n"
+        )
+        self.pump()
+        self.get_success(
+            store.set_destination_retry_timings("testserv:8008", None, 0, 0)
+        )
+        client.dataReceived(b"{!")
+        self.pump()
+        self.assertIsInstance(self.failureResultOf(d).value, RequestSendFailed)
+        timings = self.get_success(store.get_destination_retry_timings("testserv:8008"))
+        assert timings is not None
+        self.assertEqual(timings.retry_interval, minimum)
+
     def test_client_requires_trailing_slashes(self) -> None:
         """
         If a connection is made to a client but the client rejects it due to

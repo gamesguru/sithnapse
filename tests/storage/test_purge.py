@@ -397,7 +397,9 @@ class PurgeTests(HomeserverTestCase):
             )
         )
         with patch.object(
-            purge_events_module, "patch_event_statuses", side_effect=RuntimeError("unavailable")
+            purge_events_module,
+            "patch_event_statuses",
+            side_effect=RuntimeError("unavailable"),
         ):
             self.get_failure(self.store._drain_purge_mirror_cleanups(), RuntimeError)
         self.assertFalse(get_event_statuses([retained])[retained].outlier)
@@ -415,8 +417,12 @@ class PurgeTests(HomeserverTestCase):
         mtxdb_engine.set_event_state_groups([(event_id, group)])
         self.get_success(
             self.store.db_pool.runInteraction(
-                "queue_mapping", purge_events_module._enqueue_purge_mirror_cleanup_txn,
-                "mapping-test", [], [event_id], [],
+                "queue_mapping",
+                purge_events_module._enqueue_purge_mirror_cleanup_txn,
+                "mapping-test",
+                [],
+                [event_id],
+                [],
             )
         )
         with patch.object(
