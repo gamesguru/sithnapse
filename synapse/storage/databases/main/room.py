@@ -28,6 +28,7 @@ from typing import (
     AbstractSet,
     Any,
     Collection,
+    Iterable,
     Mapping,
     cast,
 )
@@ -399,6 +400,22 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
                 _BackgroundUpdates.FLAG_EXISTING_QUARANTINED_MEDIA
             )
         return num_flagged
+
+    def process_replication_rows(
+        self, stream_name: str, instance_name: str, token: int, rows: Iterable[Any]
+    ) -> None:
+        if stream_name == UnPartialStatedRoomStream.NAME:
+            rows = list(rows)
+            # The writer also sends these over the caches stream, but that can arrive
+            # after this one. `/sync` would then leave out a room as having partial
+            # state, though its token says that the room has full state. No later
+            # `/sync` would include it.
+            self.get_partial_rooms.invalidate_all()
+            self.has_partial_state_rooms.invalidate_all()
+            for row in rows:
+                self.is_partial_state_room.invalidate((row.room_id,))
+                self._get_partial_state_servers_at_join.invalidate((row.room_id,))
+        return super().process_replication_rows(stream_name, instance_name, token, rows)
 
     def process_replication_position(
         self, stream_name: str, instance_name: str, token: int

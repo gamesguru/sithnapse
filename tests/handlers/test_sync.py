@@ -41,6 +41,10 @@ from synapse.handlers.sync import (
     SyncResult,
     TimelineBatch,
 )
+from synapse.replication.tcp.streams.partial_state import (
+    UnPartialStatedRoomStream,
+    UnPartialStatedRoomStreamRow,
+)
 from synapse.rest import admin
 from synapse.rest.client import knock, login, room
 from synapse.server import HomeServer
@@ -1446,6 +1450,46 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
 
         # We should return without waiting for the presence stream to advance.
         self.get_success(sync_d)
+
+    def test_partial_state_room_finished_before_caches_are_told(self) -> None:
+        """A worker can learn that a room has full state before the caches stream
+        clears its caches. The room must still be in the `/sync` whose token covers
+        that, as it won't be in a later one.
+        """
+        user = self.register_user("alice", "password")
+        tok = self.login("alice", "password")
+        event_sources = self.hs.get_event_sources()
+        since_token = event_sources.get_current_token()
+        room_id = self.helper.create_room_as(user, tok=tok)
+        self.get_success(
+            self.store.store_partial_state_room(
+                room_id, {"hs2"}, since_token.device_list_key.stream, "hs2"
+            )
+        )
+        stream_id = self.get_success(self.store.clear_partial_state_room(room_id))
+        assert stream_id is not None
+
+        # What a worker has cached until it is told otherwise.
+        self.store.get_partial_rooms.prefill((), {room_id})
+        self.store.is_partial_state_room.prefill((room_id,), True)
+        self.assertTrue(self.get_success(self.store.is_partial_state_room(room_id)))
+
+        self.get_success(
+            self.hs.get_replication_data_handler().on_rdata(
+                UnPartialStatedRoomStream.NAME,
+                "master",
+                stream_id,
+                [UnPartialStatedRoomStreamRow(room_id)],
+            )
+        )
+        result = self.get_success(
+            self.sync_handler.generate_sync_result(
+                generate_sync_config(user, use_state_after=self.use_state_after),
+                since_token,
+            )
+        )
+        self.assertEqual(result.next_batch.un_partial_stated_rooms_key, stream_id)
+        self.assertEqual([r.room_id for r in result.joined], [room_id])
 
     def test_partial_state_room_finished_after_token_is_not_replayed(
         self,
