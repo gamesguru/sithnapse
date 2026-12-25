@@ -195,6 +195,10 @@ class KeyLookupError(ValueError):
     pass
 
 
+class WrongSignatureError(SynapseError):
+    """The signature does not match the server's key, rather than us having no key."""
+
+
 class KeyRefreshLimiter:
     """Bounds the direct key fetches prompted by signatures which don't verify.
 
@@ -813,7 +817,7 @@ class Keyring:
                 encode_verify_key_base64(verify_key),
                 str(e),
             )
-            raise SynapseError(
+            raise WrongSignatureError(
                 401,
                 "Invalid signature for server %s with key %s:%s: %s"
                 % (

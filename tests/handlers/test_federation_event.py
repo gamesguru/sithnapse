@@ -36,6 +36,7 @@ from synapse.api.errors import (
     StoreError,
 )
 from synapse.api.room_versions import RoomVersion, RoomVersions
+from synapse.crypto.keyring import StoreKeyFetcher
 from synapse.event_auth import (
     check_state_dependent_auth_rules,
     check_state_independent_auth_rules,
@@ -43,6 +44,7 @@ from synapse.event_auth import (
 from synapse.events import EventBase
 from synapse.events.py_protocol import MSC4242Event, supports_msc4242_state_dag
 from synapse.events.snapshot import EventContext
+from synapse.federation.federation_client import PDU_RETRY_TIME_MS
 from synapse.federation.transport.client import StateRequestResponse
 from synapse.handlers.federation_event import (
     BACKFILL_BATCH_MAX_EVENTS,
@@ -2292,6 +2294,104 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         assert stored is not None
         self.assertTrue(stored.internal_metadata.is_outlier())
         self.assertIsNone(stored.rejected_reason)
+
+    @parameterized.expand(
+        [
+            # What is wrong with it, its type, and whether we may leave it out.
+            ("harmless", "wrong", "org.example.test", True),
+            ("harmless_in_whole_state", "wrong", "org.example.test", True, True),
+            ("ban_in_whole_state", "wrong", "m.room.member", False, True),
+            ("ban", "wrong", "m.room.member", False),
+            ("power_levels", "wrong", "m.room.power_levels", False),
+            ("visibility", "wrong", "m.room.history_visibility", False),
+            ("key_we_do_not_have", "unknown key", "org.example.test", False),
+            ("unsigned", "unsigned", "org.example.test", False),
+            ("another_room", "another room", "org.example.test", False),
+        ]
+    )
+    def test_state_event_with_bad_signature(
+        self,
+        _name: str,
+        problem: str,
+        event_type: str,
+        usable: bool,
+        in_whole_state: bool = False,
+    ) -> None:
+        """It must not hide all of the history, unless it could matter to who may do
+        or see what, or we can't tell that it is bad.
+        """
+        room_version = self.get_success(self.store.get_room_version(self.room_id))
+        event_dict = self.add_hashes_and_signatures_from_other_server(
+            {
+                "type": event_type,
+                "state_key": "@someone:else" if event_type == "m.room.member" else "",
+                "room_id": self.room_id if problem != "another room" else "!other:test",
+                "sender": self.sender,
+                "prev_events": ["$x"],
+                "auth_events": [],
+                "origin_server_ts": 1,
+                "depth": 3,
+                "content": {"membership": "ban"},
+            },
+            room_version,
+        )
+        signatures = event_dict["signatures"]
+        (key_id,) = signatures[self.OTHER_SERVER_NAME]
+        bad = {key_id: "A" * 86}
+        if problem == "unknown key":
+            bad = {"ed25519:lost": "A" * 86}
+        elif problem == "unsigned":
+            bad = {}
+        event_dict["signatures"] = {self.OTHER_SERVER_NAME: bad}
+        bad_event = make_test_event(event_dict, room_version)
+
+        async def get_event(
+            destination: str, event_id: str, timeout: int | None = None
+        ) -> JsonDict:
+            if event_id != bad_event.event_id:
+                raise HttpResponseException(404, "Not Found", b"{}")
+            return {"pdus": [bad_event.get_pdu_json()]}
+
+        self.transport.get_event.side_effect = get_event
+        if in_whole_state:
+            self.transport.get_room_state.return_value = StateRequestResponse(
+                auth_events=[], state=[bad_event]
+            )
+        else:
+            self.transport.get_room_state.side_effect = HttpResponseException(
+                404, "Not Found", b"{}"
+            )
+        self.answers[self.OTHER_SERVER_NAME] = [
+            *self._state_ids(),
+            bad_event.event_id,
+        ]
+        # Nobody can give us another key.
+        keyring = self.hs.get_keyring()
+        keyring._key_fetchers = [
+            f for f in keyring._key_fetchers if isinstance(f, StoreKeyFetcher)
+        ]
+        # The clock starts at 0, which looks like we have only just asked.
+        self.reactor.advance(PDU_RETRY_TIME_MS / 1000)
+        event = self._event(["$gap"])
+        child = self._event([event.event_id], depth=6)
+        self._pull(event, child)
+        for e in (event, child):
+            self.assertEqual(self._in_timeline(e), usable)
+        if usable:
+            state = self.get_success(
+                self.hs.get_storage_controllers().state.get_state_ids_for_event(
+                    event.event_id
+                )
+            )
+            self.assertEqual(state, dict(self.state))
+        fetches = [
+            call
+            for call in self.transport.get_event.call_args_list
+            if bad_event.event_id in (*call.args, *call.kwargs.values())
+            and self.OTHER_SERVER_NAME in (*call.args, *call.kwargs.values())
+        ]
+        if not in_whole_state:
+            self.assertEqual(len(fetches), 1)
 
     def test_known_parent_is_not_enough(self) -> None:
         """The missing one could have changed the state."""

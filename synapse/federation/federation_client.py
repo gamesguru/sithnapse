@@ -161,6 +161,18 @@ class FederationClient(FederationBase):
             reset_expiry_on_get=False,
         )
 
+        # State events we were sent with a wrong signature: event ID -> (room ID, type).
+        # Only for room versions where the ID is a hash, which proves both of these.
+        self._wrongly_signed_state: ExpiringCache[str, tuple[str, str]] = ExpiringCache(
+            cache_name="wrongly_signed_state",
+            server_name=self.server_name,
+            hs=self.hs,
+            clock=self._clock,
+            max_len=10000,
+            expiry_ms=60 * 60 * 1000,
+            reset_expiry_on_get=False,
+        )
+
         # A cache for fetching the room hierarchy over federation.
         #
         # Some stale data over federation is OK, but must be refreshed
@@ -475,6 +487,38 @@ class FederationClient(FederationBase):
         return await self.transport_layer.ask_policy_server_to_sign_event(
             destination, pdu, timeout=timeout
         )
+
+    async def _check_sigs_and_hash(
+        self,
+        room_version: RoomVersion,
+        pdu: EventBase,
+        record_failure_callback: Callable[[EventBase, str], Awaitable[None]]
+        | None = None,
+    ) -> EventBase:
+        try:
+            return await super()._check_sigs_and_hash(
+                room_version, pdu, record_failure_callback
+            )
+        except InvalidEventSignatureError as e:
+            if (
+                e.wrong_signature
+                and pdu.is_state()
+                and room_version.event_format != EventFormatVersions.ROOM_V1_V2
+            ):
+                self._wrongly_signed_state[pdu.event_id] = (pdu.room_id, pdu.type)
+            raise
+
+    def get_type_of_wrongly_signed_state(
+        self, room_id: str, event_id: str
+    ) -> str | None:
+        """The type of a state event which we were recently sent with a wrong signature.
+
+        None if we were not, or if it is not from this room.
+        """
+        event_room_id, event_type = self._wrongly_signed_state.get(
+            event_id, (None, None)
+        )
+        return event_type if event_room_id == room_id else None
 
     @trace
     @tag_args

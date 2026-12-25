@@ -26,7 +26,7 @@ from synapse.api.constants import MAX_DEPTH, EventContentFields, EventTypes, Mem
 from synapse.api.errors import Codes, SynapseError
 from synapse.api.room_versions import EventFormatVersions, RoomVersion
 from synapse.crypto.event_signing import check_event_content_hash
-from synapse.crypto.keyring import Keyring
+from synapse.crypto.keyring import Keyring, WrongSignatureError
 from synapse.events import EventBase, make_event_from_dict
 from synapse.events.utils import prune_event, validate_canonicaljson
 from synapse.federation.units import filter_pdus_for_valid_depth
@@ -47,11 +47,15 @@ class InvalidEventSignatureError(RuntimeError):
 
     The stringification of this exception is just the error message without reference
     to the event id. The event id is available as a property.
+
+    `wrong_signature` is True if the sender's signature does not match its key, and
+    False if we could not check, as when we do not have the key.
     """
 
-    def __init__(self, message: str, event_id: str):
+    def __init__(self, message: str, event_id: str, wrong_signature: bool = False):
         super().__init__(message)
         self.event_id = event_id
+        self.wrong_signature = wrong_signature
 
 
 class FederationBase:
@@ -273,6 +277,7 @@ async def _check_sigs_on_pdu(
             raise InvalidEventSignatureError(
                 f"unable to verify signature for sender domain {sender_domain}: {e}",
                 pdu.event_id,
+                wrong_signature=isinstance(e, WrongSignatureError),
             ) from None
 
     # now let's look for events where the sender's domain is different to the

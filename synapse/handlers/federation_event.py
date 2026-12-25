@@ -151,6 +151,26 @@ STATE_FALLBACK_TIMEOUT_MS = 10 * 1000
 STATE_FALLBACK_MAX_DURATION_MS = 30 * 1000
 
 
+# State which decides who may do or see what, or how the room must be handled. We never
+# treat the state of a room as known if one of these is missing from it.
+STATE_WHICH_CONTROLS_ROOM = frozenset(
+    {
+        EventTypes.Create,
+        EventTypes.Member,
+        EventTypes.PowerLevels,
+        EventTypes.JoinRules,
+        EventTypes.ThirdPartyInvite,
+        EventTypes.RoomHistoryVisibility,
+        EventTypes.GuestAccess,
+        EventTypes.ServerACL,
+        EventTypes.RoomEncryption,
+        EventTypes.Tombstone,
+        EventTypes.Retention,
+        EventTypes.RoomPolicy,
+    }
+)
+
+
 class NoStateBeforeEventError(FederationError):
     """Raised when no server could give us any state before an event.
 
@@ -2345,6 +2365,7 @@ class FederationEventHandler:
                                 require_complete_state=(
                                     require_complete or ask_other_servers
                                 ),
+                                allow_wrongly_signed=ask_other_servers,
                             )
                         )
                         if ask_other_servers:
@@ -2409,6 +2430,7 @@ class FederationEventHandler:
                             room_id,
                             event_id,
                             require_complete_state=True,
+                            allow_wrongly_signed=True,
                             before_event=True,
                         )
                     )
@@ -2587,6 +2609,7 @@ class FederationEventHandler:
                         room_id,
                         prev,
                         require_complete_state=True,
+                        allow_wrongly_signed=True,
                         timeout=STATE_FALLBACK_TIMEOUT_MS,
                         deadline=deadline,
                     )
@@ -2718,6 +2741,7 @@ class FederationEventHandler:
         timeout: int | None = None,
         deadline: int | None = None,
         before_event: bool = False,
+        allow_wrongly_signed: bool = False,
     ) -> StateMap[str]:
         """Requests all of the room state at a given event from a remote homeserver.
 
@@ -2734,6 +2758,11 @@ class FederationEventHandler:
                 shortens `timeout` for the last of them.
             before_event: Return the state *before* the event instead, and do not
                 fetch the event itself.
+            allow_wrongly_signed: Do not count the state as incomplete because of
+                events which the remote sent us with a wrong signature, if they are
+                not in `STATE_WHICH_CONTROLS_ROOM`. They are left out. Otherwise one
+                such event would hide all of the history before it. This does not
+                trust the remote any further: it could have not listed the event.
 
         Returns:
             The event ids of the state *after* the given event.
@@ -2953,6 +2982,21 @@ class FederationEventHandler:
         # `event_id` could be missing from `event_metadata` because it's not necessarily
         # a state event. We've already checked that we've fetched it above.
         failed_to_fetch.discard(event_id)
+        if allow_wrongly_signed:
+            for state_event_id in list(failed_to_fetch):
+                event_type = self._federation_client.get_type_of_wrongly_signed_state(
+                    room_id, state_event_id
+                )
+                if event_type and event_type not in STATE_WHICH_CONTROLS_ROOM:
+                    logger.warning(
+                        "Leaving %s (%s) out of the state at %s from %s: its "
+                        "signature is wrong",
+                        state_event_id,
+                        event_type,
+                        event_id,
+                        destination,
+                    )
+                    failed_to_fetch.discard(state_event_id)
         if failed_to_fetch:
             logger.warning(
                 "Failed to fetch missing state events for %s %s",
