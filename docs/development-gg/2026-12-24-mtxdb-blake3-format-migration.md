@@ -179,9 +179,10 @@ reader. The first such redaction is kept.
 - If a purge removes the redaction but keeps the event, the tag is cleared, and
   set again if SQL still has another redaction that applies.
 - Known limits: if a redaction is rejected after it was accepted (a faster join
-  can do that), the tag stays. Reads also keep applying it if it arrived after its
-  event, but not if it arrived before. If several redactions of an event apply,
-  the tag may name another one than a read picks. Reads do not use the tag.
+  can do that), the tag stays. Reads also keep applying it if it arrived after
+  its event, but not if it arrived before. If several redactions of an event
+  apply, the tag may name another one than a read picks. Reads do not use the
+  tag.
 
 An event's place in the timeline is not a status and has no tag. It belongs to
 the ordered timeline index, which the live store does not have: pagination reads
@@ -189,8 +190,8 @@ SQL unless `SYNAPSE_MTXDB_TIMELINE` is set, and the orderings are only in SQL.
 
 ## What purges leave behind (2026-12-24)
 
-A purge on the live build deletes an event's record, locator and edge record, but
-not its mention in its previous events' child lists, nor its edge locator.
+A purge on the live build deletes an event's record, locator and edge record,
+but not its mention in its previous events' child lists, nor its edge locator.
 Deleting a room also leaves the room's auth edges, room index entries and state
 tree nodes. `migrate-format` leaves all of it out and prints how much there was;
 `--check` counts it as "purged events still named by edges" and "state groups of
@@ -220,11 +221,12 @@ and checks that they are still there.
 
 Done on 2026-12-24, on copies:
 
-- A store filled by the live build (`4db1a920f`) with rooms of versions 1, 10, 11
-  and 12, redactions, purged history, a deleted room and a room everyone left.
-- The production snapshot of 2026-12-22 (54,974 events, 18 rooms), which converts
-  in 12 seconds. Its rejected, outlier and redacted events are exactly those in
-  SQL.
+- A store filled by the live build (`4db1a920f`) with rooms of versions 1, 10,
+  11 and 12, redactions, purged history, a deleted room and a room everyone
+  left.
+- The production snapshot of 2026-12-22 (54,974 events, 18 rooms), which
+  converts in 12 seconds. Its rejected, outlier and redacted events are exactly
+  those in SQL.
 - The live build on that snapshot against this build on the converted copy: the
   same 53,464 timeline events in the same order, the same 4,470 current state
   events, and the same state at 974 sampled past events.
