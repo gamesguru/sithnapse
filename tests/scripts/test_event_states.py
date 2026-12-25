@@ -107,9 +107,10 @@ class AncestorsTestCase(unittest.TestCase):
 
     def test_histories_share_memory(self) -> None:
         room = self._room(4 * BLOCK)
-        blocks = {id(block) for bits in room.ancestors.values() for block in bits}
-        # About one new block for each event, not one for each earlier `BLOCK` too.
-        self.assertLess(len(blocks), 1.5 * len(room.stored))
+        for histories in (room.ancestors, room._auth):
+            blocks = {id(block) for bits in histories.values() for block in bits}
+            # About one new block for each event, not one for each earlier `BLOCK` too.
+            self.assertLess(len(blocks), 1.5 * len(room.stored))
 
 
 class LoadTestCase(unittest.HomeserverTestCase):
