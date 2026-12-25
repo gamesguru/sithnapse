@@ -938,25 +938,6 @@ class RoomStreamToken(AbstractMultiWriterStreamToken):
                 return cls(topological=None, stream=int(string[1:]))
             if string[0] == "t":
                 parts = string[1:].split(".")
-                if len(parts) == 2:
-                    topological, stream = map(int, parts)
-                    # Older tokens did not include the event timestamp. Recover
-                    # it from the event which defined the saved position.
-                    row = await store.db_pool.simple_select_one(
-                        table="events",
-                        keyvalues={
-                            "topological_ordering": topological,
-                            "stream_ordering": stream,
-                        },
-                        retcols=("origin_server_ts",),
-                        allow_none=True,
-                        desc="legacy_room_stream_token",
-                    )
-                    if row is None:
-                        raise ValueError("event for historic token is no longer stored")
-                    return cls(
-                        topological=topological, timestamp=row[0] or 0, stream=stream
-                    )
                 if len(parts) != 3:
                     raise ValueError("historic token needs 3 parts")
                 return cls(

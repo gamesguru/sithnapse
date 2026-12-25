@@ -1976,22 +1976,11 @@ impl NodeStore for MtxdbStore {
 // PyO3 Bindings
 // -----------------------------------------------------------------------------
 
-/// Whether the write-ahead journal is enabled for writable opens.
+/// Whether read-only workers read what the writer has committed to the write-ahead
+/// log. The writer always uses the log.
 ///
-/// Off by default. The journal changes which target receives the sync fsync
-/// (the WAL segment instead of the packfile shards); it does not change when a
-/// `put`'s frame reaches the packfile (eager under the default append policy)
-/// or when the index checkpoint/delta is persisted. It stays opt-in because its
-/// read-committed overlay only helps once the writer publishes committed
-/// mutations at the transaction boundary, which is not wired yet; until then
-/// the overlay would only see groups at the same sync that advances the durable
-/// fingerprint.
-///
-/// `SYNAPSE_MTXDB_WAL` set to a truthy value (anything but 0/false/no/off/
-/// empty) opts in, e.g. to exercise the overlay lane. Positive polarity: the
-/// default is "off", so the name matches the variable's own meaning (unlike
-/// `SYNAPSE_MTXDB_NO_SYNC`, whose safe default is "on"). When the default is
-/// flipped on later it should become `SYNAPSE_MTXDB_NO_WAL`.
+/// On unless `SYNAPSE_MTXDB_WAL` is 0, false, no or off. Without it a worker only
+/// sees what has reached the pack files, which can be much later.
 fn wal_enabled() -> bool {
     wal_enabled_from(std::env::var("SYNAPSE_MTXDB_WAL").ok().as_deref())
 }
@@ -2000,11 +1989,8 @@ fn wal_enabled() -> bool {
 /// database has a shared WAL. Without this override, a worker whose WAL mode
 /// differs from the writer fails closed instead of silently serving stale data.
 fn snapshot_workers_enabled() -> bool {
-    wal_enabled_from(
-        std::env::var("SYNAPSE_TEST_MTXDB_SNAPSHOT_WORKERS")
-            .ok()
-            .as_deref(),
-    )
+    std::env::var("SYNAPSE_TEST_MTXDB_SNAPSHOT_WORKERS")
+        .is_ok_and(|value| !value.trim().is_empty() && wal_enabled_from(Some(&value)))
 }
 
 /// Optional read policy for batched event/state reads. Both policies are
@@ -2026,18 +2012,12 @@ fn read_plan_policy_from_env() -> PyResult<Option<ReadPlanPolicy>> {
     Ok(Some(policy))
 }
 
-/// Pure form of [`wal_enabled`] over an already-read value, so the parsing is
-/// unit-testable without mutating the process environment.
-///
-/// Default-off: the journal only moves the sync fsync target, and its reader
-/// overlay has no benefit until the writer publishes at the transaction
-/// boundary. A positive variable keeps the name matching its polarity; when
-/// the default is flipped on later it should become `SYNAPSE_MTXDB_NO_WAL`.
+/// [`wal_enabled`] for a value which was already read. Empty is the same as unset.
 fn wal_enabled_from(wal: Option<&str>) -> bool {
-    wal.is_some_and(|value| {
-        !matches!(
+    !wal.is_some_and(|value| {
+        matches!(
             value.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no" | "off"
+            "0" | "false" | "no" | "off"
         )
     })
 }
@@ -2049,16 +2029,13 @@ mod wal_env_tests {
     use super::wal_enabled_from;
 
     #[test]
-    fn wal_defaults_off_and_only_opts_in_on_a_truthy() {
-        assert!(!wal_enabled_from(None));
-        for falsey in ["", "0", "false", "no", "off", " OFF "] {
-            assert!(
-                !wal_enabled_from(Some(falsey)),
-                "{falsey:?} must not enable WAL"
-            );
+    fn wal_is_on_unless_turned_off() {
+        assert!(wal_enabled_from(None));
+        for off in ["0", "false", "no", "off", " OFF "] {
+            assert!(!wal_enabled_from(Some(off)), "{off:?} must turn it off");
         }
-        for truthy in ["1", "true", "yes", "on", "enabled"] {
-            assert!(wal_enabled_from(Some(truthy)), "{truthy:?} must enable WAL");
+        for on in ["", "1", "true", "yes", "on", "enabled"] {
+            assert!(wal_enabled_from(Some(on)), "{on:?} must leave it on");
         }
     }
 

@@ -1100,13 +1100,13 @@ _sync_mode: SyncMode = SyncMode.ALWAYS
 
 
 def wal_enabled() -> bool:
-    """Whether the mtxdb write-ahead journal is on for this process.
+    """Whether workers read what the main process commits to the write-ahead log.
 
-    Same rule as the Rust side's ``wal_enabled_from``: ``SYNAPSE_MTXDB_WAL``
-    is on unless it is empty, ``0``, ``false``, ``no`` or ``off``.
+    On unless ``SYNAPSE_MTXDB_WAL`` is ``0``, ``false``, ``no`` or ``off``. This is the
+    same rule as ``wal_enabled_from`` in ``mtxdb_syn.rs``.
     """
     value = os.environ.get("SYNAPSE_MTXDB_WAL", "").strip().lower()
-    return value not in ("", "0", "false", "no", "off")
+    return value not in ("0", "false", "no", "off")
 
 
 def configure_sync(*, no_sync: bool, mode: SyncMode | None = None) -> None:

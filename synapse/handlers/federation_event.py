@@ -2627,7 +2627,12 @@ class FederationEventHandler:
             **{SERVER_NAME_LABEL: self.server_name},
         ).inc()
         if len(state_maps) < len(prevs):
-            self._failed_state_fallbacks_in_room[room_id] = failures_in_room + 1
+            if all(
+                (room_id, prev) in self._failed_state_fallbacks
+                for prev in prevs
+                if prev not in state_maps
+            ):
+                self._failed_state_fallbacks_in_room[room_id] = failures_in_room + 1
             logger.warning(
                 "No server has the state before backfilled event %s in %s. "
                 "%s had no usable answer; also tried: %s",

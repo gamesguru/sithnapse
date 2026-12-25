@@ -290,8 +290,7 @@ class DatabaseConfig(Config):
         # startup also lets `config read`/generation work on a config before
         # its embedded store path exists.
 
-        # Whether the embedded engine requires the write-ahead journal
-        # (SYNAPSE_MTXDB_WAL) is a *worker-deployment* question, not a
+        # Whether the write-ahead log may be turned off (SYNAPSE_MTXDB_WAL=0) is a *worker-deployment* question, not a
         # database-section one: WAL only buys a read-only worker's
         # get_many_with_refresh gate a visibility path (get_read_committed's
         # overlay) that closes independently of a deferred checkpoint

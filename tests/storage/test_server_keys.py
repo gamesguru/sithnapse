@@ -61,7 +61,7 @@ class ServerKeyResponseStorageTestCase(HomeserverTestCase):
                         "from_server": source,
                         "ts_added_ms": now,
                         "ts_valid_until_ms": expiry,
-                        "key_json": body,
+                        "key_json": memoryview(body),
                     },
                     desc="insert_legacy_notary_response",
                 )
@@ -78,7 +78,7 @@ class ServerKeyResponseStorageTestCase(HomeserverTestCase):
             result = results[key_id]
             assert result is not None
             self.assertEqual(result.valid_until_ts, now + 300)
-            self.assertEqual(result.key_json, b"legacy-two")
+            self.assertEqual(bytes(result.key_json), b"legacy-two")
 
     def _count_rows(self) -> tuple[int, int, int]:
         def _txn(txn: LoggingTransaction) -> tuple[int, int, int]:

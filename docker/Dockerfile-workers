@@ -51,9 +51,6 @@ FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-${DEBIAN_VERSION} AS deps_base
 # now build the final image, based on the the regular Synapse docker image
 FROM $FROM
 
-    # Workers share the embedded database through its write-ahead log.
-    ENV SYNAPSE_MTXDB_WAL=1
-
     # Copy over dependencies
     COPY --from=deps_base --parents /usr/lib/*-linux-gnu/libicu* /
     COPY --from=deps_base /usr/bin/redis-server /usr/local/bin

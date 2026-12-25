@@ -2489,6 +2489,33 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         # The sender is asked about the parent, then the event.
         self.assertEqual(self.asked, [self.OTHER_SERVER_NAME] * 2 + [self.NOTARY])
 
+    def test_deadline_during_failed_request_does_not_mark_gap_exhausted(self) -> None:
+        async def deadline_failure(*args: object, **kwargs: object) -> Any:
+            self.reactor.advance(STATE_FALLBACK_MAX_DURATION_MS / 1000)
+            raise RequestSendFailed(OSError("timeout"), can_retry=True)
+
+        event = self._event(["$gap"])
+        with (
+            mock.patch.object(
+                self.handler,
+                "_get_state_fallback_servers",
+                new=mock.AsyncMock(return_value=[self.THIRD]),
+            ),
+            mock.patch.object(
+                self.handler,
+                "_get_state_ids_after_missing_prev_event",
+                new=deadline_failure,
+            ),
+        ):
+            self.assertEqual(
+                self.get_success(
+                    self.handler._get_state_from_other_servers("dest", event, ["$gap"])
+                ),
+                {},
+            )
+        self.assertNotIn((self.room_id, "$gap"), self.handler._failed_state_fallbacks)
+        self.assertNotIn(self.room_id, self.handler._failed_state_fallbacks_in_room)
+
     def test_deadline_applies_to_fetching_single_events(self) -> None:
         # Keep the retry logic in `FederationClient.get_pdu` happy.
         self.reactor.advance(60)

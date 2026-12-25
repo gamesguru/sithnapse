@@ -574,31 +574,17 @@ main() {
       ;;
   esac
 
-  # synapse/config/workers.py requires the write-ahead journal whenever the
-  # embedded engine is on *and* the deployment is multi-process (worker_app
-  # set or a non-empty instance_map -- i.e. WORKERS=1 runs, not every
-  # Complement run): with no SQL fallback for the data it owns, a committed
-  # write can be reported absent by a read-only worker until a checkpoint
-  # rewrite refreshes that worker's index, and that rewrite can be deferred.
-  # The WAL's read-committed overlay is the only read path that closes that
-  # window independently of the checkpoint rewrite. This is a visibility
-  # requirement, not a durability one -- neither mode fsyncs a write before
-  # the coalescer's next sync -- so a single-process run never actually needs
-  # it. Default WAL on whenever the engine is on anyway (single-process
-  # included), purely so every embedded-engine Complement run exercises the
-  # same journal path production uses by default. SYNAPSE_TEST_MTXDB_WAL can
-  # still force it off; under WORKERS=1 that now makes the container refuse
-  # to start (exercising the workers.py validation), but a non-worker run
-  # with it forced off is a legitimately supported single-process WAL-off
-  # configuration, not just a way to trigger the rejection. Same
-  # truthy/falsey semantics as above.
-  _default_mtxdb_wal=""
-  if [[ -n "$SYNAPSE_EMBEDDED_DB_ENGINE" ]]; then
-    _default_mtxdb_wal=1
-  fi
-  case "${SYNAPSE_TEST_MTXDB_WAL:-$_default_mtxdb_wal}" in
-    "" | 0 | false | False | no | No | off | Off) ;;
-    *) export PASS_SYNAPSE_MTXDB_WAL=1 ;;
+  # The write-ahead log is on by default. SYNAPSE_TEST_MTXDB_WAL=0 turns it off, which
+  # containers with workers refuse.
+  case "${SYNAPSE_TEST_MTXDB_WAL:-}" in
+    0 | false | False | no | No | off | Off)
+      export PASS_SYNAPSE_MTXDB_WAL=0
+      _mtxdb_wal_label=" (no-wal)"
+      ;;
+    *)
+      export PASS_SYNAPSE_MTXDB_WAL=1
+      _mtxdb_wal_label=" (wal)"
+      ;;
   esac
 
   # THROWAWAY DIAGNOSTIC: force a synchronous EVENT_DAG fsync after every
@@ -649,7 +635,7 @@ main() {
       mtxdb_location+=" (host: ${COMPLEMENT_MTXDB_HOST_DIR%/}/<container-hostname>)"
     fi
   fi
-  echo "Database: ${PASS_SYNAPSE_COMPLEMENT_DATABASE} (workers: ${PASS_SYNAPSE_COMPLEMENT_USE_WORKERS:-false}) | Embedded DB engine: ${PASS_SYNAPSE_EMBEDDED_DB_ENGINE:-<none>}${mtxdb_location}${PASS_SYNAPSE_MTXDB_NO_SYNC:+ (no_sync)}${PASS_SYNAPSE_MTXDB_SYNC:+ (sync=$PASS_SYNAPSE_MTXDB_SYNC)}${PASS_SYNAPSE_MTXDB_WAL:+ (wal)}${PASS_SYNAPSE_MTXDB_STATS:+ (stats)}${PASS_SYNAPSE_MTXDB_READ_PLAN:+ (read-plan=$PASS_SYNAPSE_MTXDB_READ_PLAN)}${PASS_SYNAPSE_MTXDB_FORCE_SYNC_EVENT_JSON:+ (force-sync-event-json)}" >&2
+  echo "Database: ${PASS_SYNAPSE_COMPLEMENT_DATABASE} (workers: ${PASS_SYNAPSE_COMPLEMENT_USE_WORKERS:-false}) | Embedded DB engine: ${PASS_SYNAPSE_EMBEDDED_DB_ENGINE:-<none>}${mtxdb_location}${PASS_SYNAPSE_MTXDB_NO_SYNC:+ (no_sync)}${PASS_SYNAPSE_MTXDB_SYNC:+ (sync=$PASS_SYNAPSE_MTXDB_SYNC)}${_mtxdb_wal_label}${PASS_SYNAPSE_MTXDB_STATS:+ (stats)}${PASS_SYNAPSE_MTXDB_READ_PLAN:+ (read-plan=$PASS_SYNAPSE_MTXDB_READ_PLAN)}${PASS_SYNAPSE_MTXDB_FORCE_SYNC_EVENT_JSON:+ (force-sync-event-json)}" >&2
 
   # Complement's Destroy() force-removes every homeserver container
   # unconditionally, pass or fail -- there is no "keep failed containers"

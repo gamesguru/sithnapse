@@ -265,7 +265,7 @@ class SyncModeTestCase(TestCase):
 
     def test_default_mode_syncs_per_persist(self) -> None:
         """Unset/`always` keeps the per-persist barriers, with or without the WAL."""
-        for wal in ("", "1"):
+        for wal in ("0", "1"):
             self.assertFalse(self._publishes(None, no_sync=False, wal=wal))
             self.assertFalse(self._publishes(SyncMode.ALWAYS, no_sync=False, wal=wal))
 
@@ -273,7 +273,14 @@ class SyncModeTestCase(TestCase):
         for mode in (SyncMode.INTERVAL, SyncMode.OFF):
             self.assertTrue(self._publishes(mode, no_sync=False, wal="1"))
             # No WAL, no journal to defer to: fall back to the barriers.
-            self.assertFalse(self._publishes(mode, no_sync=False, wal=""))
+            self.assertFalse(self._publishes(mode, no_sync=False, wal="0"))
+
+    def test_wal_is_on_when_unset(self) -> None:
+        embedded_common.configure_sync(no_sync=False, mode=SyncMode.INTERVAL)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SYNAPSE_MTXDB_WAL", None)
+            self.assertTrue(embedded_common.wal_enabled())
+            self.assertTrue(embedded_common.publishes_at_commit())
 
     def test_no_sync_means_off(self) -> None:
         """The older boolean switch still disables fsync, and defers like `off`."""

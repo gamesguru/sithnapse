@@ -75,15 +75,6 @@ class PaginationTestCase(HomeserverTestCase):
         config["experimental_features"] = {"msc3874_enabled": True}
         return config
 
-    def test_legacy_historical_token(self) -> None:
-        event_id = self.helper.send(self.room_id, "legacy token", tok=self.tok)[
-            "event_id"
-        ]
-        store = self.hs.get_datastores().main
-        current = self.get_success(store.get_topological_token_for_event(event_id))
-        old = f"t{current.topological}.{current.stream}"
-        self.assertEqual(self.get_success(RoomStreamToken.parse(store, old)), current)
-
     def prepare(
         self, reactor: MemoryReactor, clock: Clock, homeserver: HomeServer
     ) -> None:
