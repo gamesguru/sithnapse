@@ -123,14 +123,14 @@ mtxdb migrate-format --from <copy of stopped store> --to <fresh dest dir> \
 
 The command only converts mtxdb data. SQL schema deltas, SQL-owned tables,
 deployment markers and server startup are separate cutover concerns and must not
-be hidden inside the converter. If the target server requires an SQL marker to
-start, document and run that as a separate operator step; it does not make SQL a
-dependency of the mtxdb conversion.
+be hidden inside the converter. The target server starts on the format marker in
+the converted store. The one SQL marker it still checks is `auth_chain_backend`,
+which the live database already has set to `mtxdb`.
 
-The old `scripts-dev/gg/migrate_mtxdb.py`, `dump_desalt-*`, `restore_desalt-*`,
-and `scripts-dev/gg/rehearse_upgrade.sh` implement or exercise the older
-Synapse/SQL-coupled SHA-256 de-salt path. They are marked historical only and
-must not be presented as a BLAKE3 or mtxdb-only migration.
+The old `scripts-dev/gg/migrate_mtxdb.py`, `dump_desalt-*` and
+`restore_desalt-*` implement the older Synapse/SQL-coupled SHA-256 de-salt path.
+They are marked historical only and must not be presented as a BLAKE3 or
+mtxdb-only migration.
 
 ## Gates before using a converted store
 
