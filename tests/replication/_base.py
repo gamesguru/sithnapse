@@ -399,13 +399,15 @@ class BaseMultiWorkerStreamTestCase(unittest.HomeserverTestCase):
         Config-level `embedded_db` is absent on worker-shaped test configs, so
         the stores were constructed with the edges backend disabled. The CSR
         reader is unconditional, so the writer gate must be opened too or
-        persisted events would have no adjacency to read.
+        persisted events would have no adjacency to read. Saving the auth
+        closures along with the edges also needs the engine's name.
         """
         datastores = hs.get_datastores()
         for store in (datastores.main, datastores.persist_events):
             if store is not None:
                 store._embedded_event_edges_enabled = True
                 store._embedded_event_edges_writable = True
+                store._embedded_db_engine = "mtxdb"
 
     def make_worker_hs(
         self, worker_app: str, extra_config: dict | None = None, **kwargs: Any
