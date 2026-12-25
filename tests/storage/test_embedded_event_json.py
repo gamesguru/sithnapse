@@ -27,7 +27,10 @@ from synapse.storage.databases.main.embedded_event_json import (
     get_event_json_batch,
     put_event_json_batch,
 )
-from synapse.storage.databases.main.embedded_event_status import put_redacted_by
+from synapse.storage.databases.main.embedded_event_status import (
+    clear_redacted_by,
+    put_redacted_by,
+)
 from synapse.synapse_rust import mtxdb_engine
 
 _TEST_ENGINE_TMPDIR = tempfile.mkdtemp(prefix="test-embedded-event-json-")
@@ -192,6 +195,25 @@ class EmbeddedEventJsonRecordTestCase(TestCase):
         )
         mtxdb_engine.event_status_patch([(self.event_id, 1, 1)])
         self.assertEqual(redacted_by(), b"$first")
+
+    def test_only_the_given_redactions_are_cleared(self) -> None:
+        self._store(self.event_id, self._state_body())
+        put_redacted_by(self.room_id, {self.event_id: "$first"})
+
+        def tags() -> dict[int, bytes]:
+            [record] = mtxdb_engine.event_json_body_get([(self.room_id, self.event_id)])
+            assert record is not None
+            return _parse_event_json_record(record)[2]
+
+        before = tags()
+        clear_redacted_by(self.room_id, [self.event_id, "$missing"], ["$other"])
+        self.assertEqual(tags(), before)
+
+        clear_redacted_by(
+            self.room_id, [self.event_id, "$missing"], ["$other", "$first"]
+        )
+        self.assertEqual(before.pop(0x03), b"$first")
+        self.assertEqual(tags(), before)
 
     def test_message_event_does_not_get_a_closure(self) -> None:
         message_id = f"{self.event_id}-message"

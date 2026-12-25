@@ -60,14 +60,97 @@ from __future__ import annotations
 import logging
 import struct
 import time
+from typing import Collection, NamedTuple
 
+from synapse.api.constants import EventTypes
+from synapse.api.room_versions import KNOWN_ROOM_VERSIONS, EventFormatVersions
+from synapse.storage.database import LoggingTransaction, make_in_list_sql_clause
 from synapse.storage.databases.embedded_engine import get_embedded_engine
 from synapse.storage.databases.main.embedded_common import (
     ffi_timing,
     mirror_timing,
 )
+from synapse.types import get_domain_from_id
+from synapse.util.iterutils import batch_iter
 
 logger = logging.getLogger(__name__)
+
+
+class SqlRedactions(NamedTuple):
+    """What SQL says about the redactions of one event."""
+
+    # Any redaction of the event, whether or not it applies.
+    redaction_id: str
+    have_censored: bool
+    # The event's room, if the event is stored.
+    room_id: str | None
+    # The redaction which applies to the event, if one does.
+    redacted_by: str | None
+
+
+def get_sql_redactions_txn(
+    txn: LoggingTransaction, event_ids: Collection[str]
+) -> dict[str, SqlRedactions]:
+    """Look up the redactions of these events. An event with none is left out."""
+    found: dict[str, SqlRedactions] = {}
+    for batch in batch_iter(event_ids, 100):
+        clause, args = make_in_list_sql_clause(
+            txn.database_engine, "redactions.redacts", batch
+        )
+        txn.execute(
+            f"""
+            SELECT redactions.redacts, redactions.event_id, redactions.recheck,
+                redactions.have_censored, redaction_events.room_id,
+                redaction_events.sender, redaction_events.rejection_reason,
+                events.room_id, events.sender, events.type, rooms.room_version
+            FROM redactions
+            INNER JOIN events AS redaction_events
+                ON redaction_events.event_id = redactions.event_id
+            LEFT JOIN events ON events.event_id = redactions.redacts
+            LEFT JOIN rooms ON rooms.room_id = events.room_id
+            WHERE {clause}
+            ORDER BY redactions.received_ts, redactions.event_id
+            """,
+            args,
+        )
+        for (
+            event_id,
+            redaction_id,
+            recheck,
+            have_censored,
+            redaction_room_id,
+            redaction_sender,
+            rejection_reason,
+            room_id,
+            sender,
+            event_type,
+            room_version_id,
+        ) in txn:
+            # The same rules as when the events are persisted: see
+            # `_compute_newly_redacted_events_txn`.
+            room_version = KNOWN_ROOM_VERSIONS.get(room_version_id)
+            applies = (
+                rejection_reason is None
+                and redaction_room_id == room_id
+                and event_type != EventTypes.Create
+                and (
+                    not recheck
+                    or (
+                        room_version is not None
+                        and room_version.event_format == EventFormatVersions.ROOM_V1_V2
+                    )
+                    or get_domain_from_id(redaction_sender)
+                    == get_domain_from_id(sender)
+                )
+            )
+            before = found.get(event_id) or SqlRedactions(
+                redaction_id, False, room_id, None
+            )
+            found[event_id] = before._replace(
+                have_censored=before.have_censored or bool(have_censored),
+                redacted_by=before.redacted_by or (redaction_id if applies else None),
+            )
+    return found
 
 
 def _redaction_key(redacts_event_id: str) -> bytes:

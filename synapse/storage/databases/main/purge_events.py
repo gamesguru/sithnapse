@@ -44,7 +44,9 @@ from synapse.storage.databases.main.embedded_event_edges import (
 )
 from synapse.storage.databases.main.embedded_event_json import delete_event_json_batch
 from synapse.storage.databases.main.embedded_event_status import (
+    clear_redacted_by,
     patch_event_statuses,
+    put_redacted_by,
 )
 from synapse.storage.databases.main.embedded_event_timeline import (
     purge_room_timeline,
@@ -54,7 +56,12 @@ from synapse.storage.databases.main.embedded_event_to_state_group import (
     delete_event_to_state_group_batch,
     get_state_group_for_events_batch,
 )
-from synapse.storage.databases.main.embedded_redactions import delete_redactions_batch
+from synapse.storage.databases.main.embedded_redactions import (
+    SqlRedactions,
+    delete_redactions_batch,
+    get_sql_redactions_txn,
+    put_redaction_batch,
+)
 from synapse.storage.databases.main.state import StateGroupWorkerStore
 from synapse.storage.engines import PostgresEngine
 from synapse.storage.engines._base import IsolationLevel
@@ -87,6 +94,44 @@ def _delete_purge_event_mirrors(
         delete_event_json_batch(engine_name, deleted_event_ids)
 
     retry_on_contention(delete, label="purge_mirrors")
+
+
+def _clear_purged_redactions(
+    redacted_by_room: dict[str, list[str]], purged_event_ids: set[str]
+) -> None:
+    """Forget purged redactions in the records of the events they redacted."""
+    for room_id, event_ids in redacted_by_room.items():
+        clear_redacted_by(room_id, event_ids, purged_event_ids)
+    if redacted_by_room:
+        sync_now(pools=[Pool.EVENT_DAG])
+
+
+def _restore_redaction_mirrors(
+    engine_name: str | None, redactions: dict[str, SqlRedactions]
+) -> None:
+    """Save the redactions which are still in SQL after a purge removed others of
+    the same events."""
+
+    def restore() -> None:
+        put_redaction_batch(
+            engine_name,
+            [
+                (event_id, remaining.redaction_id, remaining.have_censored)
+                for event_id, remaining in redactions.items()
+            ],
+        )
+        redacted_by: dict[str, dict[str, str]] = {}
+        for event_id, remaining in redactions.items():
+            if remaining.room_id is not None and remaining.redacted_by is not None:
+                redacted_by.setdefault(remaining.room_id, {})[event_id] = (
+                    remaining.redacted_by
+                )
+        for room_id, rows in redacted_by.items():
+            put_redacted_by(room_id, rows)
+        if redactions:
+            sync_now(pools=[Pool.STATE, Pool.EVENT_DAG])
+
+    retry_on_contention(restore, label="restore_redaction_mirrors")
 
 
 def _run_purge_cleanups(
@@ -273,6 +318,10 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         """Delete purged events and redactions from mtxdb, as queued in SQL by
         the purge transaction.
 
+        An event may have other redactions than the purged ones. Those are looked
+        up only after the purged ones are gone from mtxdb, so that one which is
+        saved in the meantime is not lost. All of it can be repeated.
+
         Args:
             purge_id: Only drain this purge's row. If None, drain every row; only
                 safe before serving traffic, as an old row may name events that
@@ -281,7 +330,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
 
         def _pending_txn(
             txn: LoggingTransaction,
-        ) -> list[tuple[str, list[str], list[str]]]:
+        ) -> list[tuple[str, list[str], set[str], list[str], dict[str, list[str]]]]:
             sql = (
                 "SELECT purge_id, redacted_event_ids, deleted_event_ids"
                 " FROM embedded_purge_cleanup"
@@ -295,35 +344,57 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 for row_id, redacted, deleted in txn.fetchall()
             ]
 
-            # The purged events may have been fetched again since (for example
-            # by backfill), in which case their mtxdb records are live.
             result = []
-            for row_id, redacted_ids, deleted_ids in pending:
-                for ids, table, column in (
-                    (redacted_ids, "redactions", "redacts"),
-                    (deleted_ids, "events", "event_id"),
-                ):
-                    for batch in batch_iter(list(ids), 100):
-                        clause, args = make_in_list_sql_clause(
-                            txn.database_engine, column, batch
-                        )
-                        txn.execute(
-                            f"SELECT {column} FROM {table} WHERE {clause}", args
-                        )
-                        ids.difference_update(row[0] for row in txn.fetchall())
-                result.append((row_id, list(redacted_ids), list(deleted_ids)))
+            for row_id, redacted_ids, purged_ids in pending:
+                rooms: dict[str, str] = {}
+                for batch in batch_iter(redacted_ids | purged_ids, 100):
+                    clause, args = make_in_list_sql_clause(
+                        txn.database_engine, "event_id", batch
+                    )
+                    txn.execute(
+                        f"SELECT event_id, room_id FROM events WHERE {clause}", args
+                    )
+                    rooms.update(cast(list[tuple[str, str]], txn.fetchall()))
+                redacted_by_room: dict[str, list[str]] = {}
+                for event_id in redacted_ids & rooms.keys():
+                    redacted_by_room.setdefault(rooms[event_id], []).append(event_id)
+                # The purged events may have been fetched again since (for example
+                # by backfill), in which case their mtxdb records are live.
+                deleted_ids = purged_ids - rooms.keys()
+                result.append(
+                    (
+                        row_id,
+                        list(redacted_ids),
+                        purged_ids,
+                        list(deleted_ids),
+                        redacted_by_room,
+                    )
+                )
             return result
 
         pending = await self.db_pool.runInteraction(
             "get_pending_purge_mirror_cleanups", _pending_txn
         )
-        for row_id, redacted_ids, deleted_ids in pending:
+        for row_id, redacted_ids, purged_ids, deleted_ids, by_room in pending:
+            reactor = self.hs.get_reactor()
             await defer_to_thread(
-                self.hs.get_reactor(),
+                reactor, _clear_purged_redactions, by_room, purged_ids
+            )
+            await defer_to_thread(
+                reactor,
                 _delete_purge_event_mirrors,
                 self._embedded_db_engine,
                 redacted_ids,
                 deleted_ids,
+            )
+            remaining = await self.db_pool.runInteraction(
+                "get_remaining_redactions", get_sql_redactions_txn, redacted_ids
+            )
+            await defer_to_thread(
+                reactor,
+                _restore_redaction_mirrors,
+                self._embedded_db_engine,
+                remaining,
             )
             await self.db_pool.simple_delete(
                 table="embedded_purge_cleanup",

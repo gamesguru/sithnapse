@@ -44,11 +44,16 @@ from synapse.storage.databases.main.embedded_event_auth_chains import (
     resolve_event_ids_to_short_ids,
     resolve_short_ids_to_event_ids,
 )
+from synapse.storage.databases.main.embedded_event_json import (
+    _TAG_REDACTED_BY,
+    _parse_event_json_record,
+)
 from synapse.storage.databases.main.embedded_event_status import get_event_statuses
 from synapse.storage.databases.main.embedded_redactions import (
     get_redactions_batch,
     put_redaction_batch,
 )
+from synapse.synapse_rust import mtxdb_engine
 from synapse.types.state import StateFilter
 from synapse.types.storage import _BackgroundUpdates
 from synapse.util.clock import Clock
@@ -221,6 +226,51 @@ class PurgeTests(HomeserverTestCase):
 
         self.assertEqual(redaction_calls, 2)
         self.assertEqual(event_json_calls, 1)
+
+    def test_purged_redaction_is_replaced_by_the_next_one(self) -> None:
+        """A purge keeps state events but may delete their redactions."""
+        engine = self._enable_embedded_engine()
+        room_id = self.helper.create_room_as(self.user_id)
+        topic = self.helper.send_state(room_id, "m.room.topic", {"topic": "t"})[
+            "event_id"
+        ]
+
+        def redact() -> str:
+            channel = self.make_request("POST", f"/rooms/{room_id}/redact/{topic}", {})
+            self.assertEqual(channel.code, 200, channel.json_body)
+            # Redactions of an event are ordered by when they were received.
+            self.reactor.advance(1)
+            return channel.json_body["event_id"]
+
+        def purge_before(event_id: str) -> None:
+            token = self.get_success(
+                self.store.get_topological_token_for_event(event_id)
+            )
+            self.get_success(
+                self._storage_controllers.purge_events.purge_history(
+                    room_id, self.get_success(token.to_string(self.store)), True
+                )
+            )
+
+        def saved() -> tuple[str | None, str | None]:
+            """The redaction in the event's record and the one in the mirror."""
+            [record] = mtxdb_engine.event_json_body_get([(room_id, topic)])
+            assert record is not None
+            tag = _parse_event_json_record(record)[2].get(_TAG_REDACTED_BY)
+            mirror = get_redactions_batch(engine, [topic]).get(topic)
+            return tag.decode() if tag else None, mirror[0] if mirror else None
+
+        first = redact()
+        between = self.helper.send(room_id, body="between")["event_id"]
+        second = redact()
+        last = self.helper.send(room_id, body="last")["event_id"]
+        self.assertEqual(saved(), (first, first))
+
+        purge_before(between)
+        self.assertEqual(saved(), (second, second))
+
+        purge_before(last)
+        self.assertEqual(saved(), (None, None))
 
     def test_embedded_purge_mirrors_are_kept_when_the_purge_rolls_back(self) -> None:
         """The mtxdb mirror deletes wait for the SQL commit.

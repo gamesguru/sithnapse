@@ -20,7 +20,7 @@ locator remains room-only.
 """
 
 import time
-from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
+from typing import TYPE_CHECKING, Any, Collection, Mapping, NamedTuple
 
 from synapse.storage.databases.main.embedded_common import (
     ffi_timing,
@@ -132,6 +132,30 @@ def put_redacted_by(
                 lambda: event_redacted_by_put(room_id, rows), label="event_redacted_by"
             )
         ffi_timing("ffi_event_redacted_by_put", time.monotonic() - _et)
+
+
+def clear_redacted_by(
+    room_id: str, event_ids: Collection[str], removed: Collection[str]
+) -> None:
+    """Forget which redaction redacted these events, where it is one of `removed`.
+
+    Used when redactions are purged. Look for other redactions of the
+    events only after this, and save them with `put_redacted_by`: it then does not
+    matter whether one arrives in between. Missing events are skipped.
+    """
+    if not event_ids or not removed:
+        return
+    with mirror_timing("event_redacted_by_clear"):
+        _et = time.monotonic()
+        from synapse.synapse_rust.mtxdb_engine import event_redacted_by_clear
+
+        rows = list(event_ids)
+        removed = set(removed)
+        retry_on_contention(
+            lambda: event_redacted_by_clear(room_id, rows, removed),
+            label="event_redacted_by_clear",
+        )
+        ffi_timing("ffi_event_redacted_by_clear", time.monotonic() - _et)
 
 
 def _read_backfill_state(txn: Any) -> tuple[bool, str]:

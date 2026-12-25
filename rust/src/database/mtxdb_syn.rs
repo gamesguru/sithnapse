@@ -2876,6 +2876,8 @@ enum RecordChange {
     /// Record the redaction which redacted the event. An event stays redacted
     /// by the first one.
     RedactedBy(String),
+    /// Forget the recorded redaction if it is one of these.
+    ClearRedactedBy(Arc<HashSet<String>>),
     /// Set the auth closure of a state event. Other events do not get one.
     AuthClosure(Vec<u8>),
     DropAuthClosure,
@@ -2941,6 +2943,16 @@ fn change_record(
                 return Ok(None);
             }
             entries.push((EVENT_META_REDACTED_BY, redaction_id.as_bytes().to_vec()));
+        }
+        RecordChange::ClearRedactedBy(removed) => {
+            let old_len = entries.len();
+            entries.retain(|(tag, value)| {
+                *tag != EVENT_META_REDACTED_BY
+                    || !std::str::from_utf8(value).is_ok_and(|id| removed.contains(id))
+            });
+            if entries.len() == old_len {
+                return Ok(None);
+            }
         }
         RecordChange::AuthClosure(closure) => {
             if !is_state_event(body)? || !set(EVENT_META_AUTH_CLOSURE, Some(closure)) {
@@ -3103,6 +3115,26 @@ fn redaction_changes(room_id: &str, rows: Vec<(String, String)>) -> RecordChange
                 event_node_id(&event_id),
                 event_id,
                 RecordChange::RedactedBy(redaction_id),
+            )
+        })
+        .collect();
+    HashMap::from([(event_dag_room_id(room_id), changes)])
+}
+
+/// Forget the redaction of `event_ids` where it is one of `removed`.
+fn redaction_clears(
+    room_id: &str,
+    event_ids: Vec<String>,
+    removed: HashSet<String>,
+) -> RecordChanges {
+    let removed = Arc::new(removed);
+    let changes = event_ids
+        .into_iter()
+        .map(|event_id| {
+            (
+                event_node_id(&event_id),
+                event_id,
+                RecordChange::ClearRedactedBy(Arc::clone(&removed)),
             )
         })
         .collect();
@@ -3655,6 +3687,19 @@ pub fn event_redacted_by_put(
 ) -> PyResult<()> {
     assert_writable()?;
     py.detach(|| apply_record_changes(redaction_changes(&room_id, rows)))
+}
+
+/// Forget which redaction redacted these events of a room, where it is one of
+/// `removed`. Missing events are skipped.
+#[pyfunction]
+pub fn event_redacted_by_clear(
+    py: Python<'_>,
+    room_id: String,
+    event_ids: Vec<String>,
+    removed: HashSet<String>,
+) -> PyResult<()> {
+    assert_writable()?;
+    py.detach(|| apply_record_changes(redaction_clears(&room_id, event_ids, removed)))
 }
 
 /// Replace the body, format version and `internal_metadata` of stored events,
@@ -5434,6 +5479,7 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(event_status_get, m)?)?;
     m.add_function(wrap_pyfunction!(event_status_patch, m)?)?;
     m.add_function(wrap_pyfunction!(event_redacted_by_put, m)?)?;
+    m.add_function(wrap_pyfunction!(event_redacted_by_clear, m)?)?;
     m.add_function(wrap_pyfunction!(event_json_update, m)?)?;
     m.add_function(wrap_pyfunction!(event_closures_put, m)?)?;
     m.add_function(wrap_pyfunction!(event_closures_get, m)?)?;
