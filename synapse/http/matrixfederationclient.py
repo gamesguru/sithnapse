@@ -465,6 +465,11 @@ async def _handle_response_with_backoff(
             clock, reactor, timeout_sec, request, response, start_ms, parser
         )
     except RequestSendFailed:
+        # Another request may have cleared or changed the backoff while this
+        # response body was being read. Use the current retry state.
+        timings = await limiter.store.get_destination_retry_timings(limiter.destination)
+        limiter.failure_ts = timings.failure_ts if timings else None
+        limiter.retry_interval = timings.retry_interval if timings else 0
         with limiter:
             raise
 

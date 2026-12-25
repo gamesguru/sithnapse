@@ -3766,13 +3766,15 @@ pub fn event_closures_get(
 /// invisible to every reader until `commit()`, which publishes them as one
 /// journal group: all of them or none. `abort()` discards them. Only available
 /// with the shared WAL (see `begin_transaction`).
-#[pyclass(frozen, name = "MtxdbTransaction")]
+#[pyclass(name = "MtxdbTransaction")]
 pub struct PyMtxdbTransaction {
     /// `inner` borrows `_database` for `'static`; the `Arc` keeps the
-    /// `Database` alive and at a stable address for the struct's lifetime.
-    /// `inner` is declared first so it is dropped before the `Arc`.
-    inner: DatabaseTransaction<'static>,
-    _database: Arc<Database>,
+    /// `Database` alive while the transaction is open. Both are released
+    /// together as soon as commit/abort succeeds (or on drop), so a finished
+    /// transaction's Python wrapper cannot keep the store's handles alive past
+    /// `close_client` (e.g. in a retained exception traceback in tests).
+    inner: Option<DatabaseTransaction<'static>>,
+    _database: Option<Arc<Database>>,
     /// Whether this transaction has already released its slot in
     /// `ACTIVE_TRANSACTIONS` (on commit/abort or drop).
     finished: AtomicBool,
@@ -3784,9 +3786,25 @@ pub struct PyMtxdbTransaction {
 }
 
 impl PyMtxdbTransaction {
-    fn stage_changes(&self, changes: RecordChanges) -> PyResult<()> {
+    fn inner(&self) -> PyResult<&DatabaseTransaction<'static>> {
+        self.inner.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("mtxdb transaction is already finished")
+        })
+    }
+
+    fn database(&self) -> PyResult<&Database> {
+        self._database.as_deref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("mtxdb transaction is already finished")
+        })
+    }
+
+    fn stage_changes(
+        &self,
+        inner: &DatabaseTransaction<'static>,
+        changes: RecordChanges,
+    ) -> PyResult<()> {
         for (collection, changes) in changes {
-            stage_record_changes(&self.inner, collection, &changes)?;
+            stage_record_changes(inner, collection, &changes)?;
         }
         Ok(())
     }
@@ -3794,12 +3812,15 @@ impl PyMtxdbTransaction {
     /// Take the buffered timeline rows, leaving the buffer empty.
     /// Stage the buffered state group changes. The counts they move are shared
     /// with other writers, so they are read as late as possible.
-    fn stage_state_group_changes(&self) -> Result<(), StorageError> {
+    fn stage_state_group_changes(
+        &self,
+        inner: &DatabaseTransaction<'static>,
+    ) -> Result<(), StorageError> {
         let changes =
             std::mem::take(&mut *self.state_group_changes.lock().map_err(|_| {
                 StorageError::Io(std::io::Error::other("state group buffer poisoned"))
             })?);
-        stage_event_state_groups(&self.inner, &last_state_group_changes(changes)).map(|_| ())
+        stage_event_state_groups(inner, &last_state_group_changes(changes)).map(|_| ())
     }
 
     fn take_timeline_rows(&self) -> Result<Vec<embedded_timeline::TimelineRow>, StorageError> {
@@ -3814,11 +3835,46 @@ impl PyMtxdbTransaction {
             ACTIVE_TRANSACTIONS.fetch_sub(1, Ordering::SeqCst);
         }
     }
+
+    fn release(&mut self) {
+        // `inner` borrows the Database owned by `_database`, so drop the
+        // transaction first.
+        self.inner = None;
+        self._database = None;
+        self.finish();
+    }
+
+    fn commit_inner(&self, py: Python<'_>, retryable: bool) -> PyResult<f64> {
+        let inner = self.inner()?;
+        let database = self.database()?;
+        py.detach(|| {
+            let started = std::time::Instant::now();
+            self.stage_state_group_changes(inner)
+                .map_err(|e| map_transaction_error("stage state groups", e))?;
+            let rows = self
+                .take_timeline_rows()
+                .map_err(|e| map_transaction_error("commit", e))?;
+            embedded_timeline::commit_with_timeline(inner, database, rows, || inner.commit())
+                .map_err(|error| {
+                    if retryable {
+                        match error {
+                            error @ StorageError::StaleRead { .. } => {
+                                pyo3::exceptions::PyBlockingIOError::new_err(error.to_string())
+                            }
+                            other => map_transaction_error("commit", other),
+                        }
+                    } else {
+                        map_transaction_error("commit", error)
+                    }
+                })?;
+            Ok(started.elapsed().as_secs_f64())
+        })
+    }
 }
 
 impl Drop for PyMtxdbTransaction {
     fn drop(&mut self) {
-        self.finish();
+        self.release();
     }
 }
 
@@ -3889,9 +3945,9 @@ impl PyMtxdbTransaction {
         let pool = parse_pool_tag(pool_tag)?;
         let collection_id = parse_collection_id(collection_id)?;
         let node_ids = parse_node_ids(node_ids)?;
+        let inner = self.inner()?;
         py.detach(|| {
-            let (records, version) = self
-                .inner
+            let (records, version) = inner
                 .get_with_collection_version(pool, &collection_id, &node_ids)
                 .map_err(map_versioned_storage_error)?;
             Ok((
@@ -3915,7 +3971,7 @@ impl PyMtxdbTransaction {
     ) -> PyResult<()> {
         let pool = parse_pool_tag(pool_tag)?;
         let collection_id = parse_collection_id(collection_id)?;
-        self.inner
+        self.inner()?
             .expect_collection_version(pool, collection_id, expected)
             .map_err(|error| map_transaction_io_error("stage version expectation", error))
     }
@@ -3936,9 +3992,9 @@ impl PyMtxdbTransaction {
         let pool = parse_pool_tag(pool_tag)?;
         let collection_id = parse_collection_id(collection_id)?;
         let node_ids = parse_node_ids(node_ids)?;
+        let inner = self.inner()?;
         py.detach(|| {
-            let (records, versions) = self
-                .inner
+            let (records, versions) = inner
                 .get_with_record_versions(pool, &collection_id, &node_ids)
                 .map_err(map_versioned_storage_error)?;
             Ok((
@@ -3964,7 +4020,7 @@ impl PyMtxdbTransaction {
         let pool = parse_pool_tag(pool_tag)?;
         let collection_id = parse_collection_id(collection_id)?;
         let node_id = parse_node_ids(vec![node_id])?[0];
-        self.inner
+        self.inner()?
             .expect_record_version(pool, collection_id, node_id, expected)
             .map_err(|error| map_transaction_io_error("stage record version expectation", error))
     }
@@ -3981,8 +4037,9 @@ impl PyMtxdbTransaction {
         let pool = parse_pool_tag(pool_tag)?;
         let collection_id = parse_collection_id(collection_id)?;
         let node_id = parse_node_ids(vec![node_id])?[0];
+        let inner = self.inner()?;
         py.detach(|| {
-            self.inner
+            inner
                 .put(
                     pool,
                     collection_id,
@@ -3996,6 +4053,7 @@ impl PyMtxdbTransaction {
     /// Stage what `event_json_put` would write, without touching the pool.
     fn event_json_put(&self, py: Python<'_>, rows: Vec<(String, String, Vec<u8>)>) -> PyResult<()> {
         validate_event_json_rows(&rows)?;
+        let inner = self.inner()?;
         py.detach(|| {
             let locator_rows: Vec<_> = rows
                 .iter()
@@ -4006,14 +4064,14 @@ impl PyMtxdbTransaction {
             })?;
             for (collection, pairs) in event_json_body_puts(rows) {
                 for (node, data) in pairs {
-                    self.inner
+                    inner
                         .put(ShardType::EventDag, collection, node, &data)
                         .map_err(|e| map_transaction_io_error("stage event record", e))?;
                 }
             }
             for (collection, pairs) in event_locator_puts(locator_rows) {
                 for (node, data) in pairs {
-                    self.inner
+                    inner
                         .put(ShardType::State, collection, node, &data)
                         .map_err(|e| map_transaction_io_error("stage event locator", e))?;
                 }
@@ -4029,10 +4087,11 @@ impl PyMtxdbTransaction {
         rows: Vec<(String, String, Vec<u8>)>,
     ) -> PyResult<()> {
         validate_event_json_rows(&rows)?;
+        let inner = self.inner()?;
         py.detach(|| {
             for (collection, pairs) in event_json_body_puts(rows) {
                 for (node, data) in pairs {
-                    self.inner
+                    inner
                         .put(ShardType::EventDag, collection, node, &data)
                         .map_err(|e| map_transaction_io_error("stage event record", e))?;
                 }
@@ -4044,9 +4103,10 @@ impl PyMtxdbTransaction {
     /// Stage room-only State-pool event locators with the event record
     /// transaction.
     fn event_locator_put(&self, rows: Vec<(String, String)>) -> PyResult<()> {
+        let inner = self.inner()?;
         for (collection, pairs) in event_locator_puts(rows) {
             for (node, data) in pairs {
-                self.inner
+                inner
                     .put(ShardType::State, collection, node, &data)
                     .map_err(|e| map_transaction_io_error("stage event locator", e))?;
             }
@@ -4056,7 +4116,8 @@ impl PyMtxdbTransaction {
 
     /// Stage status-bit patches, preserving everything else in the records.
     fn event_status_patch(&self, py: Python<'_>, rows: Vec<(String, u8, u8)>) -> PyResult<()> {
-        py.detach(|| self.stage_changes(status_changes(rows)?))
+        let inner = self.inner()?;
+        py.detach(|| self.stage_changes(inner, status_changes(rows)?))
     }
 
     /// Stage what the direct `event_redacted_by_put` would write.
@@ -4066,12 +4127,14 @@ impl PyMtxdbTransaction {
         room_id: String,
         rows: Vec<(String, String)>,
     ) -> PyResult<()> {
-        py.detach(|| self.stage_changes(redaction_changes(&room_id, rows)))
+        let inner = self.inner()?;
+        py.detach(|| self.stage_changes(inner, redaction_changes(&room_id, rows)))
     }
 
     /// Stage what the direct `event_json_update` would write.
     fn event_json_update(&self, py: Python<'_>, rows: Vec<EventUpdateRow>) -> PyResult<()> {
-        py.detach(|| self.stage_changes(body_changes(rows)))
+        let inner = self.inner()?;
+        py.detach(|| self.stage_changes(inner, body_changes(rows)))
     }
 
     /// Stage what the direct `event_closures_put` would write.
@@ -4081,7 +4144,8 @@ impl PyMtxdbTransaction {
         room_id: String,
         rows: Vec<(String, Vec<u8>)>,
     ) -> PyResult<()> {
-        py.detach(|| self.stage_changes(closure_changes(&room_id, rows)?))
+        let inner = self.inner()?;
+        py.detach(|| self.stage_changes(inner, closure_changes(&room_id, rows)?))
     }
 
     /// Buffer room timeline rows for non-outlier events:
@@ -4112,54 +4176,34 @@ impl PyMtxdbTransaction {
     ///
     /// Returns the seconds spent inside the engine's `commit()`, excluding the
     /// wait to get the GIL back, so callers can tell the two apart.
-    pub fn commit(&self, py: Python<'_>) -> PyResult<f64> {
-        py.detach(|| {
-            let started = std::time::Instant::now();
-            self.stage_state_group_changes()
-                .map_err(|e| map_transaction_error("stage state groups", e))?;
-            let rows = self
-                .take_timeline_rows()
-                .map_err(|e| map_transaction_error("commit", e))?;
-            embedded_timeline::commit_with_timeline(&self.inner, &self._database, rows, || {
-                self.inner.commit()
-            })
-            .map_err(|e| map_transaction_error("commit", e))?;
-            self.finish();
-            Ok(started.elapsed().as_secs_f64())
-        })
+    pub fn commit(&mut self, py: Python<'_>) -> PyResult<f64> {
+        let result = self.commit_inner(py, false);
+        if result.is_ok() {
+            self.release();
+        }
+        result
     }
 
     /// Commit for event persistence, where a stale expectation means the
     /// surrounding SQL transaction must be retried from the beginning.
-    pub fn commit_retryable(&self, py: Python<'_>) -> PyResult<f64> {
-        py.detach(|| {
-            let started = std::time::Instant::now();
-            self.stage_state_group_changes()
-                .map_err(|e| map_transaction_error("stage state groups", e))?;
-            let rows = self
-                .take_timeline_rows()
-                .map_err(|e| map_transaction_error("commit", e))?;
-            embedded_timeline::commit_with_timeline(&self.inner, &self._database, rows, || {
-                self.inner.commit()
-            })
-            .map_err(|error| match error {
-                error @ StorageError::StaleRead { .. } => {
-                    pyo3::exceptions::PyBlockingIOError::new_err(error.to_string())
-                }
-                other => map_transaction_error("commit", other),
-            })?;
-            self.finish();
-            Ok(started.elapsed().as_secs_f64())
-        })
+    pub fn commit_retryable(&mut self, py: Python<'_>) -> PyResult<f64> {
+        let result = self.commit_inner(py, true);
+        if result.is_ok() {
+            self.release();
+        }
+        result
     }
 
     /// Discard the staged writes. Fails once publication has started.
-    pub fn abort(&self) -> PyResult<()> {
-        self.inner
-            .abort()
-            .map_err(|e| map_transaction_error("abort", e))?;
-        self.finish();
-        Ok(())
+    pub fn abort(&mut self) -> PyResult<()> {
+        let result = match self.inner()?.abort() {
+            Ok(()) => Ok(()),
+            Err(e) => Err(map_transaction_error("abort", e)),
+        };
+        if result.is_ok() {
+            self.release();
+        }
+        result
     }
 }
 
@@ -4219,8 +4263,8 @@ pub fn begin_transaction() -> PyResult<Option<PyMtxdbTransaction>> {
             unsafe { std::mem::transmute(database.begin_transaction()) };
         ACTIVE_TRANSACTIONS.fetch_add(1, Ordering::SeqCst);
         PyMtxdbTransaction {
-            inner,
-            _database: database,
+            inner: Some(inner),
+            _database: Some(database),
             finished: AtomicBool::new(false),
             timeline_rows: Mutex::new(Vec::new()),
             state_group_changes: Mutex::new(Vec::new()),
@@ -5903,14 +5947,14 @@ pub(crate) mod test_store {
         let begin = || begin_transaction().expect("begin").expect("shared WAL");
         let row = |id: &str, group| vec![(id.to_owned(), Some(group))];
 
-        let dropped = begin();
+        let mut dropped = begin();
         dropped.set_event_state_groups(row(a, 171)).expect("buffer");
         dropped.abort().expect("abort");
         assert_eq!(groups(&[a]), [None]);
         assert_eq!(counts(&[171]), [0]);
 
         // Two calls, as when one persist also de-outliers an event.
-        let kept = begin();
+        let mut kept = begin();
         kept.set_event_state_groups(row(a, 171)).expect("buffer");
         kept.set_event_state_groups(row(b, 171)).expect("buffer");
         assert_eq!(groups(&[a, b]), [None, None]);
@@ -5919,13 +5963,15 @@ pub(crate) mod test_store {
         assert_eq!(counts(&[171]), [2]);
 
         // An unchanged mapping must not stop the rest of the transaction.
-        let repeat = begin();
+        let mut repeat = begin();
         repeat.set_event_state_groups(row(a, 171)).expect("buffer");
         let (key, value) = (vec![0xA7; 16], NodeData::from_slice(b"kept"));
         let node = parse_node_ids(vec![key]).expect("node id")[0];
         let collection = [0xA7; 16];
         repeat
             .inner
+            .as_ref()
+            .expect("open transaction")
             .put(ShardType::State, collection, node, &value)
             .expect("stage");
         pyo3::Python::attach(|py| repeat.commit_retryable(py)).expect("commit");

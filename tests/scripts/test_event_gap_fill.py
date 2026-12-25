@@ -4,6 +4,7 @@
 
 import json
 import os
+import sqlite3
 import urllib.parse
 from collections.abc import Callable
 from typing import Any, cast
@@ -20,8 +21,9 @@ from signedjson.types import SigningKey
 from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor, StringTransport
 
-from synapse._scripts import event_gap_fill as gap_fill
+from synapse._scripts import event_gap_fill as gap_fill, event_state_repair
 from synapse._scripts.event_gap_fill import (
+    REQUEST_TIMEOUT_MS,
     Answer,
     Answers,
     Fetcher,
@@ -30,11 +32,22 @@ from synapse._scripts.event_gap_fill import (
     check_answer,
     fetch,
     find_gaps,
+    read_evidence,
 )
-from synapse._scripts.event_state_repair import _load
+from synapse._scripts.event_state_repair import (
+    Fill,
+    RepairRefused,
+    _load,
+    apply_plan,
+    make_plan,
+)
 from synapse._scripts.event_states import Room
 from synapse.api.errors import HttpResponseException
 from synapse.crypto.event_signing import compute_event_signature
+from synapse.crypto.keyring import (
+    MAX_ACTIVE_VERIFY_KEYS_PER_RESPONSE,
+    MAX_OLD_VERIFY_KEYS_PER_RESPONSE,
+)
 from synapse.events import EventBase
 from synapse.events.utils import prune_event
 from synapse.http.matrixfederationclient import MatrixFederationHttpClient
@@ -57,11 +70,13 @@ class FakeServers:
     def __init__(self) -> None:
         self.replies: dict[tuple[str, str], Reply] = {}
         self.requests: list[tuple[str, str]] = []
+        self.timeouts: list[int | None] = []
 
     async def get_json(
         self, destination: str, path: str, *, parser: Any, **kwargs: Any
     ) -> bytes:
         assert kwargs["ignore_backoff"] and not kwargs["backoff_on_failure"]
+        self.timeouts.append(kwargs.get("timeout"))
         target = urllib.parse.unquote(path.rsplit("/", 1)[1])
         self.requests.append((destination, target))
         reply = self.replies.get((destination, target), 404)
@@ -140,9 +155,10 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
                 result.append(part)
             return result, unsupported
 
-        patcher = mock.patch.object(gap_fill, "_load", load)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for module in (gap_fill, event_state_repair):
+            patcher = mock.patch.object(module, "_load", load)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         client = mock.patch.object(
             hs, "get_federation_http_client", return_value=self.servers
         )
@@ -150,7 +166,12 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
         self.addCleanup(client.stop)
 
     def _remote(
-        self, type: str, content: JsonDict, key: str | None = None
+        self,
+        type: str,
+        content: JsonDict,
+        key: str | None = None,
+        *,
+        signing_key: SigningKey | None = None,
     ) -> EventBase:
         self.reactor.advance(1)
         event, unpersisted = self.get_success(
@@ -165,7 +186,10 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
         )
         event.signatures.update(
             compute_event_signature(
-                event.room_version, event.get_pdu_json(), "remote", self.key
+                event.room_version,
+                event.get_pdu_json(),
+                "remote",
+                signing_key or self.key,
             )
         )
         context = self.get_success(unpersisted.persist(event))
@@ -192,16 +216,32 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
     def _reply(*pdus: JsonDict) -> bytes:
         return json.dumps({"origin": "x", "pdus": pdus}).encode()
 
-    def _key_document(self, key: SigningKey) -> JsonDict:
-        document = {
+    def _key_document(
+        self,
+        key: SigningKey,
+        *,
+        old: list[tuple[SigningKey, int]] | None = None,
+        valid_until_ts: int | None = None,
+    ) -> JsonDict:
+        document: JsonDict = {
             "server_name": "remote",
             "verify_keys": {
                 f"{key.alg}:{key.version}": {
                     "key": encode_verify_key_base64(get_verify_key(key))
                 }
             },
-            "old_verify_keys": {},
-            "valid_until_ts": self.clock.time_msec() + 1_000_000,
+            "old_verify_keys": {
+                f"{old_key.alg}:{old_key.version}": {
+                    "key": encode_verify_key_base64(get_verify_key(old_key)),
+                    "expired_ts": expired_ts,
+                }
+                for old_key, expired_ts in old or ()
+            },
+            "valid_until_ts": (
+                valid_until_ts
+                if valid_until_ts is not None
+                else self.clock.time_msec() + 1_000_000
+            ),
         }
         return sign_json(document, "remote", key)
 
@@ -285,6 +325,70 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
         self.servers.requests.clear()
         self.assertEqual(self._fetch(gaps)["found"], 2)
         self.assertEqual(self.servers.requests, [])
+
+    def _evidence(self, gaps: JsonDict) -> Fill:
+        path = self.mktemp()
+        with open(path, "w") as f:
+            json.dump(gaps, f)
+        return read_evidence(self.hs, path, self.path)
+
+    def test_repairs_with_evidence(self) -> None:
+        self._serve("remote", self.first, self.second)
+        self._serve_keys()
+        gaps = self._gaps(["remote"])
+        # Half of the history is not enough.
+        self.assertEqual(self._fetch(gaps, max_events=1)["found"], 1)
+        fill = self._evidence(gaps)
+        self.assertEqual(self.get_success(make_plan(self.hs, fill))["rooms"], {})
+
+        self.assertEqual(self._fetch(gaps)["found"], 2)
+        plan = json.loads(json.dumps(self.get_success(make_plan(self.hs, fill))))
+        self.assertEqual(
+            [change["event_id"] for change in plan["rooms"][self.room_id]], [self.after]
+        )
+        self.assertEqual(plan["evidence"], {self.room_id: sorted(self.hidden)})
+
+        # It can't be applied without the evidence, or with something else.
+        self.get_failure(apply_plan(self.hs, plan), RepairRefused)
+        other = {**plan, "evidence": {self.room_id: [self.first.event_id]}}
+        self.get_failure(apply_plan(self.hs, other, fill), RepairRefused)
+        del other["evidence"]
+        self.get_failure(apply_plan(self.hs, other, fill), RepairRefused)
+        self.assertNotEqual(self._state(self.after), self.right)
+
+        self.get_success(apply_plan(self.hs, plan, fill))
+        self.assertEqual(self._state(self.after), self.right)
+
+    def test_repair_ignores_unverified_answers(self) -> None:
+        """The answers are verified each time, whatever happened to the file."""
+        self._serve("remote", self.first, self.second)
+        self._serve_keys()
+        gaps = self._gaps(["remote"])
+        self._fetch(gaps)
+        fill = self._evidence(gaps)
+        plan = json.loads(json.dumps(self.get_success(make_plan(self.hs, fill))))
+        forged = self._pdu(self.second, generate_signing_key("1"))
+        db = sqlite3.connect(self.path)
+        db.execute(
+            "UPDATE answers SET body = ? WHERE target = ?",
+            (self._reply(forged), self.second.event_id),
+        )
+        db.commit()
+        db.close()
+        self.get_failure(apply_plan(self.hs, plan, fill), RepairRefused)
+        self.assertEqual(self.get_success(make_plan(self.hs, fill))["rooms"], {})
+        self.assertNotEqual(self._state(self.after), self.right)
+
+    def test_no_repair_which_needs_an_event_we_do_not_have(self) -> None:
+        """The state may only have events which are in the store."""
+        self.hidden.add(self.join.event_id)
+        self._serve("remote", self.first, self.second, self.join)
+        self._serve_keys()
+        gaps = self._gaps(["remote"])
+        self._fetch(gaps)
+        self.assertEqual(self._check(gaps)["could be worked out"], 1)
+        plan = self.get_success(make_plan(self.hs, self._evidence(gaps)))
+        self.assertEqual(plan["rooms"], {})
 
     def test_does_not_rely_on_disputed_verdict(self) -> None:
         """An event may be stored as accepted, but not pass the checks now. What
@@ -375,6 +479,143 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
         self.assertEqual(self._fetch(gaps)["found"], 2)
         self.assertEqual(self._check(gaps)["could be worked out"], 1)
 
+    def test_key_history_windows(self) -> None:
+        """A retired key still verifies history, but not events after its expiry."""
+        old = generate_signing_key("0")
+        new = generate_signing_key("1")
+        first = self._remote(
+            "m.room.message",
+            {"body": "old", "msgtype": "m.text"},
+            signing_key=old,
+        )
+        expired = first.origin_server_ts + 500
+        document = self._key_document(new, old=[(old, expired)])
+        keys = SavedKeys(self.hs)
+        self.assertTrue(
+            self.get_success(
+                keys.add(
+                    Answer(
+                        "remote",
+                        "keys",
+                        "remote",
+                        self.clock.time_msec(),
+                        200,
+                        json.dumps(document).encode(),
+                    )
+                )
+            )
+        )
+        self.get_success(
+            keys.verify_event_for_server("remote", first, first.origin_server_ts)
+        )
+
+        # Advance past the old key's expiry.
+        self.reactor.advance(2)
+        second = self._remote(
+            "m.room.message",
+            {"body": "later", "msgtype": "m.text"},
+            signing_key=old,
+        )
+        self.assertGreater(second.origin_server_ts, expired)
+        self.get_failure(
+            keys.verify_event_for_server("remote", second, second.origin_server_ts),
+            ValueError,
+        )
+        # The replacement key remains valid for events after the retirement.
+        current = self._remote(
+            "m.room.message", {"body": "new", "msgtype": "m.text"}, signing_key=new
+        )
+        self.get_success(
+            keys.verify_event_for_server("remote", current, current.origin_server_ts)
+        )
+
+    def test_bad_key_documents_and_limits(self) -> None:
+        keys = SavedKeys(self.hs)
+        now = self.clock.time_msec()
+        good = self._key_document(self.key)
+        other = generate_signing_key("1")
+        wrong_signature = sign_json(
+            {k: v for k, v in good.items() if k != "signatures"}, "remote", other
+        )
+        active_many = {
+            "server_name": "remote",
+            "verify_keys": {
+                f"ed25519:{i}": {
+                    "key": encode_verify_key_base64(get_verify_key(self.key))
+                }
+                for i in range(MAX_ACTIVE_VERIFY_KEYS_PER_RESPONSE + 1)
+            },
+            "old_verify_keys": {},
+            "valid_until_ts": now + 1_000_000,
+        }
+        old_many = {
+            "server_name": "remote",
+            "verify_keys": {
+                "ed25519:1": {"key": encode_verify_key_base64(get_verify_key(self.key))}
+            },
+            "old_verify_keys": {
+                f"ed25519:{i}": {
+                    "key": encode_verify_key_base64(get_verify_key(self.key)),
+                    "expired_ts": now,
+                }
+                for i in range(MAX_OLD_VERIFY_KEYS_PER_RESPONSE + 1)
+            },
+            "valid_until_ts": now + 1_000_000,
+        }
+        cases = [
+            b"{",
+            b'{"server_name":"remote","server_name":"remote"}',
+            json.dumps(wrong_signature).encode(),
+            json.dumps(active_many).encode(),
+            json.dumps(old_many).encode(),
+        ]
+        for body in cases:
+            self.assertFalse(
+                self.get_success(
+                    keys.add(Answer("remote", "keys", "remote", now, 200, body))
+                )
+            )
+        # A key document for a different server is never stored under this target.
+        self.assertFalse(
+            self.get_success(
+                keys.add(
+                    Answer(
+                        "remote",
+                        "keys",
+                        "other",
+                        now,
+                        200,
+                        json.dumps(good).encode(),
+                    )
+                )
+            )
+        )
+        # A notary answer with a malformed server_keys field is refused.
+        self.assertFalse(
+            self.get_success(
+                keys.add(
+                    Answer(
+                        "notary",
+                        "keys",
+                        "remote",
+                        now,
+                        200,
+                        b'{"server_keys": "not a list"}',
+                    )
+                )
+            )
+        )
+
+    def test_request_timeout_is_recorded(self) -> None:
+        self.servers.replies["remote", self.second.event_id] = TimeoutError("slow")
+        gaps = self._gaps(["remote"])
+        result = self._fetch(gaps, max_events=1)
+        self.assertEqual(result["found"], 0)
+        self.assertIn(REQUEST_TIMEOUT_MS, self.servers.timeouts)
+        (answer,) = self._answers().get("event", self.second.event_id)
+        self.assertEqual(answer.status, None)
+        self.assertIn("TimeoutError", answer.error)
+
     def test_answers(self) -> None:
         keys = SavedKeys(self.hs)
         document = json.dumps(self._key_document(self.key)).encode()
@@ -425,6 +666,86 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
             if checked.event is not None:
                 self.assertEqual(checked.event.event_id, self.first.event_id)
                 self.assertNotEqual(checked.event.content.get("body"), "other")
+
+    def test_key_has_to_be_valid_for_the_time_of_the_event(self) -> None:
+        sent = self.first.origin_server_ts
+        body = self._reply(self._pdu(self.first))
+        answer = Answer("any", "event", self.first.event_id, 1, 200, body)
+        current = generate_signing_key("2")
+
+        def replaced(expired: int) -> JsonDict:
+            """The server's keys, after it replaced the one it signed with."""
+            document = self._key_document(current)
+            document.pop("signatures")
+            key = encode_verify_key_base64(get_verify_key(self.key))
+            document["old_verify_keys"] = {
+                "ed25519:1": {"key": key, "expired_ts": expired}
+            }
+            return sign_json(document, "remote", current)
+
+        def valid_until(time: int) -> JsonDict:
+            document = {**self._key_document(self.key), "valid_until_ts": time}
+            document.pop("signatures")
+            return sign_json(document, "remote", self.key)
+
+        not_verified = "right event, signature not verified"
+        for document, expected in (
+            (valid_until(sent - 1), not_verified),
+            (valid_until(sent), "verified"),
+            (replaced(sent - 1), not_verified),
+            (replaced(sent), "verified"),
+        ):
+            keys = SavedKeys(self.hs)
+            raw = json.dumps(document).encode()
+            self.get_success(keys.add(Answer("remote", "keys", "remote", 1, 200, raw)))
+            checked = self.get_success(
+                check_answer(answer, self.room_id, self.first.room_version, keys)
+            )
+            self.assertEqual(checked.result, expected, document)
+
+    def test_malformed_keys(self) -> None:
+        keys = SavedKeys(self.hs)
+        good = self._key_document(self.key)
+        nested = b"[" * 100_000 + b"]" * 100_000
+        bodies: list[Any] = [
+            b"",
+            b"\xff",
+            nested,
+            [],
+            None,
+            {},
+            {**good, "server_name": "other"},
+            {**good, "signatures": {}},
+            {**good, "signatures": None},
+            {**good, "verify_keys": None},
+            {**good, "verify_keys": {"ed25519:1": {"key": 1}}},
+            {**good, "verify_keys": {"ed25519:1": {"key": "AAAA"}}},
+            {**good, "old_verify_keys": []},
+            {**good, "valid_until_ts": "soon"},
+        ]
+        for body in bodies:
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+            for server, wrapped in (
+                ("remote", raw),
+                ("notary", raw),
+                ("notary", b'{"server_keys": [' + raw + b"]}"),
+            ):
+                answer = Answer(server, "keys", "remote", 1, 200, wrapped)
+                self.assertFalse(self.get_success(keys.add(answer)), wrapped[:200])
+
+    def test_gives_up_on_a_server_which_does_not_answer(self) -> None:
+        self.servers.replies["remote", "$x"] = TimeoutError("too slow")
+        self.servers.replies["remote", "$y"] = 502
+        fetcher = Fetcher(self.hs, self._gaps(["remote", "other"]), self._answers())
+        for target in ("$x", "$y", "$x"):
+            self.assertTrue(fetcher._available("remote"))
+            self.get_success(fetcher._ask("remote", "event", target, f"/{target}"))
+        self.assertFalse(fetcher._available("remote"))
+        self.assertTrue(fetcher._available("other"))
+        # These are temporary, so another run asks again.
+        self.assertEqual(
+            [a.status for a in self._answers().get("event")], [None, 502, None]
+        )
 
     def test_keeps_answer_as_received(self) -> None:
         body = b'{ "not":"canonical" ,"pdus":[] }'

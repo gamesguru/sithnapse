@@ -167,16 +167,19 @@ def _enqueue_purge_mirror_cleanup_txn(
     purge_id: str,
     redacted_event_ids: list[str],
     deleted_event_ids: list[str],
+    retained_event_ids: list[str] | None = None,
 ) -> None:
     """Persist cleanup targets in the same transaction that removes SQL rows."""
-    if redacted_event_ids or deleted_event_ids:
+    if redacted_event_ids or deleted_event_ids or retained_event_ids:
         txn.execute(
             "INSERT INTO embedded_purge_cleanup"
-            " (purge_id, redacted_event_ids, deleted_event_ids) VALUES (?, ?, ?)",
+            " (purge_id, redacted_event_ids, deleted_event_ids, retained_event_ids)"
+            " VALUES (?, ?, ?, ?)",
             (
                 purge_id,
                 json.dumps(redacted_event_ids),
                 json.dumps(deleted_event_ids),
+                json.dumps(retained_event_ids or []),
             ),
         )
 
@@ -330,9 +333,11 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
 
         def _pending_txn(
             txn: LoggingTransaction,
-        ) -> list[tuple[str, list[str], set[str], list[str], dict[str, list[str]]]]:
+        ) -> list[
+            tuple[str, list[str], set[str], list[str], dict[str, list[str]], list[str]]
+        ]:
             sql = (
-                "SELECT purge_id, redacted_event_ids, deleted_event_ids"
+                "SELECT purge_id, redacted_event_ids, deleted_event_ids, retained_event_ids"
                 " FROM embedded_purge_cleanup"
             )
             if purge_id is None:
@@ -340,12 +345,17 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             else:
                 txn.execute(sql + " WHERE purge_id = ?", (purge_id,))
             pending = [
-                (row_id, set(json.loads(redacted)), set(json.loads(deleted)))
-                for row_id, redacted, deleted in txn.fetchall()
+                (
+                    row_id,
+                    set(json.loads(redacted)),
+                    set(json.loads(deleted)),
+                    set(json.loads(retained)),
+                )
+                for row_id, redacted, deleted, retained in txn.fetchall()
             ]
 
             result = []
-            for row_id, redacted_ids, purged_ids in pending:
+            for row_id, redacted_ids, purged_ids, retained_ids in pending:
                 rooms: dict[str, str] = {}
                 for batch in batch_iter(redacted_ids | purged_ids, 100):
                     clause, args = make_in_list_sql_clause(
@@ -361,6 +371,15 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 # The purged events may have been fetched again since (for example
                 # by backfill), in which case their mtxdb records are live.
                 deleted_ids = purged_ids - rooms.keys()
+                still_outliers: list[str] = []
+                for batch in batch_iter(retained_ids, 100):
+                    clause, args = make_in_list_sql_clause(
+                        txn.database_engine, "event_id", batch
+                    )
+                    txn.execute(
+                        f"SELECT event_id FROM events WHERE outlier AND {clause}", args
+                    )
+                    still_outliers.extend(row[0] for row in txn.fetchall())
                 result.append(
                     (
                         row_id,
@@ -368,6 +387,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                         purged_ids,
                         list(deleted_ids),
                         redacted_by_room,
+                        still_outliers,
                     )
                 )
             return result
@@ -375,8 +395,20 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         pending = await self.db_pool.runInteraction(
             "get_pending_purge_mirror_cleanups", _pending_txn
         )
-        for row_id, redacted_ids, purged_ids, deleted_ids, by_room in pending:
+        for (
+            row_id,
+            redacted_ids,
+            purged_ids,
+            deleted_ids,
+            by_room,
+            retained_ids,
+        ) in pending:
             reactor = self.hs.get_reactor()
+            if retained_ids:
+                await defer_to_thread(
+                    reactor, patch_event_statuses, retained_ids, outlier=True
+                )
+                await defer_to_thread(reactor, sync_now, [Pool.EVENT_DAG])
             await defer_to_thread(
                 reactor, _clear_purged_redactions, by_room, purged_ids
             )
@@ -387,6 +419,16 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 redacted_ids,
                 deleted_ids,
             )
+            if deleted_ids:
+                # Keep the IDs in the SQL queue until these mappings are gone.
+                # A room-purge retry cannot recover them from deleted SQL rows.
+                await defer_to_thread(
+                    reactor,
+                    delete_event_to_state_group_batch,
+                    self._embedded_db_engine,
+                    deleted_ids,
+                )
+                await defer_to_thread(reactor, sync_now, [Pool.STATE])
             remaining = await self.db_pool.runInteraction(
                 "get_remaining_redactions", get_sql_redactions_txn, redacted_ids
             )
@@ -763,14 +805,14 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         deleted_ids = [
             event_id for event_id, should_delete in event_rows if should_delete
         ]
-        if getattr(self, "_embedded_event_json_enabled", False):
-            _enqueue_purge_mirror_cleanup_txn(
-                txn, purge_id, redacted_event_ids, deleted_ids
-            )
         cleanups: list[tuple[str, Callable[[], None]]] = []
         retained_ids = [
             event_id for event_id, should_delete in event_rows if not should_delete
         ]
+        if getattr(self, "_embedded_event_json_enabled", False):
+            _enqueue_purge_mirror_cleanup_txn(
+                txn, purge_id, redacted_event_ids, deleted_ids, retained_ids
+            )
         if retained_ids and getattr(self, "_embedded_event_json_enabled", False):
 
             def mark_outliers() -> None:

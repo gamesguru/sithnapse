@@ -51,6 +51,10 @@ from synapse.storage.databases.main.embedded_event_edges import (
     record_event_edge_read,
     register_publish_signal_gauge,
 )
+from synapse.storage.databases.main.embedded_event_status import (
+    FORMAT_MARKER_EDGES_REBUILD_UNFINISHED,
+    FORMAT_MARKER_KEY,
+)
 from synapse.synapse_rust import mtxdb_engine
 from synapse.util.clock import Clock
 
@@ -889,36 +893,40 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
         report = self.get_success(rebuild_edges(self.hs, rooms=[self.room_id]))
         self.assertEqual(report["written"], 0)
 
-    @parameterized.expand([("complete", True), ("incomplete", False)])
-    def test_rebuild_is_not_complete_while_a_room_is_reset(
-        self, _name: str, was_complete: bool
-    ) -> None:
-        """Synapse must not start on a store whose rebuild was interrupted."""
+    def _load_rebuild_module_for_test(self) -> Any:
         if not REBUILD_SCRIPT.exists():
             self.skipTest("scripts-dev/mtxdb/mtxdb_edges_rebuild.py is absent")
         module = _load_rebuild_module()
+        # Other tests in this process share the store.
+        self.addCleanup(module._write_marker, mtxdb_engine.format_marker_get())
+        return module
+
+    @parameterized.expand([("converted", True), ("unfinished", False)])
+    def test_rebuild_is_not_complete_while_a_room_is_reset(
+        self, _name: str, with_target_marker: bool
+    ) -> None:
+        """Synapse must not start on a store whose rebuild was interrupted."""
+        module = self._load_rebuild_module_for_test()
         marker = module._is_marked_complete
         set_marker = module._set_marker
-        # Other tests in this process share the store.
-        self.addCleanup(set_marker, marker())
 
         self.helper.send(self.room_id, "first", tok=self.tok)
-        set_marker(was_complete)
+        set_marker(with_target_marker)
         purge_event_edges_room(self.room_id)
 
         # A dry run doesn't touch the marker.
         self.get_success(
             module.rebuild_edges(self.hs, rooms=[self.room_id], dry_run=True)
         )
-        self.assertEqual(marker(), was_complete)
+        self.assertEqual(marker(), with_target_marker)
 
         # Repairing one room leaves the marker as it was...
         self.get_success(module.rebuild_edges(self.hs, rooms=[self.room_id]))
-        self.assertEqual(marker(), was_complete)
+        self.assertEqual(marker(), with_target_marker)
 
         # ...unless we are interrupted, either by the reset or before verifying.
         for step in ("purge_event_edges_room", "sync_now"):
-            set_marker(was_complete)
+            set_marker(with_target_marker)
             purge_event_edges_room(self.room_id)
             with mock.patch.object(
                 module, step, side_effect=RuntimeError("interrupted")
@@ -927,10 +935,38 @@ class EventEdgesStorageIntegrationTestCase(HomeserverTestCase):
                     module.rebuild_edges(self.hs, rooms=[self.room_id]), RuntimeError
                 )
             self.assertFalse(marker(), step)
+            self.assertEqual(
+                mtxdb_engine.format_marker_get(),
+                FORMAT_MARKER_EDGES_REBUILD_UNFINISHED,
+                step,
+            )
 
-        # A full run then completes it.
+        # Both a target store and a store left interrupted by this tool are
+        # restored by a full run once every room verifies.
         self.get_success(module.rebuild_edges(self.hs))
         self.assertTrue(marker())
+
+    def test_rebuild_does_not_certify_an_unmarked_store(self) -> None:
+        """Rebuilding edges cannot mark an unmarked store as converted."""
+        module = self._load_rebuild_module_for_test()
+        mtxdb_engine.batch_delete([FORMAT_MARKER_KEY])
+        mtxdb_engine.sync()
+        self.helper.send(self.room_id, "first", tok=self.tok)
+        purge_event_edges_room(self.room_id)
+
+        self.get_success(module.rebuild_edges(self.hs, rooms=[self.room_id]))
+        self.assertIsNone(mtxdb_engine.format_marker_get())
+        self.get_success(module.rebuild_edges(self.hs))
+        self.assertIsNone(mtxdb_engine.format_marker_get())
+
+    def test_rebuild_refuses_an_unrecognized_marker(self) -> None:
+        module = self._load_rebuild_module_for_test()
+        module._write_marker(b"some-other-format")
+        self.helper.send(self.room_id, "first", tok=self.tok)
+        purge_event_edges_room(self.room_id)
+
+        self.get_failure(module.rebuild_edges(self.hs), RuntimeError)
+        self.assertEqual(mtxdb_engine.format_marker_get(), b"some-other-format")
 
     def test_read_only_worker_reads_edges(self) -> None:
         """A read-only worker can read adjacency without failing assert_writable."""

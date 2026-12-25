@@ -41,6 +41,45 @@ class ServerKeyResponseStorageTestCase(HomeserverTestCase):
     ) -> None:
         self.store = homeserver.get_datastores().main
 
+    def test_legacy_notary_response_with_longest_validity_wins(self) -> None:
+        now = self.clock.time_msec()
+        server = "legacy.example"
+        key_id, _ = self._store_response(
+            server, server, generate_signing_key("legacy-notary"), now + 100, now
+        )
+        for source, expiry, body in (
+            ("old-one", now + 200, b"legacy-one"),
+            ("old-two", now + 300, b"legacy-two"),
+            ("old-three", now + 250, b"legacy-three"),
+        ):
+            self.get_success(
+                self.store.db_pool.simple_insert(
+                    "server_keys_json",
+                    {
+                        "server_name": server,
+                        "key_id": key_id,
+                        "from_server": source,
+                        "ts_added_ms": now,
+                        "ts_valid_until_ms": expiry,
+                        "key_json": body,
+                    },
+                    desc="insert_legacy_notary_response",
+                )
+            )
+        for requested in ([key_id], None):
+            results = self.get_success(
+                self.store.db_pool.runInteraction(
+                    "select_legacy_notary_response",
+                    self.store._select_remote_key_results_txn,
+                    server,
+                    requested,
+                )
+            )
+            result = results[key_id]
+            assert result is not None
+            self.assertEqual(result.valid_until_ts, now + 300)
+            self.assertEqual(result.key_json, b"legacy-two")
+
     def _count_rows(self) -> tuple[int, int, int]:
         def _txn(txn: LoggingTransaction) -> tuple[int, int, int]:
             txn.execute("SELECT COUNT(*) FROM server_key_response_blobs")

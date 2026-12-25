@@ -1843,6 +1843,7 @@ class FederationEventHandler:
                 first,
                 ignore_pull_backoff=True,
                 require_complete_state=False,
+                tolerate_unfetchable_prevs=True,
             )
         except Exception:
             return False
@@ -2095,6 +2096,9 @@ class FederationEventHandler:
                     origin,
                     event,
                     require_complete_state=False,
+                    # As for a pushed event: a state event which was authorised
+                    # without the state of a branch could reset the room's state.
+                    tolerate_unfetchable_prevs=not event.is_state(),
                     ask_other_servers=backfilled,
                 )
                 await self._process_received_pdu(
@@ -2111,6 +2115,9 @@ class FederationEventHandler:
                     origin,
                     event,
                     require_complete_state=False,
+                    # As for a pushed event: a state event which was authorised
+                    # without the state of a branch could reset the room's state.
+                    tolerate_unfetchable_prevs=not event.is_state(),
                     ask_other_servers=backfilled,
                 )
 
@@ -2205,12 +2212,13 @@ class FederationEventHandler:
                 default for a *pushed* event: accepting it against a state the
                 remote withheld could let it pass auth the real state would
                 reject. Pulled events (``/get_missing_events`` and backfill)
-                pass False, matching the historical behaviour of resolving
-                against the state we do have and treating the rest as a gap.
+                pass False: state events which can't be fetched or verified are
+                left out of the state.
             tolerate_unfetchable_prevs: If True, a failed state lookup at a
                 missing prev_event (for example because the prev_event itself
                 is an unavailable forward gap) is tolerated by resolving
-                against the states we do have. This is separate from
+                against the states we do have. Never set this for a state event.
+                This is separate from
                 ``require_complete_state``: a state response that lists state
                 events the remote then withholds still fails when complete
                 state is required.
@@ -2313,7 +2321,7 @@ class FederationEventHandler:
                     # the same answer, so do not ask again.
                     known_missing = self._incomplete_state_lookups.get(lookup_key)
                     if known_missing is not None:
-                        if require_complete and not tolerate_unfetchable_prevs:
+                        if not (tolerate_unfetchable_prevs or ask_other_servers):
                             raise IncompleteStateError(known_missing)
                         logger.info(
                             "Skipping state lookup for missing prev_event %s from "
@@ -2362,9 +2370,9 @@ class FederationEventHandler:
                         # than treated as proof that state is absent.
                         if isinstance(e, HttpResponseException) and e.code == 404:
                             self._incomplete_state_lookups[lookup_key] = str(e)
-                        if require_complete and not tolerate_unfetchable_prevs:
-                            # The caller will authorise against this state, so
-                            # a failed lookup must not degrade to partial state.
+                        if not (tolerate_unfetchable_prevs or ask_other_servers):
+                            # The state at the parents we do know is not enough to
+                            # authorise the event or to say what the state is.
                             raise
                         logger.warning(
                             "_compute_event_context_with_maybe_missing_prevs(event_id=%s): "
@@ -2587,6 +2595,10 @@ class FederationEventHandler:
                     # It is down, so do not ask it about the other prevs.
                     servers.remove(server)
                     failures.append(f"{server}: {e}")
+                    if self._clock.time_msec() >= deadline:
+                        # A deadline-limited request says nothing about whether
+                        # this server has the missing state.
+                        break
                 except _STATE_LOOKUP_ERRORS as e:
                     if isinstance(e, HttpResponseException) and e.code == 404:
                         self._incomplete_state_lookups[lookup_key] = str(e)

@@ -20,8 +20,8 @@ was asked for and valid signatures; there is no way to accept one without. The s
 is never taken from another server.
 
 `check` contacts nobody. It says what was found, and which states could be worked out
-with it. This only reports: neither the events nor the states are saved in the
-homeserver, and `event_state_repair.py` does not read ANSWERS.
+with it. This only reports. To use the verified events as evidence for a repair, give
+both files to `event_state_repair.py`. Nothing here saves them in the homeserver.
 """
 
 import argparse
@@ -41,7 +41,7 @@ from signedjson.sign import SignatureVerifyException, verify_signed_json
 
 from twisted.internet import defer
 
-from synapse._scripts.event_state_repair import _load, write_plan
+from synapse._scripts.event_state_repair import Fill, _load, write_plan
 from synapse._scripts.event_states import ResolverErrors, Room, Stored
 from synapse._scripts.state_repair import RepairHomeserver, reactor
 from synapse.api.errors import HttpResponseException, SynapseError
@@ -421,9 +421,13 @@ async def find_gaps(hs: HomeServer) -> JsonDict:
     }
 
 
-async def _load_gaps(hs: HomeServer, gaps: JsonDict) -> list[Gaps]:
+def _check_version(gaps: JsonDict) -> None:
     if gaps.get("version") != GAPS_VERSION:
         raise ValueError("the list of gaps was written by another version of this tool")
+
+
+async def _load_gaps(hs: HomeServer, gaps: JsonDict) -> list[Gaps]:
+    _check_version(gaps)
     rooms, _ = await _load(hs, list(gaps["rooms"]))
     return [
         Gaps(room, gaps["rooms"][room.room_id]["waiting"])
@@ -617,6 +621,35 @@ async def check(hs: HomeServer, gaps: JsonDict, answers: Answers) -> JsonDict:
             ),
         }
     return summary
+
+
+def read_evidence(hs: HomeServer, gaps_path: str, answers_path: str) -> Fill:
+    """How to add the events in the answers, which are verified again, to rooms."""
+
+    async def fill(rooms: list[Room]) -> list[Room]:
+        with open(gaps_path, encoding="utf-8") as f:
+            gaps = json.load(f)
+        _check_version(gaps)
+        if not os.path.exists(answers_path):
+            raise ValueError(f"{answers_path} does not exist")
+        answers = Answers(answers_path)
+        try:
+            keys = SavedKeys(hs)
+            for answer in answers.get(KEYS):
+                await keys.add(answer)
+            result = []
+            for room in rooms:
+                if room.room_id not in gaps["rooms"] or not _supported(room):
+                    result.append(room)
+                    continue
+                gap = Gaps(room, gaps["rooms"][room.room_id]["waiting"])
+                await _use_answers(gap, answers, keys)
+                result.append(gap.filled())
+            return result
+        finally:
+            answers.close()
+
+    return fill
 
 
 def main() -> None:

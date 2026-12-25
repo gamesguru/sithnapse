@@ -1021,7 +1021,7 @@ class PersistEventsStore:
                     table="events",
                     column="event_id",
                     iterable={child_id for _, child_id in eligible_edges},
-                    keyvalues={},
+                    keyvalues={"outlier": False},
                     retcols=("event_id",),
                     desc="get_events_which_are_prevs_committed_children",
                 )

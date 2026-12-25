@@ -2301,6 +2301,44 @@ class BackfillStateFallbackTests(unittest.FederatingHomeserverTestCase):
         self.assertEqual(self.asked, [self.OTHER_SERVER_NAME, self.THIRD])
         self.assertFalse(self._in_timeline(event))
 
+    @parameterized.expand([("message", False), ("state", True)])
+    def test_pulled_event_with_an_unfetchable_parent(
+        self, _name: str, is_state: bool
+    ) -> None:
+        """A message may follow a gap, but state may not be built on one."""
+        self._allow_sender_to_change_state()
+        known = self.helper.send(self.room_id, "hello", tok=self.tok)["event_id"]
+        change: dict[str, Any] = (
+            {"type": "m.room.topic", "state_key": "", "content": {"topic": "x"}}
+            if is_state
+            else {}
+        )
+        event = self._event([known, "$gap"], depth=100, **change)
+        current = self.get_success(
+            self.store.get_partial_current_state_ids(self.room_id)
+        )
+        # The second time, we remember that there is no state there.
+        for _ in range(2):
+            self._pull(event, backfilled=False)
+            self.assertEqual(self._in_timeline(event), not is_state)
+            self.reactor.advance(24 * 60 * 60 if is_state else 0)
+        self.assertEqual(
+            self.get_success(self.store.get_partial_current_state_ids(self.room_id)),
+            current,
+        )
+
+    def test_full_state_is_not_guessed_after_a_partial_join(self) -> None:
+        known = self.helper.send(self.room_id, "hello", tok=self.tok)["event_id"]
+        event = self._event([known, "$gap"])
+        for _ in range(2):
+            with LoggingContext(name="test", server_name=self.hs.hostname):
+                self.get_failure(
+                    self.handler._compute_event_context_with_maybe_missing_prevs(
+                        self.OTHER_SERVER_NAME, event
+                    ),
+                    FederationError,
+                )
+
     def test_one_of_two_missing_parents_is_not_enough(self) -> None:
         self.state_before["$found"] = self._state_ids()
         event = self._event(["$found", "$gap"])

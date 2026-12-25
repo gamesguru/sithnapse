@@ -9,8 +9,11 @@ from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
+from parameterized import parameterized
+
 from twisted.internet.testing import MemoryReactor
 
+from synapse._scripts import event_state_repair
 from synapse._scripts.event_state_repair import (
     RepairRefused,
     RepairUnfinished,
@@ -19,6 +22,7 @@ from synapse._scripts.event_state_repair import (
     build_plan,
     check_plan,
     make_plan,
+    refuse_if_running,
     resume_plan,
     without_verdict_changes,
 )
@@ -26,12 +30,18 @@ from synapse._scripts.event_states import EventRow, load_rooms
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
-from synapse.storage.database import LoggingTransaction
+from synapse.storage.database import LoggingDatabaseConnection, LoggingTransaction
 from synapse.storage.databases.main.embedded_event_json import (
     _decode_event_json_record,
     put_event_json_batch,
 )
-from synapse.storage.databases.main.embedded_event_status import get_event_statuses
+from synapse.storage.databases.main.embedded_event_status import (
+    get_event_statuses,
+    patch_event_statuses,
+)
+from synapse.storage.databases.main.embedded_event_to_state_group import (
+    put_event_to_state_group_batch,
+)
 from synapse.storage.engines import PostgresEngine
 from synapse.synapse_rust import mtxdb_engine
 from synapse.types import JsonDict
@@ -559,6 +569,131 @@ class EventStateRepairTestCase(unittest.HomeserverTestCase):
         self.assertEqual(self._body(self.topic), body)
         self.assertEqual(self._state_groups(), groups)
         self.assertEqual(self._plan(), plan)
+
+    def test_failed_cleanup_does_not_hide_the_failure(self) -> None:
+        self._give_present_state(self.topic)
+        self._give_present_state(self.after_topic)
+        plan = self._plan()
+        with (
+            mock.patch(
+                "synapse._scripts.event_state_repair._write",
+                side_effect=ValueError("the cause"),
+            ),
+            mock.patch(
+                "synapse._scripts.event_state_repair._remove_groups",
+                side_effect=RuntimeError("cleanup"),
+            ),
+        ):
+            failure = self.get_failure(apply_plan(self.hs, plan), ValueError)
+        self.assertIn("the cause", str(failure.value))
+        # What is left over does not matter.
+        self.assertEqual(self._plan(), plan)
+        self.get_success(apply_plan(self.hs, plan))
+        self.assertEqual(self._plan()["rooms"], {})
+
+    @parameterized.expand(["group", "metadata", "body", "status"])
+    def test_unplanned_change_is_noticed(self, what: str) -> None:
+        self._give_present_state(self.topic)
+        plan = self._plan()
+        real_write = event_state_repair._write
+
+        async def write(*args: Any) -> None:
+            await real_write(*args)
+            if what == "group":
+                (group,) = mtxdb_engine.get_event_state_groups([self.message])
+                assert group is not None
+                put_event_to_state_group_batch("mtxdb", [(self.last, group)])
+                return
+            if what == "status":
+                patch_event_statuses([self.last], soft_failed=True)
+                return
+            ((_, record),) = mtxdb_engine.event_json_get([self.last])
+            assert record is not None
+            metadata, body, version = _decode_event_json_record(bytes(record))
+            if what == "metadata":
+                metadata = json_encoder.encode({**json.loads(metadata), "txn_id": "x"})
+            else:
+                body = json_encoder.encode({**json.loads(body), "depth": 1})
+            put_event_json_batch(
+                "mtxdb", [(self.last, self.room_id, metadata, body, version)]
+            )
+
+        with mock.patch.object(event_state_repair, "_write", write):
+            failure = self.get_failure(apply_plan(self.hs, plan), RuntimeError)
+        self.assertIn(f"{self.last}: unexpected", str(failure.value))
+
+    @parameterized.expand([("once", 1), ("always", 1000)])
+    def test_sql_commit_fails(self, _name: str, times: int) -> None:
+        rejected = self._backfill("words", rejected=True)
+        self._add_child(rejected)
+        self._give_present_state(rejected)
+        self._give_present_state(self.topic)
+        plan = self._plan()
+        error = self.store.database_engine.module.OperationalError
+        real_commit = LoggingDatabaseConnection.commit
+        real_sync = mtxdb_engine.sync
+        store_changed = False
+        failures = 0
+
+        def sync() -> None:
+            nonlocal store_changed
+            real_sync()
+            store_changed = True
+
+        def commit(conn: LoggingDatabaseConnection) -> None:
+            nonlocal failures
+            if store_changed and failures < times:
+                failures += 1
+                raise error("the connection was lost")
+            real_commit(conn)
+
+        with (
+            mock.patch.object(mtxdb_engine, "sync", sync),
+            mock.patch.object(LoggingDatabaseConnection, "commit", commit),
+        ):
+            if times == 1:
+                # The transaction is done again.
+                self.get_success(apply_plan(self.hs, plan))
+            else:
+                self.get_failure(apply_plan(self.hs, plan), RepairUnfinished)
+        self.assertGreaterEqual(failures, 1)
+        self.assertFalse(get_event_statuses([rejected])[rejected].rejected)
+        if times > 1:
+            self.assertIn("rejections", self._traces(rejected))
+            self.get_success(resume_plan(self.hs, plan))
+        self.assertNotIn("rejections", self._traces(rejected))
+        self.assertIn("event_search", self._traces(rejected))
+        self.assertEqual(self._state(self.topic), self.right[self.topic])
+        self.assertEqual(self._plan()["rooms"], {})
+
+    def test_interrupted_state_repair_says_to_resume(self) -> None:
+        """Without a change of verdict, SQL and the store do not disagree."""
+        self._give_present_state(self.topic)
+        plan = self._plan()
+        self.get_success(apply_plan(self.hs, plan))
+        failure = self.get_failure(apply_plan(self.hs, plan), RepairRefused)
+        self.assertIn("`resume`", str(failure.value))
+        self.assertEqual(
+            self.get_success(resume_plan(self.hs, plan)),
+            {"events": 1, "accepted in SQL": 0},
+        )
+
+    def test_refuses_if_the_server_is_running(self) -> None:
+        config = self.hs.config
+        path = self.mktemp()
+        with mock.patch.object(config.server, "pid_file", path):
+            with open(path, "w") as f:
+                f.write(f"{os.getpid()}\n")
+            with self.assertRaisesRegex(RepairRefused, "as process"):
+                refuse_if_running(config)
+        with mock.patch.object(config.server, "pid_file", None):
+            engine = self.store.database_engine
+            if isinstance(engine, PostgresEngine):
+                # This test is connected.
+                with self.assertRaisesRegex(RepairRefused, "connected"):
+                    refuse_if_running(config)
+            else:
+                refuse_if_running(config)
 
     def test_resume_refuses_wrong_result(self) -> None:
         self._give_present_state(self.topic)

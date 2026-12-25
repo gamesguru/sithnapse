@@ -205,8 +205,9 @@ The server starts on the format marker in the store. `migrate-synapse` writes it
 after everything else, so it covers the edges too: there is no separate edge
 rebuild to run and no flag for it in SQL. (`auth_chain_backend` is still checked
 in SQL; the live database already has it set to `mtxdb`.)
-`mtxdb_edges_rebuild.py` removes the marker while it resets rooms and restores
-it once every room is verified.
+`mtxdb_edges_rebuild.py` changes the target marker to a different value while it
+resets rooms and changes it back only once every room is verified. If a store
+has no marker, the edge rebuild leaves it without one.
 
 To try a converted store locally, with the SQL dump taken at the same moment:
 

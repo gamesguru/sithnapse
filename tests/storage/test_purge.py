@@ -377,6 +377,58 @@ class PurgeTests(HomeserverTestCase):
         statuses = get_event_statuses([first, second])
         self.assertEqual(set(statuses), {second})
 
+    def test_retained_outlier_status_is_retried(self) -> None:
+        self._enable_embedded_engine()
+        retained = self.helper.send(self.room_id, body="retained")["event_id"]
+        restored = self.helper.send(self.room_id, body="restored")["event_id"]
+        self.get_success(
+            self.store.db_pool.simple_update_one(
+                "events", {"event_id": retained}, {"outlier": True}, "mark_outlier"
+            )
+        )
+        self.get_success(
+            self.store.db_pool.runInteraction(
+                "queue_outliers",
+                purge_events_module._enqueue_purge_mirror_cleanup_txn,
+                "outliers-test",
+                [],
+                [],
+                [retained, restored],
+            )
+        )
+        with patch.object(
+            purge_events_module, "patch_event_statuses", side_effect=RuntimeError("unavailable")
+        ):
+            self.get_failure(self.store._drain_purge_mirror_cleanups(), RuntimeError)
+        self.assertFalse(get_event_statuses([retained])[retained].outlier)
+        self.get_success(self.store._drain_purge_mirror_cleanups())
+        statuses = get_event_statuses([retained, restored])
+        self.assertTrue(statuses[retained].outlier)
+        self.assertFalse(statuses[restored].outlier)
+
+    def test_deleted_event_state_mapping_is_retried(self) -> None:
+        self._enable_embedded_engine()
+        existing = self.helper.send(self.room_id, body="existing")["event_id"]
+        (group,) = mtxdb_engine.get_event_state_groups([existing])
+        assert group is not None
+        event_id = "$deleted-mapping-test"
+        mtxdb_engine.set_event_state_groups([(event_id, group)])
+        self.get_success(
+            self.store.db_pool.runInteraction(
+                "queue_mapping", purge_events_module._enqueue_purge_mirror_cleanup_txn,
+                "mapping-test", [], [event_id], [],
+            )
+        )
+        with patch.object(
+            purge_events_module,
+            "delete_event_to_state_group_batch",
+            side_effect=RuntimeError("unavailable"),
+        ):
+            self.get_failure(self.store._drain_purge_mirror_cleanups(), RuntimeError)
+        self.assertIsNotNone(mtxdb_engine.get_event_state_groups([event_id])[0])
+        self.get_success(self.store._drain_purge_mirror_cleanups())
+        self.assertIsNone(mtxdb_engine.get_event_state_groups([event_id])[0])
+
     def test_history_purge_waits_for_event_persistence(self) -> None:
         """History purge holds the new-event lock across SQL and mirror cleanup."""
         self._enable_embedded_engine()

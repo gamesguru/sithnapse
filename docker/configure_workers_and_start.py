@@ -1369,6 +1369,10 @@ def main(args: list[str], environ: MutableMapping[str, str]) -> None:
     # this needs to be handled by a frontend proxy
     environ["SYNAPSE_NO_TLS"] = "yes"
 
+    # The generated config uses mtxdb. Workers can only read what the main process has
+    # just written if its write-ahead log is on, and refuse to start without it.
+    environ.setdefault("SYNAPSE_MTXDB_WAL", "1")
+
     # Generate the base homeserver config if one does not yet exist
     if not os.path.exists(config_path):
         log("Generating base homeserver config")

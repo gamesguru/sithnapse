@@ -22,15 +22,17 @@ Auth edges are stored once, in the room's CSR adjacency, beside `prev_events`:
 - there are no stored reverse edges. State resolution v2.1 inverts the direct
   edges of the events it is looking at, and `synapse_state_repair` scans the
   room;
-- there is no stored closure. `ClosureCache` computes closures in memory, keeps
-  only complete ones, and is bounded by bytes (64 MiB per process).
+- `put_stored_closures` saves complete state-event closures in their event
+  records. `ClosureCache` keeps complete closures in memory, bounded by bytes
+  (64 MiB per process).
 
-The first auth-chain query in a room after a restart reads the auth rows of the
-whole chain it walks, one layer at a time. Later queries reuse the closures. On
-the scratch data (4 TB hard drive, cold), 64 scattered rows took 12.6 ms and
-read 282 KB; all rows of a 100,000-event room took 86 ms and read 10.6 MB.
-Reading layer by layer could therefore cost more than reading the whole room
-when a chain is deep. That has not been measured on a real room.
+After a restart, queries can load a stored closure before walking the direct
+edges. When no complete closure is stored, they read the auth rows of the chain
+they walk, one layer at a time. Later queries reuse cached closures. On the
+scratch data (4 TB hard drive, cold), 64 scattered rows took 12.6 ms and read
+282 KB; all rows of a 100,000-event room took 86 ms and read 10.6 MB. Reading
+layer by layer could therefore cost more than reading the whole room when a
+chain is deep. That has not been measured on a real room.
 
 The persist path writes the edges before the SQL COMMIT. A rollback can leave
 edges of an event nobody can see; a retry writes the same edges again.

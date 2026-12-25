@@ -622,7 +622,10 @@ def load_rooms(rows: Collection[EventRow]) -> tuple[list[Room], dict[str, int]]:
                 raise RuntimeError(f"{event_id} is in SQL but not in the store")
             rejected = row.rejection_reason is not None
             if (status.outlier, status.rejected) != (row.outlier, rejected):
-                raise RuntimeError(f"SQL and the store disagree on {event_id}")
+                raise RuntimeError(
+                    f"SQL and the store disagree on {event_id}. If a repair was"
+                    " interrupted, `resume` it with the same plan"
+                )
             room = rooms[row.room_id]
             metadata, body, _ = _decode_event_json_record(bytes(record))
             event = make_event_from_json(

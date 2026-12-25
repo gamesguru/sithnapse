@@ -15,11 +15,17 @@ the plan again for the rooms in the file, and refuse if anything at all differs.
 `plan --state-only` leaves out the events whose verdict changes, so that these can be
 repaired separately, with a second plan.
 
+With `--gaps GAPS --answers ANSWERS`, `plan`, `check` and `apply` also use the events
+which `event_gap_fill.py` got from other servers, after verifying them again. These are
+only evidence and are never saved, so changes which would need one of them in the state
+are left out. The plan names them, and `apply` needs the same files.
+
 `apply` never changes an existing state group, since events share them. It points the
 events at other ones, and leaves the current state of the room alone. The changes
 to the store are published together, right before the SQL transaction commits. If it
-stops between the two, `resume FILE --homeserver-is-stopped` finishes the job. Back up
-both first: there is no undo.
+stops between the two, `resume FILE --homeserver-is-stopped` finishes the job. Both
+refuse if they can tell that something else uses the database. Back up both first: there
+is no undo.
 """
 
 import argparse
@@ -28,7 +34,7 @@ import json
 import logging
 import os
 from collections import Counter, defaultdict
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 
 import attr
 import yaml
@@ -49,7 +55,7 @@ from synapse.config.homeserver import HomeServerConfig
 from synapse.events import EventBase
 from synapse.events.snapshot import EventContext
 from synapse.server import HomeServer
-from synapse.storage.database import LoggingTransaction
+from synapse.storage.database import LoggingTransaction, make_conn
 from synapse.storage.databases.main.embedded_event_json import (
     _decode_event_json_record,
     put_event_json_batch,
@@ -62,6 +68,7 @@ from synapse.storage.databases.main.embedded_event_to_state_group import (
     put_event_to_state_group_batch,
 )
 from synapse.storage.databases.main.events_worker import EventRedactBehaviour
+from synapse.storage.engines import PostgresEngine, create_engine
 from synapse.synapse_rust import mtxdb_engine
 from synapse.types import JsonDict
 from synapse.util.json import json_encoder
@@ -69,6 +76,9 @@ from synapse.util.json import json_encoder
 logger = logging.getLogger("synapse_event_state_repair")
 
 PLAN_VERSION = 1
+
+# Adds events from elsewhere to rooms, as evidence.
+Fill = Callable[[list[Room]], Awaitable[list[Room]]]
 
 
 class RepairRefused(Exception):
@@ -87,14 +97,24 @@ def _state_hash(states: States, digest: Digest) -> str:
     return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
 
 
-def build_plan(rooms: Collection[Room]) -> JsonDict:
-    """Every change which is proven. Recomputes the rooms."""
+def build_plan(
+    rooms: Collection[Room], found: dict[str, list[str]] | None = None
+) -> JsonDict:
+    """Every change which is proven. Recomputes the rooms.
+
+    Args:
+        found: The events in each room which the server does not have.
+    """
     plan: dict[str, list[JsonDict]] = {}
+    found = found or {}
     for room in rooms:
         room.recompute_all()
         states = room.states
+        not_ours = {states.number(event_id) for event_id in found.get(room.room_id, ())}
         for event_id, result in room.results.items():
             stored = room.stored[event_id]
+            if stored.number in not_ours:
+                continue
             if result.basis != "complete" or result.support not in (
                 "proven",
                 "inherited",
@@ -103,6 +123,13 @@ def build_plan(rooms: Collection[Room]) -> JsonDict:
             assert stored.state is not None
             assert result.state is not None and result.before is not None
             old, new = states.get(stored.state), states.get(result.state)
+            if not not_ours.isdisjoint(
+                [*new.values(), *states.get(result.before).values()]
+            ):
+                logger.warning(
+                    "Left out %s: its state has an event which we do not have", event_id
+                )
+                continue
 
             def name(state: dict[int, int], key: int) -> str | None:
                 return states.names[state[key]] if key in state else None
@@ -133,12 +160,17 @@ def build_plan(rooms: Collection[Room]) -> JsonDict:
                     name(states.get(result.before), key),
                 ]
             plan.setdefault(room.room_id, []).append(change)
-    return {"version": PLAN_VERSION, "state_only": False, "rooms": plan}
+    built = {"version": PLAN_VERSION, "state_only": False, "rooms": plan}
+    if any(found.values()):
+        built["evidence"] = {room_id: ids for room_id, ids in found.items() if ids}
+    return built
 
 
 def compare_plans(reviewed: JsonDict, computed: JsonDict) -> None:
     """Raise `RepairRefused` unless both are the same."""
     problems = []
+    if reviewed.get("evidence") != computed.get("evidence"):
+        problems.append("the events from other servers are not the ones in the plan")
     for room_id, changes in reviewed["rooms"].items():
         wanted = {change["event_id"]: change for change in changes}
         if len(wanted) != len(changes):
@@ -155,6 +187,11 @@ def compare_plans(reviewed: JsonDict, computed: JsonDict) -> None:
                 problems.append(f"{event_id}: the change is not the one in the plan")
     if problems:
         shown = "\n  ".join(sorted(problems)[:20])
+        if not any(computed["rooms"].get(room_id) for room_id in reviewed["rooms"]):
+            shown += (
+                "\nNothing is left to repair in these rooms. If the plan was applied,"
+                " `resume` checks its result and finishes it if it was interrupted"
+            )
         raise RepairRefused(
             f"{len(problems)} differences from the reviewed plan:\n  {shown}"
         )
@@ -503,9 +540,11 @@ async def resume_plan(hs: HomeServer, reviewed: JsonDict) -> JsonDict:
     return {"events": len(changes), "accepted in SQL": len(waiting)}
 
 
-async def apply_plan(hs: HomeServer, reviewed: JsonDict) -> JsonDict:
+async def apply_plan(
+    hs: HomeServer, reviewed: JsonDict, fill: Fill | None = None
+) -> JsonDict:
     """Check the plan and carry it out. Returns a summary."""
-    rooms, plan = await check_plan(hs, reviewed)
+    rooms, plan = await check_plan(hs, reviewed, fill)
     store = hs.get_datastores().main
     bodies = _corrected_bodies(plan)
     accepted_events = await _events_to_accept(hs, plan)
@@ -530,7 +569,11 @@ async def apply_plan(hs: HomeServer, reviewed: JsonDict) -> JsonDict:
             raise RepairUnfinished(
                 f"the store was changed, but SQL may not have been: {e}"
             ) from e
-        await _remove_groups(hs, made)
+        try:
+            await _remove_groups(hs, made)
+        except Exception:
+            # Harmless, as nothing uses them. What went wrong first matters more.
+            logger.exception("Could not remove the new state groups %s", made)
         raise
 
     after = _Snapshot(all_ids)
@@ -627,7 +670,7 @@ def _check_format(reviewed: JsonDict) -> None:
     if not reviewed["rooms"]:
         raise RepairRefused("the plan is empty")
     for room_id, changes in reviewed["rooms"].items():
-        if not isinstance(room_id, str) or not isinstance(changes, list):
+        if not isinstance(room_id, str) or not isinstance(changes, list) or not changes:
             raise RepairRefused("the plan is not complete")
         for change in changes:
             _check_change(room_id, change)
@@ -641,11 +684,29 @@ def _check_format(reviewed: JsonDict) -> None:
     refuse_unsupported(reviewed)
 
 
-async def check_plan(hs: HomeServer, reviewed: JsonDict) -> tuple[list[Room], JsonDict]:
+async def _fill(
+    rooms: list[Room], fill: Fill | None
+) -> tuple[list[Room], dict[str, list[str]]]:
+    """Returns the rooms with the events from elsewhere, and which these are."""
+    if fill is None:
+        return rooms, {}
+    ours = {room.room_id: room.stored.keys() for room in rooms}
+    filled = await fill(rooms)
+    return filled, {
+        room.room_id: sorted(room.stored.keys() - ours[room.room_id]) for room in filled
+    }
+
+
+async def check_plan(
+    hs: HomeServer, reviewed: JsonDict, fill: Fill | None = None
+) -> tuple[list[Room], JsonDict]:
     """Work out the plan again for its rooms, and refuse if it differs."""
     _check_format(reviewed)
-    rooms, _ = await _load(hs, list(reviewed["rooms"]))
-    computed = build_plan(rooms)
+    if "evidence" in reviewed and fill is None:
+        raise RepairRefused("this plan needs `--gaps` and `--answers`")
+    loaded, _ = await _load(hs, list(reviewed["rooms"]))
+    rooms, found = await _fill(loaded, fill)
+    computed = build_plan(rooms, found)
     refuse_unsupported(computed)
     if reviewed["state_only"]:
         computed = without_verdict_changes(computed)
@@ -653,11 +714,11 @@ async def check_plan(hs: HomeServer, reviewed: JsonDict) -> tuple[list[Room], Js
     return rooms, computed
 
 
-async def make_plan(hs: HomeServer) -> JsonDict:
-    rooms, unsupported = await _load(hs, None)
+async def make_plan(hs: HomeServer, fill: Fill | None = None) -> JsonDict:
+    loaded, unsupported = await _load(hs, None)
     for version, count in unsupported.items():
         logger.warning("Left out %d events in rooms of version %s", count, version)
-    return build_plan(rooms)
+    return build_plan(*await _fill(loaded, fill))
 
 
 def summary(plan: JsonDict) -> JsonDict:
@@ -672,6 +733,49 @@ def summary(plan: JsonDict) -> JsonDict:
             len(set(change.get("replaces", ()))) == 2 for change in changes
         ),
     }
+
+
+def refuse_if_running(config: HomeServerConfig) -> None:
+    """Refuse if something else uses the database. Call this before we do."""
+    if config.server.pid_file and os.path.exists(config.server.pid_file):
+        with open(config.server.pid_file, encoding="utf-8") as f:
+            pid = f.read().strip()
+        if pid.isdecimal() and int(pid) > 0:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                raise RepairRefused(f"the server is running, as process {pid}")
+            else:
+                raise RepairRefused(f"the server is running, as process {pid}")
+
+    for db_config in config.database.databases:
+        engine = create_engine(db_config.config)
+        if not isinstance(engine, PostgresEngine):
+            continue
+        conn = make_conn(
+            db_config=db_config,
+            engine=engine,
+            default_txn_name="event_state_repair_running",
+            server_name=config.server.server_name,
+        )
+        try:
+            txn = conn.cursor()
+            # The database's own processes have no user.
+            txn.execute(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()"
+                " AND usesysid IS NOT NULL AND pid <> pg_backend_pid()"
+            )
+            pids = sorted(pid for (pid,) in txn)
+            txn.close()
+        finally:
+            conn.close()
+        if pids:
+            raise RepairRefused(
+                "the server, or something else, is connected to the database"
+                f" {db_config.name!r}: Postgres processes {pids}"
+            )
 
 
 def write_plan(plan: JsonDict, path: str) -> None:
@@ -695,7 +799,13 @@ def main() -> None:
         help="Leave events whose verdict changes out of the new plan.",
     )
     parser.add_argument("--homeserver-is-stopped", action="store_true")
+    parser.add_argument("--gaps", help="The list which `event_gap_fill.py` wrote.")
+    parser.add_argument("--answers", help="The answers which `event_gap_fill.py` got.")
     args = parser.parse_args()
+    if bool(args.gaps) != bool(args.answers):
+        parser.error("--gaps and --answers go together")
+    if args.gaps and args.command == "resume":
+        parser.error("`resume` does not need --gaps and --answers")
     if args.command in ("apply", "resume") and not args.homeserver_is_stopped:
         parser.error(
             "this requires --homeserver-is-stopped, and backups of SQL and mtxdb"
@@ -707,14 +817,25 @@ def main() -> None:
 
     config = HomeServerConfig()
     config.parse_config_dict(yaml.safe_load(args.config), "", "")
+    if args.command in ("apply", "resume"):
+        try:
+            refuse_if_running(config)
+        except RepairRefused as e:
+            raise SystemExit(f"Refused, nothing was changed: {e}")
     hs = RepairHomeserver(config)
     hs.setup()
 
     failure: list[str] = []
 
     async def command() -> JsonDict:
+        fill = None
+        if args.gaps:
+            # That module uses this one.
+            from synapse._scripts.event_gap_fill import read_evidence
+
+            fill = read_evidence(hs, args.gaps, args.answers)
         if args.command == "plan":
-            plan = await make_plan(hs)
+            plan = await make_plan(hs, fill)
             if args.state_only:
                 plan = without_verdict_changes(plan)
             write_plan(plan, args.plan)
@@ -722,10 +843,10 @@ def main() -> None:
         with open(args.plan, encoding="utf-8") as f:
             reviewed = json.load(f)
         if args.command == "check":
-            return summary((await check_plan(hs, reviewed))[1])
+            return summary((await check_plan(hs, reviewed, fill))[1])
         if args.command == "resume":
             return await resume_plan(hs, reviewed)
-        return await apply_plan(hs, reviewed)
+        return await apply_plan(hs, reviewed, fill)
 
     async def run() -> None:
         try:

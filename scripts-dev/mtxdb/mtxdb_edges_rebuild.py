@@ -57,6 +57,7 @@ from synapse.storage.databases.main.embedded_event_edges import (
 )
 from synapse.storage.databases.main.embedded_event_json import get_event_json_batch
 from synapse.storage.databases.main.embedded_event_status import (
+    FORMAT_MARKER_EDGES_REBUILD_UNFINISHED,
     FORMAT_MARKER_KEY,
     FORMAT_MARKER_VALUE,
 )
@@ -310,17 +311,31 @@ def _mismatches(
     return result
 
 
+def _get_marker() -> bytes | None:
+    return mtxdb_engine.format_marker_get()
+
+
 def _is_marked_complete() -> bool:
-    return mtxdb_engine.format_marker_get() == FORMAT_MARKER_VALUE
+    return _get_marker() == FORMAT_MARKER_VALUE
+
+
+def _write_marker(value: bytes | None) -> None:
+    """Record, durably, the store-level format marker value."""
+    if value == FORMAT_MARKER_VALUE:
+        mtxdb_engine.format_marker_put()
+    elif value is None:
+        mtxdb_engine.batch_delete([FORMAT_MARKER_KEY])
+        mtxdb_engine.sync()
+    else:
+        mtxdb_engine.batch_put([(FORMAT_MARKER_KEY, value)])
+        mtxdb_engine.sync()
 
 
 def _set_marker(completed: bool) -> None:
-    """Record, durably, whether Synapse may start on this store."""
-    if completed:
-        mtxdb_engine.format_marker_put()
-    else:
-        mtxdb_engine.batch_delete([FORMAT_MARKER_KEY])
-        mtxdb_engine.sync()
+    """Write the target marker or the unfinished-rebuild marker."""
+    _write_marker(
+        FORMAT_MARKER_VALUE if completed else FORMAT_MARKER_EDGES_REBUILD_UNFINISHED
+    )
 
 
 async def rebuild(
@@ -414,12 +429,26 @@ async def rebuild(
     if dry_run:
         return stats
 
-    # Synapse must not start if we are interrupted after resetting a room. The store
-    # loses its marker before the first reset, and only gets it back once every room
-    # is verified.
-    was_complete = False
-    if rooms_to_rebuild:
-        was_complete = _is_marked_complete()
+    marker_at_start = _get_marker()
+    if marker_at_start not in (
+        None,
+        FORMAT_MARKER_VALUE,
+        FORMAT_MARKER_EDGES_REBUILD_UNFINISHED,
+    ):
+        raise RuntimeError(
+            f"unrecognized format marker {marker_at_start!r}; convert the store "
+            "with `mtxdb migrate-synapse` before rebuilding edges"
+        )
+
+    # Synapse must not start if we are interrupted after resetting a room. A
+    # store which already had the target marker gets the unfinished-rebuild
+    # marker before the first reset. An unmarked store stays unmarked: this tool
+    # only repairs CSR adjacency and cannot confirm the event-record format.
+    started_with_target_marker = marker_at_start == FORMAT_MARKER_VALUE
+    started_with_unfinished_rebuild_marker = (
+        marker_at_start == FORMAT_MARKER_EDGES_REBUILD_UNFINISHED
+    )
+    if rooms_to_rebuild and started_with_target_marker:
         _set_marker(False)
 
     for room_id in rooms_to_rebuild:
@@ -500,8 +529,14 @@ async def rebuild(
         and stats["rooms_not_rebuilt"] == 0
     )
     # Repairing some of the rooms can't complete the store, but nor does it make a
-    # complete one incomplete.
-    if checked_everything or was_complete:
+    # complete one incomplete. Only a store which was already marked unfinished
+    # (or had the target marker) can be marked complete again; never mark an
+    # unmarked store as converted.
+    if checked_everything and (
+        started_with_target_marker or started_with_unfinished_rebuild_marker
+    ):
+        _set_marker(True)
+    elif started_with_target_marker:
         _set_marker(True)
 
     return stats

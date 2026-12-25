@@ -88,16 +88,35 @@ class Database:
         execute(
             "pg_ctl", "-D", self.data, "-l", server_log, "-w", "-o", settings, "start"
         )
-        with dump.open(encoding="utf-8", errors="replace") as lines:
-            owners = {
-                match[1] for line in lines if (match := _ROLE.search(line)) is not None
-            }
-        psql = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", work, "-U", "test"]
-        for role in sorted(owners - {"test", "postgres", "PUBLIC"}):
-            execute(*psql, "-d", "postgres", "-c", f'CREATE ROLE "{role}"')
-        create = "CREATE DATABASE synapse TEMPLATE template0"
-        execute(*psql, "-d", "postgres", "-c", create)
-        execute(*psql, "-d", "synapse", "-f", dump, log=work / "load.log")
+        try:
+            with dump.open(encoding="utf-8", errors="replace") as lines:
+                owners = {
+                    match[1]
+                    for line in lines
+                    if (match := _ROLE.search(line)) is not None
+                }
+            psql = [
+                "psql",
+                "-X",
+                "-q",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-h",
+                work,
+                "-U",
+                "test",
+            ]
+            for role in sorted(owners - {"test", "postgres", "PUBLIC"}):
+                execute(*psql, "-d", "postgres", "-c", f'CREATE ROLE "{role}"')
+            create = "CREATE DATABASE synapse TEMPLATE template0"
+            execute(*psql, "-d", "postgres", "-c", create)
+            execute(*psql, "-d", "synapse", "-f", dump, log=work / "load.log")
+        except BaseException:
+            try:
+                self.stop()
+            except Exception:
+                pass
+            raise
 
     def query(self, sql: str, *args: Any) -> list[tuple]:
         connection = psycopg2.connect(
@@ -161,11 +180,14 @@ class Server:
 
     def start(self) -> None:
         command = [sys.executable, "-m", "synapse.app.homeserver"]
+        env = {**os.environ, "SYNAPSE_MTXDB_WAL": "1"}
+        env.pop("SYNAPSE_EMBEDDED_DB_PATH", None)
+        env.pop("SYNAPSE_MTXDB_PATH", None)
         with (self.work / "server.out").open("a") as out:
             self.process = subprocess.Popen(
                 [*command, "-c", self.work / "server.yaml"],
                 cwd=REPO,
-                env={**os.environ, "SYNAPSE_MTXDB_WAL": "1"},
+                env=env,
                 stdout=out,
                 stderr=out,
             )

@@ -23,6 +23,8 @@ from synapse.server import HomeServer
 from synapse.storage.database import LoggingTransaction
 from synapse.storage.databases.main.embedded_event_json import delete_event_json_batch
 from synapse.storage.databases.main.embedded_event_status import (
+    FORMAT_MARKER_EDGES_REBUILD_UNFINISHED,
+    FORMAT_MARKER_KEY,
     FORMAT_MARKER_VALUE,
     EventFormatMigrationRequiredError,
     check_backfill,
@@ -215,6 +217,14 @@ class EmbeddedEventStatusTestCase(HomeserverTestCase):
         mtxdb_engine.batch_delete([b"mtxdb:format"])
         self.get_failure(check_backfill(self.hs), EventFormatMigrationRequiredError)
 
+        mtxdb_engine.batch_put(
+            [(FORMAT_MARKER_KEY, FORMAT_MARKER_EDGES_REBUILD_UNFINISHED)]
+        )
+        failure = self.get_failure(
+            check_backfill(self.hs), EventFormatMigrationRequiredError
+        )
+        self.assertIn("edge rebuild did not finish", str(failure.value))
+
         mtxdb_engine.format_marker_put()
         self.assertEqual(mtxdb_engine.format_marker_get(), FORMAT_MARKER_VALUE)
         self.get_success(check_backfill(self.hs))
@@ -253,7 +263,7 @@ class EventStatusBackfillEmptyDatabaseTestCase(HomeserverTestCase):
         self.store = homeserver.get_datastores().main
 
     def test_empty_database_adopts_the_marker(self) -> None:
-        mtxdb_engine.batch_delete([b"mtxdb:format"])
+        mtxdb_engine.batch_delete([FORMAT_MARKER_KEY])
         self.assertIsNone(mtxdb_engine.format_marker_get())
         self.get_success(check_backfill(self.hs))
         self.assertEqual(mtxdb_engine.format_marker_get(), FORMAT_MARKER_VALUE)
