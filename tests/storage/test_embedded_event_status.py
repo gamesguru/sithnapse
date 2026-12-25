@@ -14,6 +14,8 @@
 
 """mtxdb event statuses, and the extremity traversal that reads them."""
 
+from unittest.mock import patch
+
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventTypes
@@ -245,6 +247,14 @@ class EmbeddedEventStatusTestCase(HomeserverTestCase):
         self.assertEqual(mtxdb_engine.format_marker_get(), FORMAT_MARKER_VALUE)
         self.get_success(check_backfill(self.hs))
 
+    def test_marker_written_while_a_worker_checks(self) -> None:
+        # The main process wrote the marker and then its first event after the worker
+        # had looked for the marker, but before it looked for events.
+        with patch.object(
+            mtxdb_engine, "format_marker_get", side_effect=[None, FORMAT_MARKER_VALUE]
+        ):
+            self.get_success(check_backfill(self.hs))
+
     def test_dry_run_after_completion_still_verifies(self) -> None:
         self._set_backfill_completed(False)
         first = self.get_success(migrate_event_statuses(self.hs))
@@ -281,5 +291,16 @@ class EventStatusBackfillEmptyDatabaseTestCase(HomeserverTestCase):
     def test_empty_database_adopts_the_marker(self) -> None:
         mtxdb_engine.batch_delete([FORMAT_MARKER_KEY])
         self.assertIsNone(mtxdb_engine.format_marker_get())
+        self.get_success(check_backfill(self.hs))
+        self.assertEqual(mtxdb_engine.format_marker_get(), FORMAT_MARKER_VALUE)
+
+    def test_worker_leaves_the_marker_to_the_main_process(self) -> None:
+        """Workers often start first, and have the store open read-only."""
+        mtxdb_engine.batch_delete([FORMAT_MARKER_KEY])
+        state_store = self.hs.get_datastores().state
+        with patch.object(state_store, "_embedded_db_is_writer", False):
+            self.get_success(check_backfill(self.hs))
+        self.assertIsNone(mtxdb_engine.format_marker_get())
+
         self.get_success(check_backfill(self.hs))
         self.assertEqual(mtxdb_engine.format_marker_get(), FORMAT_MARKER_VALUE)

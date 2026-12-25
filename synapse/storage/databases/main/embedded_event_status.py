@@ -194,7 +194,9 @@ def _write_backfill_state(txn: Any, last_event_id: str, completed: bool) -> None
 async def check_backfill(hs: "HomeServer") -> None:
     """Refuse startup unless the embedded store has the target format marker.
 
-    A fresh database with no events initializes the marker itself. An existing
+    A fresh database with no events has nothing to convert. The main process
+    writes the marker. Workers have the store open read-only, so they start without
+    the marker if they get here first. An existing
     non-empty store without the marker (or with a different marker) must be
     converted with the offline mtxdb `migrate-synapse` command first. The marker
     covers the whole store, event edges included: `mtxdb_edges_rebuild.py`
@@ -231,12 +233,17 @@ async def check_backfill(hs: "HomeServer") -> None:
         return txn.fetchone() is not None
 
     if await store.db_pool.runInteraction("check_event_format_marker", _has_events):
+        # The main process writes the marker before it accepts its first event, so
+        # it may have done both since the marker was read above.
+        if format_marker_get() == FORMAT_MARKER_VALUE:
+            return
         raise EventFormatMigrationRequiredError(
             "The database has events but the embedded mtxdb store has no BLAKE3 "
             "event-record format marker. Stop Synapse and run the offline `mtxdb "
             "migrate-synapse` conversion before starting this build."
         )
-    format_marker_put()
+    if hs.get_datastores().state._embedded_db_is_writer:
+        format_marker_put()
 
 
 async def migrate_event_statuses(
