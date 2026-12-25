@@ -1650,7 +1650,7 @@ databases:
 
 Databases that still hold event edges only in SQL must have them migrated into mtxdb before upgrading to this schema version; the server has no SQL fallback, so skipping the migration leaves existing rooms without event adjacency.
 
-Worker deployments have extra requirements: the sole events writer must be `main`, only one events writer is allowed, `run_background_tasks_on` must be unset or select `main`, and `SYNAPSE_MTXDB_WAL`, which is on by default, must not be set to `0`, `false`, `no` or `off`.
+Worker deployments have extra requirements: the sole events writer must be the main process, which is called `master` in `stream_writers` (and `main` only in `instance_map`), only one events writer is allowed, `run_background_tasks_on` must be unset or `master`, and `SYNAPSE_MTXDB_WAL`, which is on by default, must not be set to `0`, `false`, `no` or `off`.
 
 Environment variables override these options: `SYNAPSE_EMBEDDED_DB_ENGINE`, `SYNAPSE_EMBEDDED_DB_PATH`, `SYNAPSE_MTXDB_SYNC`, `SYNAPSE_MTXDB_NO_SYNC` (a false value does not override `no_sync: true` in YAML; only a truthy value is applied), `SYNAPSE_MTXDB_FLUSH_DELAY_SECS`, and `SYNAPSE_MTXDB_READ_PLAN`. Setting `SYNAPSE_MTXDB=1` together with `SYNAPSE_MTXDB_PATH` (or `embedded_db.path`) is a shortcut that selects the `mtxdb` engine.
 

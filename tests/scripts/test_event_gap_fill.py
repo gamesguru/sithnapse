@@ -42,7 +42,7 @@ from synapse._scripts.event_state_repair import (
     make_plan,
 )
 from synapse._scripts.event_states import Room
-from synapse.api.errors import HttpResponseException
+from synapse.api.errors import HttpResponseException, RequestSendFailed
 from synapse.crypto.event_signing import compute_event_signature
 from synapse.crypto.keyring import (
     MAX_ACTIVE_VERIFY_KEYS_PER_RESPONSE,
@@ -83,7 +83,11 @@ class FakeServers:
         if isinstance(reply, Exception):
             raise reply
         if isinstance(reply, int):
-            raise HttpResponseException(reply, "no", b'{"errcode":"M_X"}')
+            error = HttpResponseException(reply, "no", b'{"errcode":"M_X"}')
+            if reply == 429 or reply >= 500:
+                # As the real client does.
+                raise RequestSendFailed(error, can_retry=True) from error
+            raise error
         parser.write(reply)
         return parser.finish()
 
@@ -356,6 +360,8 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
         self.get_failure(apply_plan(self.hs, other, fill), RepairRefused)
         self.assertNotEqual(self._state(self.after), self.right)
 
+        # The evidence for a room which was taken out of the plan does not matter.
+        plan["evidence"]["!other:test"] = ["$other"]
         self.get_success(apply_plan(self.hs, plan, fill))
         self.assertEqual(self._state(self.after), self.right)
 
@@ -458,6 +464,8 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
         gaps = self._gaps(["busy", "remote"])
         self.assertEqual(self._fetch(gaps)["found"], 2)
         self.assertNotIn(("busy", self.first.event_id), self.servers.requests)
+        (answer,) = (a for a in self._answers().get("event") if a.server == "busy")
+        self.assertEqual((answer.status, answer.body), (429, b'{"errcode":"M_X"}'))
 
     def test_replaced_key_with_same_id(self) -> None:
         """A server which lost its key can use its ID for another one."""
@@ -795,3 +803,37 @@ class RawBodyTestCase(unittest.HomeserverTestCase):
         )
         error = self.failureResultOf(d, HttpResponseException).value
         self.assertEqual((error.code, error.response), (404, b'{ "e":1 }'))
+
+    def test_rate_limited_server_is_not_asked_again(self) -> None:
+        answers = Answers(self.mktemp())
+        self.addCleanup(answers.close)
+        fetcher = Fetcher(
+            self.hs,
+            {
+                "key_servers": [],
+                "rooms": {"!room:test": {"servers": ["testserv:8008"]}},
+            },
+            answers,
+        )
+        client = MatrixFederationHttpClient(self.hs, None)
+        client.max_short_retries = 0
+        fetcher._client = client
+        d = defer.ensureDeferred(fetcher._ask("testserv:8008", "event", "$event", "/x"))
+        self.pump()
+        protocol = self.reactor.tcpClients[-1][2].buildProtocol(None)
+        assert protocol is not None
+        protocol.makeConnection(StringTransport())
+        body = b'{"errcode":"M_LIMIT_EXCEEDED"}'
+        protocol.dataReceived(
+            b"HTTP/1.1 429 Too Many Requests\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+            + body
+        )
+        self.pump()
+        answer = self.successResultOf(d)
+        self.assertEqual((answer.status, answer.body), (429, body))
+        self.assertFalse(fetcher._available("testserv:8008"))
+        before = len(self.reactor.tcpClients)
+        self.assertFalse(self.get_success(fetcher._ask_for_keys(["testserv:8008"])))
+        self.assertEqual(len(self.reactor.tcpClients), before)

@@ -206,8 +206,17 @@ after everything else, so it covers the edges too: there is no separate edge
 rebuild to run and no flag for it in SQL. (`auth_chain_backend` is still checked
 in SQL; the live database already has it set to `mtxdb`.)
 `mtxdb_edges_rebuild.py` changes the target marker to a different value while it
-resets rooms and changes it back only once every room is verified. If a store
+resets rooms, and changes it back once the rooms it reset are verified. If a store
 has no marker, the edge rebuild leaves it without one.
+
+The marker does not show that the edges of every room are right. With `--rooms`, or
+if a room could not be rebuilt, a store which had the marker gets it back although
+the other rooms were not checked. After a rebuild:
+
+1. Check that the exit status is 0. It is 1 if any room was left as it was.
+2. Run it again with `--dry-run` and without `--rooms`, which checks every room.
+   `events_needing_rebuild`, `events_without_body` and `rooms_not_rebuilt` must all
+   be 0.
 
 To try a converted store locally, with the SQL dump taken at the same moment:
 

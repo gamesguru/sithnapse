@@ -2109,9 +2109,11 @@ properties:
 
 
       Worker deployments have extra requirements: the sole events writer must be
-      `main`, only one events writer is allowed, `run_background_tasks_on` must
-      be unset or select `main`, and `SYNAPSE_MTXDB_WAL`, which is on by
-      default, must not be set to `0`, `false`, `no` or `off`.
+      the main process, which is called `master` in `stream_writers` (and `main`
+      only in `instance_map`), only one events writer is allowed,
+      `run_background_tasks_on` must be unset or `master`, and
+      `SYNAPSE_MTXDB_WAL`, which is on by default, must not be set to `0`,
+      `false`, `no` or `off`.
 
 
       Environment variables override these options: `SYNAPSE_EMBEDDED_DB_ENGINE`,

@@ -169,7 +169,13 @@ def build_plan(
 def compare_plans(reviewed: JsonDict, computed: JsonDict) -> None:
     """Raise `RepairRefused` unless both are the same."""
     problems = []
-    if reviewed.get("evidence") != computed.get("evidence"):
+
+    def evidence(plan: JsonDict) -> JsonDict:
+        # Rooms can be left out of a plan, after which theirs does not matter.
+        rooms = plan.get("evidence", {})
+        return {r: rooms[r] for r in reviewed["rooms"] if r in rooms}
+
+    if evidence(reviewed) != evidence(computed):
         problems.append("the events from other servers are not the ones in the plan")
     for room_id, changes in reviewed["rooms"].items():
         wanted = {change["event_id"]: change for change in changes}

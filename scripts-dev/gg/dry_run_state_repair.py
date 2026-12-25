@@ -16,7 +16,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 
 from synapse._scripts.event_states import (
     EventRow,
@@ -78,7 +78,7 @@ def load(store: Path, dump: Path) -> tuple[list[Room], dict[str, set[str]]]:
             EventRow(
                 event_id=cast(str, row["event_id"]),
                 room_id=cast(str, row["room_id"]),
-                room_version=cast(str, versions[row["room_id"]]),
+                room_version=versions.get(row["room_id"]),
                 stream_ordering=int(cast(str, row["stream_ordering"])),
                 received_ts=int(row["received_ts"] or 0),
                 outlier=row["outlier"] == "t",
@@ -99,6 +99,23 @@ def load(store: Path, dump: Path) -> tuple[list[Room], dict[str, set[str]]]:
     return rooms, special
 
 
+def _write_row(out: TextIO, *values: object) -> None:
+    """Write one line. Events come from other servers, so any text can have tabs,
+    line breaks or backslashes in it: these are written as in a Postgres dump."""
+    print(
+        *(
+            str(value)
+            .replace("\\", "\\\\")
+            .replace("\t", "\\t")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            for value in values
+        ),
+        sep="\t",
+        file=out,
+    )
+
+
 def report(rooms: list[Room], special: dict[str, set[str]], path: Path) -> None:
     columns = (
         "event_id room type state_event source stored_verdict evidence"
@@ -110,7 +127,7 @@ def report(rooms: list[Room], special: dict[str, set[str]], path: Path) -> None:
     control: Counter[tuple[str, ...]] = Counter()
     unsaved: Counter[str] = Counter()
     later_total = 0
-    with path.open("x", encoding="utf-8") as out:
+    with path.open("x", encoding="utf-8", newline="\n") as out:
         print(*columns, sep="\t", file=out)
         for room in rooms:
             for event_id, result in room.results.items():
@@ -128,7 +145,8 @@ def report(rooms: list[Room], special: dict[str, set[str]], path: Path) -> None:
                     # Nothing is stored to compare with.
                     outcome = "rebuilt" if complete else "incomplete"
                     unsaved[outcome] += 1
-                    print(
+                    _write_row(
+                        out,
                         event_id,
                         room.room_id,
                         stored.event.type,
@@ -145,8 +163,6 @@ def report(rooms: list[Room], special: dict[str, set[str]], path: Path) -> None:
                         ", ".join(
                             name for name, ids in special.items() if event_id in ids
                         ),
-                        sep="\t",
-                        file=out,
                     )
                     continue
                 verdict = "rejected" if stored.rejected else "accepted"
@@ -192,7 +208,8 @@ def report(rooms: list[Room], special: dict[str, set[str]], path: Path) -> None:
                         " ".join(result.reason.split()),
                         *room.states.difference(stored.state, result.state),
                     )
-                print(
+                _write_row(
+                    out,
                     event_id,
                     room.room_id,
                     stored.event.type,
@@ -207,8 +224,6 @@ def report(rooms: list[Room], special: dict[str, set[str]], path: Path) -> None:
                     *shown,
                     proposal,
                     ", ".join(name for name, ids in special.items() if event_id in ids),
-                    sep="\t",
-                    file=out,
                 )
     print("Stored verdict / evidence about the stored state / result")
     for names, count in sorted(totals.items()):

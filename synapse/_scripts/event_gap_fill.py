@@ -44,7 +44,7 @@ from twisted.internet import defer
 from synapse._scripts.event_state_repair import Fill, _load, write_plan
 from synapse._scripts.event_states import ResolverErrors, Room, Stored
 from synapse._scripts.state_repair import RepairHomeserver, reactor
-from synapse.api.errors import HttpResponseException, SynapseError
+from synapse.api.errors import HttpResponseException, RequestSendFailed, SynapseError
 from synapse.api.room_versions import (
     EventFormatVersions,
     RoomVersion,
@@ -494,10 +494,13 @@ class Fetcher:
                 parser=_RawBody(),
             )
             status = 200
-        except HttpResponseException as e:
-            status, body, error = e.code, e.response or b"", e.msg
         except Exception as e:
-            error = f"{type(e).__name__}: {e}"
+            # The client wraps the replies after which it can try again.
+            reply = e.inner_exception if isinstance(e, RequestSendFailed) else e
+            if isinstance(reply, HttpResponseException):
+                status, body, error = reply.code, reply.response or b"", reply.msg
+            else:
+                error = f"{type(e).__name__}: {e}"
         answer = Answer(
             server, kind, target, self._clock.time_msec(), status, body, error
         )

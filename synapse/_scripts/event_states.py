@@ -52,8 +52,37 @@ from synapse.synapse_rust import mtxdb_engine
 
 T = TypeVar("T")
 
+# A set of numbers: whether each is in it, in blocks of `BLOCK` bits. The history of an
+# event is nearly that of its parents, so it shares almost all of its blocks with
+# them, where one number for each event would take memory for the square of the room.
+Bits = tuple[int, ...]
+BLOCK = 2048
+
 # A state is identified by the sum of a random number for each of its events.
 Digest = int
+
+
+def bit(number: int) -> Bits:
+    return (0,) * (number // BLOCK) + (1 << number % BLOCK,)
+
+
+def union(a: Bits, b: Bits) -> Bits:
+    if a is b:
+        return a
+    if len(a) < len(b):
+        a, b = b, a
+    blocks = list(a)
+    for index, block in enumerate(b):
+        old = blocks[index]
+        if old is not block and (new := old | block) != old:
+            # Share the block with either, if it is the same.
+            blocks[index] = block if new == block else new
+    return tuple(blocks)
+
+
+def contains(bits: Bits, number: int) -> bool:
+    index = number // BLOCK
+    return index < len(bits) and bool(bits[index] >> number % BLOCK & 1)
 
 
 def run(coroutine: Coroutine[Any, Any, T]) -> T:
@@ -195,12 +224,12 @@ class Room:
         self._resolved: dict[frozenset[Digest], Digest] = {}
         # An event of each state which is not stored, or "".
         self._missing: dict[Digest, str] = {}
-        self._auth: dict[str, int] = {}
+        self._auth: dict[str, Bits] = {}
         self._auth_complete: dict[str, str] = {}
         self._local: dict[str, int] = {}
         self._locals: list[str] = []
         self.order: list[str] = []
-        self.ancestors: dict[str, bytes] = {}
+        self.ancestors: dict[str, Bits] = {}
         # An event missing from the history of each event, or "" if it is complete.
         self.gaps: dict[str, str] = {}
 
@@ -228,9 +257,13 @@ class Room:
         additional: set[str] | None,
     ) -> StateDifference:
         chains = [self._auth_chain(ids) for ids in state_sets]
-        union, common = 0, chains[0]
-        for chain in chains:
-            union, common = union | chain, common & chain
+        everything, common = chains[0], chains[0]
+        for chain in chains[1:]:
+            everything = union(everything, chain)
+            common = tuple(a & b for a, b in zip(common, chain))
+        # Not in all of them.
+        common += (0,) * (len(everything) - len(common))
+        difference = tuple(a & ~b for a, b in zip(everything, common))
         subgraph = None
         if conflicted_state is not None:
             roots = conflicted_state | (additional or set())
@@ -238,56 +271,56 @@ class Room:
             subgraph = {
                 event_id
                 for event_id in self._names(self._auth_chain(roots))
-                if self._auth[event_id] & conflicted
+                if any(a & b for a, b in zip(self._auth[event_id], conflicted))
             }
         return StateDifference(
-            auth_difference=set(self._names(union & ~common)),
+            auth_difference=set(self._names(difference)),
             conflicted_subgraph=subgraph,
         )
 
-    def _bits(self, event_ids: Iterable[str]) -> int:
-        bits = 0
+    def _bits(self, event_ids: Iterable[str]) -> Bits:
+        bits: Bits = ()
         for event_id in event_ids:
-            bits |= 1 << self._local[event_id]
+            bits = union(bits, bit(self._local[event_id]))
         return bits
 
-    def _names(self, bits: int) -> list[str]:
+    def _names(self, bits: Bits) -> list[str]:
         names = []
-        while bits:
-            low = bits & -bits
-            names.append(self._locals[low.bit_length() - 1])
-            bits ^= low
+        for index, block in enumerate(bits):
+            while block:
+                low = block & -block
+                names.append(self._locals[index * BLOCK + low.bit_length() - 1])
+                block ^= low
         return names
 
-    def _auth_chain(self, event_ids: Iterable[str]) -> int:
-        bits = 0
+    def _auth_chain(self, event_ids: Iterable[str]) -> Bits:
+        bits: Bits = ()
         for event_id in event_ids:
-            bits |= self._auth[event_id]
+            bits = union(bits, self._auth[event_id])
         return bits
 
     def prepare(self) -> None:
         """Work out the order of the events, their ancestors and their auth chains."""
-        self._locals = list(self.stored)
+        self.order = self._sorted({e: s.parents for e, s in self.stored.items()})
+        # Numbered in this order, so that an event only adds to the last blocks.
+        self._locals = self.order
         self._local = {event_id: n for n, event_id in enumerate(self._locals)}
         self.events = {event_id: s.event for event_id, s in self.stored.items()}
 
-        size = (len(self._locals) + 7) // 8
-        ancestors: dict[str, int] = {}
-        for event_id in self._sorted({e: s.parents for e, s in self.stored.items()}):
-            self.order.append(event_id)
-            bits = 0
+        for event_id in self.order:
+            bits: Bits = ()
             for parent in self.stored[event_id].parents:
-                if parent in ancestors:
-                    bits |= ancestors[parent] | 1 << self._local[parent]
-            ancestors[event_id] = bits
-        self.ancestors = {e: b.to_bytes(size, "little") for e, b in ancestors.items()}
+                if parent in self.ancestors:
+                    bits = union(bits, self.ancestors[parent])
+                    bits = union(bits, bit(self._local[parent]))
+            self.ancestors[event_id] = bits
 
         auth = {e: list(s.event.auth_event_ids()) for e, s in self.stored.items()}
         for event_id in self._sorted(auth):
-            bits, missing = 1 << self._local[event_id], ""
+            bits, missing = bit(self._local[event_id]), ""
             for auth_id in auth[event_id]:
                 if auth_id in self._auth:
-                    bits |= self._auth[auth_id]
+                    bits = union(bits, self._auth[auth_id])
                     missing = missing or self._auth_complete[auth_id]
                 else:
                     missing = missing or auth_id
@@ -326,7 +359,7 @@ class Room:
         bits, number = self.ancestors.get(event_id), self._local.get(ancestor)
         if bits is None or number is None:
             return False
-        return bool(bits[number >> 3] >> (number & 7) & 1)
+        return contains(bits, number)
 
     def _check_stored(self, digest: Digest) -> None:
         """Raise `MissingEvent` if an event of the state is not stored."""
@@ -581,7 +614,8 @@ class EventRow:
 
     event_id: str
     room_id: str
-    room_version: str
+    # None if SQL does not say.
+    room_version: str | None
     stream_ordering: int
     received_ts: int
     outlier: bool
@@ -599,7 +633,10 @@ def load_rooms(rows: Collection[EventRow]) -> tuple[list[Room], dict[str, int]]:
     rooms: dict[str, Room] = {}
     todo = []
     for row in rows:
-        version = KNOWN_ROOM_VERSIONS[row.room_version]
+        version = KNOWN_ROOM_VERSIONS.get(row.room_version or "")
+        if version is None:
+            unsupported[row.room_version or "unknown"] += 1
+            continue
         if (
             version.state_res == StateResolutionVersions.V1
             or version.msc4242_state_dags

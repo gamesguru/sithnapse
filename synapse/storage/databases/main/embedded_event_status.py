@@ -201,7 +201,7 @@ async def check_backfill(hs: "HomeServer") -> None:
     converted with the offline mtxdb `migrate-synapse` command first. The marker
     covers the whole store, event edges included: `mtxdb_edges_rebuild.py`
     changes a target marker to an unfinished-rebuild value while a room has none
-    and only changes it back once every room is verified. The old
+    and changes it back once the rooms it reset are verified. The old
     SQL 97/10 status-locator backfill marker no longer gates startup.
     """
     if not hs.config.database.embedded_db_engine:
