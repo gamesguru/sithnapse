@@ -18,8 +18,8 @@
 //! releasing it serializes only that window within this process. Several
 //! event-persister processes writing timelines would still conflict and retry.
 //!
-//! Reads go through [`ReadCommittedEngine`] so a reader worker sees heads and
-//! tree records the writer published after the worker opened.
+//! A worker's reads follow the writer's WAL, so it sees heads and tree records
+//! the writer published after the worker opened.
 
 use std::ops::Bound as RangeBound;
 use std::sync::Mutex;
@@ -27,7 +27,6 @@ use std::sync::Mutex;
 use mtxdb::event_timeline::{
     open_event_timeline_indexes, stage_event_timeline_batch, stage_purge_room_timeline,
     stage_remove_event_timeline_batch, EventStreamKey, EventTimelineEntry, EventTopoKey,
-    ReadCommittedEngine,
 };
 use mtxdb::storage::StorageError;
 use mtxdb::{
@@ -423,8 +422,7 @@ pub fn timeline_page_topological(
             return Ok(Some(Vec::new()));
         }
         let engine = event_dag_db()?;
-        let view = ReadCommittedEngine(&engine);
-        let (topo, _) = open_event_timeline_indexes(&view);
+        let (topo, _) = open_event_timeline_indexes(&*engine);
         let room = event_dag_room_id(&room_id);
         let forward = !backwards;
 
@@ -567,8 +565,7 @@ pub fn timeline_page_stream(
 ) -> PyResult<Option<Vec<PageRow>>> {
     py.detach(|| {
         let engine = event_dag_db()?;
-        let view = ReadCommittedEngine(&engine);
-        let (_, stream) = open_event_timeline_indexes(&view);
+        let (_, stream) = open_event_timeline_indexes(&*engine);
         let room = event_dag_room_id(&room_id);
         let forward = !backwards;
         let end = match (to_stream, forward) {

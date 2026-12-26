@@ -3037,26 +3037,17 @@ fn stage_record_changes(
     changes: &[(NodeId, String, RecordChange)],
 ) -> PyResult<usize> {
     let nodes: Vec<NodeId> = changes.iter().map(|(node, _, _)| *node).collect();
-    let (records, versions, staged) = transaction
-        .get_with_record_versions_and_staged(ShardType::EventDag, &collection, &nodes)
+    let records = transaction
+        .get_for_update(ShardType::EventDag, &collection, &nodes)
         .map_err(|e| map_transaction_error("read event record", e))?;
     let mut written = 0;
-    for ((((node, event_id, change), record), version), staged) in
-        changes.iter().zip(records).zip(versions).zip(staged)
-    {
+    for ((node, event_id, change), record) in changes.iter().zip(records) {
         let Some(data) = record.filter(|data| !data.bytes.is_empty()) else {
             continue;
         };
         let Some(value) = change_record(&data.bytes, event_id, change)? else {
             continue;
         };
-        // This transaction may already have replaced the record, as when an
-        // event is de-outliered. Its own write has no version to check.
-        if !staged {
-            transaction
-                .expect_record_version(ShardType::EventDag, collection, *node, version)
-                .map_err(|e| map_transaction_io_error("expect event record", e))?;
-        }
         transaction
             .put(
                 ShardType::EventDag,
@@ -4667,18 +4658,16 @@ fn stage_event_state_groups(
     let counters = kv_room_id();
 
     let nodes: Vec<NodeId> = wanted.iter().map(|(node, _)| *node).collect();
-    let (records, versions) = txn.get_with_record_versions(state, &mappings, &nodes)?;
+    let records = txn.get_for_update(state, &mappings, &nodes)?;
     let mut removed = Vec::new();
     let mut deltas: BTreeMap<i64, i64> = BTreeMap::new();
-    for (((node, new), record), version) in wanted.iter().zip(records).zip(versions) {
+    for ((node, new), record) in wanted.iter().zip(records) {
         let old = record
             .map(|data| decode_event_state_group(&data.bytes))
             .transpose()?;
         if old == *new {
             continue;
         }
-        txn.expect_record_version(state, mappings, *node, version)
-            .map_err(StorageError::Io)?;
         if let Some(old) = old {
             *deltas.entry(old).or_default() -= 1;
         }
@@ -4702,10 +4691,8 @@ fn stage_event_state_groups(
         .keys()
         .map(|group| state_group_refcount_id(*group))
         .collect();
-    let (records, versions) = txn.get_with_record_versions(state, &counters, &nodes)?;
-    for ((((group, delta), node), record), version) in
-        deltas.iter().zip(&nodes).zip(records).zip(versions)
-    {
+    let records = txn.get_for_update(state, &counters, &nodes)?;
+    for (((group, delta), node), record) in deltas.iter().zip(&nodes).zip(records) {
         let old = match record {
             Some(data) => {
                 REFCOUNT_EXISTING.fetch_add(1, Ordering::Relaxed);
@@ -4722,8 +4709,6 @@ fn stage_event_state_groups(
                 "state group {group} has fewer counted references than events"
             )));
         }
-        txn.expect_record_version(state, counters, *node, version)
-            .map_err(StorageError::Io)?;
         if count == 0 {
             txn.remove(state, counters, *node)
         } else {
