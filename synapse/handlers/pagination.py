@@ -80,6 +80,30 @@ PURGE_ROOM_ACTION_NAME = "purge_room"
 SHUTDOWN_AND_PURGE_ROOM_ACTION_NAME = "shutdown_and_purge_room"
 
 
+def _normalize_scheduled_purge_token(token: str) -> str:
+    """Convert the old purge-task token format without accepting it globally.
+
+    Before historical room tokens gained an origin timestamp, they were stored
+    as ``t<topological>-<stream>``. Purging only uses the topological cutoff,
+    but already-scheduled tasks must remain runnable after an upgrade. This is
+    deliberately limited to persisted purge tasks; client pagination parsing
+    continues to reject the old format.
+    """
+    if not token.startswith("t") or "." in token:
+        return token
+
+    parts = token[1:].split("-")
+    if len(parts) != 2:
+        return token
+
+    try:
+        topological, stream = (int(part) for part in parts)
+    except ValueError:
+        return token
+
+    return f"t{topological}.0.{stream}"
+
+
 @attr.s(slots=True, frozen=True, auto_attribs=True)
 class GetMessagesResult:
     """
@@ -357,9 +381,13 @@ class PaginationHandler:
                 None,
                 "Not enough parameters passed to _purge_history",
             )
+        token = task.params["token"]
+        if not isinstance(token, str):
+            return TaskStatus.FAILED, None, "Invalid token in purge history task"
+
         err = await self.purge_history(
             task.resource_id,
-            task.params["token"],
+            _normalize_scheduled_purge_token(token),
             task.params["delete_local_events"],
         )
         if err is not None:

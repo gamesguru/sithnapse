@@ -101,7 +101,8 @@ explicitly compatible deployment path.
 3. Derive and validate every event ID and target event record ID before any
    destination write.
 4. Write into a fresh destination store using the target mtxdb APIs and target
-   formats. Keep the source intact for rollback.
+   formats. Keep the source intact so the conversion can be rerun; this is not a
+   full SQL rollback.
 5. Sync the destination, close it, reopen it in a separate read-only process,
    and verify every record family, mapping, status, adjacency relation and
    digest. A successful command means all checks passed, not merely that writes
@@ -147,6 +148,24 @@ The old `scripts-dev/gg/migrate_mtxdb.py`, `dump_desalt-*` and
 They are marked historical only and must not be presented as a BLAKE3 or
 mtxdb-only migration.
 
+## Upgrade and rollback limits
+
+Opening the SQL database with the new build applies pending schema deltas and
+raises the compatibility floor during setup, before startup checks verify the
+embedded format marker and `auth_chain_backend`. If a later check refuses
+startup, the SQL database has already been upgraded: a release from schema 96
+will refuse to start against it, so restoring only the old mtxdb directory or
+configuration does not give binary-only rollback. Delta 97/09 leaves the
+obsolete `edge_backend` table present so a previous schema-97 release that still
+reads it can start again when the embedded store has not been converted, but
+that does not make rollback portable to older schema releases.
+
+Rollback therefore means restoring the matched stopped-state SQL backup and old
+mtxdb store together. The backup must have been taken together with the source
+store and the rollback rehearsed separately. Once the new build has served
+traffic, restoring that backup also discards writes made since it was taken
+unless those changes are recovered separately.
+
 ## Gates before using a converted store
 
 - Inventory succeeds for every event and collection in a production-sized copy.
@@ -154,7 +173,13 @@ mtxdb-only migration.
   outlier/rejection status; unknown status is a hard failure.
 - Separate-process read-back validates every family and the expected counts.
 - The exact target mtxdb and Synapse adapter pair passes its required tests.
-- A matched, stopped-state backup is converted and compared; a mismatched
-  nightly SQL/store pair is not evidence for a production cutover.
+- A matched, stopped-state SQL and mtxdb backup is converted and compared; a
+  mismatched nightly SQL/store pair is not evidence for a production cutover.
+- Rollback is rehearsed as a matched SQL and mtxdb backup restore, including the
+  fact that traffic after the backup is lost unless separately recovered.
+  Restoring the old mtxdb directory alone cannot undo the SQL schema upgrade.
+- Scheduled or active `purge_history` tasks created by the previous release are
+  completed before the upgrade, or recreated afterwards with equivalent cutoffs.
+  Their saved two-part historical token format is no longer accepted.
 - Server start/serve, room-state comparison, federation, rollback and outage
   duration are verified separately from the mtxdb-only conversion.

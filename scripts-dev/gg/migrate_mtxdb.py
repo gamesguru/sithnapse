@@ -1054,7 +1054,7 @@ def _rehearsal_record(
 
 
 def _edge_source(edge_backend: str | None) -> str:
-    """Map the recorded marker to the rebuild source before deltas drop it."""
+    """Map the recorded edge backend marker to the rebuild source."""
     if edge_backend == "sql":
         return "sql-edges"
     return "event-json"

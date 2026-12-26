@@ -722,7 +722,16 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
     # never the only path that can complete deletion from mtxdb. Only the mtxdb
     # writer can delete; every other instance has the store open read-only.
     if hs.get_datastores().state._embedded_db_is_writer:
-        await hs.get_datastores().main._drain_purge_mirror_cleanups()
+        try:
+            await hs.get_datastores().main._drain_purge_mirror_cleanups()
+        except Exception:
+            # The cleanup is idempotent and leaves its failed rows queued. One
+            # room's unresolved purge must not stop the writer serving others;
+            # retry the queued rows at the next startup.
+            logger.exception(
+                "[purge] startup cleanup of queued mtxdb deletions failed; "
+                "leaving the remaining rows queued and continuing startup"
+            )
 
     # We want to use a separate thread pool for the resolver so that large
     # numbers of DNS requests don't starve out other users of the threadpool.

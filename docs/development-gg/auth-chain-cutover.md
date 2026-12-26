@@ -81,6 +81,14 @@ If the marker already says `mtxdb`, the command returns immediately. A failed or
 interrupted run leaves the marker at `sql`, so the server keeps refusing to boot
 in mtxdb mode until a complete run succeeds.
 
+Schema delta 97 and its compatibility floor are committed during database setup,
+before the auth-backend and embedded-format startup checks run. A release from
+schema 96 cannot start against that SQL database after this upgrade; rolling
+back to it requires restoring the matched stopped-state SQL and mtxdb backup. A
+schema-97 release that still reads `edge_backend` can be restarted before the
+embedded store is converted because delta 97/09 leaves that table in place, but
+traffic changes after the backup require separate recovery.
+
 ## Invariants
 
 1. **One owner.** Auth edges are written only to mtxdb.

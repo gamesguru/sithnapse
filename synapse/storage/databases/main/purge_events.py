@@ -395,6 +395,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         pending = await self.db_pool.runInteraction(
             "get_pending_purge_mirror_cleanups", _pending_txn
         )
+        first_error: Exception | None = None
         for (
             row_id,
             redacted_ids,
@@ -403,46 +404,58 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             by_room,
             retained_ids,
         ) in pending:
-            reactor = self.hs.get_reactor()
-            if retained_ids:
+            try:
+                reactor = self.hs.get_reactor()
+                if retained_ids:
+                    await defer_to_thread(
+                        reactor, patch_event_statuses, retained_ids, outlier=True
+                    )
+                    await defer_to_thread(reactor, sync_now, [Pool.EVENT_DAG])
                 await defer_to_thread(
-                    reactor, patch_event_statuses, retained_ids, outlier=True
+                    reactor, _clear_purged_redactions, by_room, purged_ids
                 )
-                await defer_to_thread(reactor, sync_now, [Pool.EVENT_DAG])
-            await defer_to_thread(
-                reactor, _clear_purged_redactions, by_room, purged_ids
-            )
-            await defer_to_thread(
-                reactor,
-                _delete_purge_event_mirrors,
-                self._embedded_db_engine,
-                redacted_ids,
-                deleted_ids,
-            )
-            if deleted_ids:
-                # Keep the IDs in the SQL queue until these mappings are gone.
-                # A room-purge retry cannot recover them from deleted SQL rows.
                 await defer_to_thread(
                     reactor,
-                    delete_event_to_state_group_batch,
+                    _delete_purge_event_mirrors,
                     self._embedded_db_engine,
+                    redacted_ids,
                     deleted_ids,
                 )
-                await defer_to_thread(reactor, sync_now, [Pool.STATE])
-            remaining = await self.db_pool.runInteraction(
-                "get_remaining_redactions", get_sql_redactions_txn, redacted_ids
-            )
-            await defer_to_thread(
-                reactor,
-                _restore_redaction_mirrors,
-                self._embedded_db_engine,
-                remaining,
-            )
-            await self.db_pool.simple_delete(
-                table="embedded_purge_cleanup",
-                keyvalues={"purge_id": row_id},
-                desc="complete_purge_mirror_cleanup",
-            )
+                if deleted_ids:
+                    # Keep the IDs in the SQL queue until these mappings are gone.
+                    # A room-purge retry cannot recover them from deleted SQL rows.
+                    await defer_to_thread(
+                        reactor,
+                        delete_event_to_state_group_batch,
+                        self._embedded_db_engine,
+                        deleted_ids,
+                    )
+                    await defer_to_thread(reactor, sync_now, [Pool.STATE])
+                remaining = await self.db_pool.runInteraction(
+                    "get_remaining_redactions", get_sql_redactions_txn, redacted_ids
+                )
+                await defer_to_thread(
+                    reactor,
+                    _restore_redaction_mirrors,
+                    self._embedded_db_engine,
+                    remaining,
+                )
+                await self.db_pool.simple_delete(
+                    table="embedded_purge_cleanup",
+                    keyvalues={"purge_id": row_id},
+                    desc="complete_purge_mirror_cleanup",
+                )
+            except Exception as error:
+                # One unresolved purge must not stop the remaining queued rows
+                # from being attempted. Keep its row queued for a later retry.
+                logger.exception(
+                    "[purge] queued cleanup for purge %s failed; leaving it queued",
+                    row_id,
+                )
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
 
     def _purge_history_txn(
         self,

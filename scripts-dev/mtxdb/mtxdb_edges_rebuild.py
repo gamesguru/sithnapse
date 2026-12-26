@@ -583,16 +583,10 @@ def main() -> None:
         action="store_true",
         help="apply pending schema deltas first, as the new build would at its "
         "first start. Needed on a store whose deltas are not applied yet (a "
-        "pre-migration prod snapshot). Delta 97/09 drops `edge_backend`, so "
-        "this requires an explicit --source.",
+        "pre-migration prod snapshot).",
     )
     parser.add_argument("-v", action="store_true")
     args = parser.parse_args()
-    if args.upgrade_schema and args.source == "auto":
-        parser.error(
-            "--upgrade-schema drops the edge_backend marker that --source auto "
-            "reads; read its value first and pass --source event-json or sql-edges"
-        )
     logging.basicConfig(
         level=logging.DEBUG if args.v else logging.INFO,
         format="%(asctime)s - %(name)s - %(lineno)d - %(levelname)s - %(message)s",

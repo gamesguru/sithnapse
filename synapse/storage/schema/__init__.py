@@ -211,8 +211,10 @@ Changes in SCHEMA_VERSION = 97
     - Add `server_key_response_blobs` and `server_keys_json.response_id` so a
       signed server-key response is stored once instead of once per key.
     - Index `server_keys_json.response_id` for blob reference checks.
-    - Remove the retired SQL event-edge backend marker and any queued
-      replacement-index update. Event adjacency is stored in the CSR.
+    - Stop reading the retired SQL event-edge backend marker and remove any queued
+      replacement-index update. Event adjacency is stored in the CSR. The
+      obsolete `edge_backend` table is left in place so a previous release that
+      still checks it can start again if this build refuses the store at startup.
     - Retain the signed response blob per distinct server-signing key body,
       and track event-backed/retired state for MSC4499 key retention and
       historical notary queries. Track when a body was last listed as active,

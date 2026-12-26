@@ -377,6 +377,59 @@ class PurgeTests(HomeserverTestCase):
         statuses = get_event_statuses([first, second])
         self.assertEqual(set(statuses), {second})
 
+    def test_failed_purge_cleanup_does_not_skip_later_queued_rows(self) -> None:
+        """A queued row that keeps failing must not prevent later rows from
+        being cleaned up in the same drain."""
+        self._enable_embedded_engine()
+        store = self.store
+        failed_purge_id = "failed-cleanup"
+        cleaned_purge_id = "cleaned-cleanup"
+        failed_event_id = "$failed-cleanup-event"
+        cleaned_event_id = "$cleaned-cleanup-event"
+        for purge_id, event_id in (
+            (failed_purge_id, failed_event_id),
+            (cleaned_purge_id, cleaned_event_id),
+        ):
+            self.get_success(
+                store.db_pool.runInteraction(
+                    "queue_purge_cleanup",
+                    purge_events_module._enqueue_purge_mirror_cleanup_txn,
+                    purge_id,
+                    [],
+                    [event_id],
+                    [],
+                )
+            )
+
+        attempted: list[set[str]] = []
+
+        def delete_mirrors(
+            engine_name: str | None,
+            redacted_event_ids: list[str],
+            deleted_event_ids: list[str],
+        ) -> None:
+            attempted.append(set(deleted_event_ids))
+            if failed_event_id in deleted_event_ids:
+                raise RuntimeError("mtxdb unavailable")
+
+        with patch.object(
+            purge_events_module,
+            "_delete_purge_event_mirrors",
+            side_effect=delete_mirrors,
+        ):
+            self.get_failure(store._drain_purge_mirror_cleanups(), RuntimeError)
+
+        self.assertCountEqual(
+            attempted,
+            [{failed_event_id}, {cleaned_event_id}],
+        )
+        remaining = self.get_success(
+            store.db_pool.simple_select_list(
+                "embedded_purge_cleanup", None, ["purge_id"]
+            )
+        )
+        self.assertEqual([row[0] for row in remaining], [failed_purge_id])
+
     def test_retained_outlier_status_is_retried(self) -> None:
         self._enable_embedded_engine()
         retained = self.helper.send(self.room_id, body="retained")["event_id"]
