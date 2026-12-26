@@ -49,15 +49,15 @@ class _RustResolverDisabledForBenchmark(RuntimeError):
 
 
 @contextmanager
-def _disable_rust_lattice_fold_resolver() -> Iterator[None]:
+def _disable_rust_iterative_sort_resolver() -> Iterator[None]:
     import synapse.synapse_rust.state_res as rust_res
 
-    original = rust_res.resolve_v2_via_lattice_fold
+    original = rust_res.resolve_v2_via_iterative_sort
     original_logger_exception = v2.logger.exception
 
     def disabled_resolver(*args: Any, **kwargs: Any) -> Any:
         raise _RustResolverDisabledForBenchmark(
-            "Rust lattice-fold state resolver disabled for benchmark"
+            "Rust iterative sort state resolver disabled for benchmark"
         )
 
     def logger_exception(message: object, *args: Any, **kwargs: Any) -> None:
@@ -65,12 +65,12 @@ def _disable_rust_lattice_fold_resolver() -> Iterator[None]:
             return
         original_logger_exception(message, *args, **kwargs)
 
-    cast(Any, rust_res).resolve_v2_via_lattice_fold = disabled_resolver
+    cast(Any, rust_res).resolve_v2_via_iterative_sort = disabled_resolver
     cast(Any, v2.logger).exception = logger_exception
     try:
         yield
     finally:
-        cast(Any, rust_res).resolve_v2_via_lattice_fold = original
+        cast(Any, rust_res).resolve_v2_via_iterative_sort = original
         cast(Any, v2.logger).exception = original_logger_exception
 
 
@@ -613,7 +613,7 @@ async def main() -> None:
 
         print("Simulating resolution using Python fallback...")
         try:
-            with _disable_rust_lattice_fold_resolver():
+            with _disable_rust_iterative_sort_resolver():
                 stats_py, res_py = await run_profiled_simulation(
                     room_version_py, "cProfile: Python run"
                 )
@@ -792,7 +792,7 @@ async def main() -> None:
             # Pre-restore baseline: the same misses with the Rust resolver
             # disabled, i.e. the Python implementation the interim guard forced
             # on every cache miss.
-            with _disable_rust_lattice_fold_resolver():
+            with _disable_rust_iterative_sort_resolver():
                 python_miss_times = [
                     await resolve_once({}) for _ in range(args.cache_iters)
                 ]
@@ -867,9 +867,9 @@ async def main() -> None:
         )
 
         # 2. Benchmark Python (fallback)
-        # Disable only the Rust lattice-fold resolver while keeping the room
+        # Disable only the Rust iterative sort resolver while keeping the room
         # version's state resolution algorithm unchanged.
-        with _disable_rust_lattice_fold_resolver():
+        with _disable_rust_iterative_sort_resolver():
             stats_py, res_py = await run_resolution(
                 room_version_py, "cProfile: Python run"
             )

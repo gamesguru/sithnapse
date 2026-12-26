@@ -1,1 +1,33 @@
-completely remove sql-mtxdb dual-writes. Completely make mtxdb authoritative where it wants to be. Do NOT have any configuration option to go back. Only go forward. There is no "if event json embedded is enabled" since we have only one direction to flow: forward. Simplicity to the max. Total control.
+EVENT EDGES — CURRENT STATE (2026-12-21)
+
+Event adjacency lives only in mtxdb's CSR store (backward `prev`, forward
+`children`). There is no SQL edge backend, no backend marker, no dual-write and
+no SQL fallback.
+
+- `embedded_db.engine: mtxdb` is required. Startup refuses to run without it.
+- `synapse_auth_edges_migrate` imports SQL auth edges into mtxdb;
+  `synapse_event_status_migrate` rewrites mtxdb event locators with status
+  flags. The old `synapse_event_edges_migrate` switch and `edge_backend`
+  marker were removed with the CSR move (a2a254cd18). Schema delta 97/09
+  drops the old marker table and delta 97/01 clears retired background updates.
+- Rebuilding adjacency is an offline operator step:
+  `scripts-dev/mtxdb/mtxdb_edges_rebuild.py`, run with every Synapse process
+  stopped and after the embedded-store key rekey. `--source auto` uses the
+  legacy `edge_backend` marker when present, otherwise event JSON;
+  `--source sql-edges` and `--source event-json` select a source explicitly.
+  The tool validates the whole source before changing any room.
+- Edge writes from event persistence are staged in the persist's mtxdb
+  transaction with the event JSON when the shared WAL is available; otherwise
+  they are written directly and covered by the in-transaction EVENT_DAG
+  durability barrier.
+- Staged OCC conflicts at commit are surfaced as retryable so the whole persist
+  retries.
+
+Open:
+
+- A manual verify/repair command for events that lost edges before the
+  in-transaction write fix. New writes cannot leave a committed event without
+  edges.
+- SQL `event_edges` table/index and purge-list cleanup. The SQL rows remain as
+  dead data on migrated deployments.
+- Full CI validation.

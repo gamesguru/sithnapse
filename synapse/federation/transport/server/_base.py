@@ -133,6 +133,7 @@ class Authenticator:
             origin,
             json_request,
             now,
+            allow_alternate_keys=False,
         )
 
         logger.debug("Request from %s", origin)

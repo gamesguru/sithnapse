@@ -24,11 +24,18 @@ from canonicaljson import json
 
 from twisted.internet.testing import MemoryReactor
 
-from synapse.api.constants import EventTypes, Membership
+from synapse.api.constants import EventTypes, Membership, RejectedReason
 from synapse.api.room_versions import RoomVersion, RoomVersions
 from synapse.events import EventBase, make_event_from_dict
 from synapse.events.builder import EventBuilder
+from synapse.events.snapshot import EventContext
 from synapse.server import HomeServer
+from synapse.storage.databases.main.embedded_event_json import (
+    _TAG_REDACTED_BY,
+    _parse_event_json_record,
+)
+from synapse.storage.databases.main.events_worker import EventRedactBehaviour
+from synapse.synapse_rust import mtxdb_engine
 from synapse.synapse_rust.events import EventInternalMetadata
 from synapse.types import JsonDict, RoomID, UserID
 from synapse.util.clock import Clock
@@ -141,6 +148,24 @@ class RedactionTestCase(unittest.HomeserverTestCase):
         self.get_success(self._persistence.persist_event(event, context))
 
         return event
+
+    def saved_redaction(self, room_id: str, event_id: str) -> str | None:
+        """The redaction saved in an event's mtxdb record, which must be the one
+        the server applies when it reads the event."""
+        [record] = mtxdb_engine.event_json_body_get([(room_id, event_id)])
+        assert record is not None
+        _, _, tags = _parse_event_json_record(record)
+        saved = tags[_TAG_REDACTED_BY].decode() if _TAG_REDACTED_BY in tags else None
+
+        [event] = self.get_success(
+            self.store.get_events_as_list(
+                [event_id],
+                redact_behaviour=EventRedactBehaviour.redact,
+                allow_rejected=True,
+            )
+        )
+        self.assertEqual(saved, event.internal_metadata.redacted_by)
+        return saved
 
     def test_redact(self) -> None:
         self.inject_room_member(self.room1, self.u_alice, Membership.JOIN)
@@ -322,6 +347,16 @@ class RedactionTestCase(unittest.HomeserverTestCase):
         # it should have been redacted
         self.assertEqual(fetched.internal_metadata.redacted_by, redaction_event_id2)
 
+        if EMBEDDED_DB_ENGINE:
+            # The first was redacted once stored, the second before it was.
+            for event_id, redaction_id in (
+                (redaction_event_id1, redaction_event_id2),
+                (redaction_event_id2, redaction_event_id1),
+            ):
+                self.assertEqual(
+                    self.saved_redaction(self.room1.to_string(), event_id), redaction_id
+                )
+
     def test_redact_censor(self) -> None:
         """Test that a redacted event gets censored in the DB after a month"""
 
@@ -367,7 +402,6 @@ class RedactionTestCase(unittest.HomeserverTestCase):
 
             found = get_event_json_batch(
                 self.store._embedded_db_engine,
-                self.store._embedded_db_namespace,
                 [msg_event.event_id],
             )
             event_json = found[msg_event.event_id][1]
@@ -397,7 +431,6 @@ class RedactionTestCase(unittest.HomeserverTestCase):
 
             found = get_event_json_batch(
                 self.store._embedded_db_engine,
-                self.store._embedded_db_namespace,
                 [msg_event.event_id],
             )
             event_json = found[msg_event.event_id][1]
@@ -411,6 +444,10 @@ class RedactionTestCase(unittest.HomeserverTestCase):
             )
 
         self.assert_dict({"content": {}}, json.loads(event_json))
+        if EMBEDDED_DB_ENGINE:
+            self.assertIsNotNone(
+                self.saved_redaction(self.room1.to_string(), msg_event.event_id)
+            )
 
     @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
     def test_expire_event_updates_embedded_mirror(self) -> None:
@@ -426,20 +463,20 @@ class RedactionTestCase(unittest.HomeserverTestCase):
         such row -- the stored JSON is the only source of truth -- so it's
         the case that actually exercises _censor_event_txn's write.
         """
-        import shutil
-        import tempfile
-
-        from synapse.synapse_rust import mtxdb_engine
-
-        tmpdir = tempfile.mkdtemp(prefix="test-expire-embedded-")
-        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
-        mtxdb_engine.open_client(tmpdir)
         self.store._embedded_event_json_enabled = True
         self.store._embedded_db_engine = "mtxdb"
         persist_store = self.hs.get_datastores().persist_events
         assert persist_store is not None
         persist_store._embedded_event_json_enabled = True
         persist_store._embedded_db_engine = "mtxdb"
+
+        # Create the room after enabling the mirror, so its create event and
+        # HAMT roots are written through it rather than relying on whether the
+        # homeserver's config had the mirror on when `prepare` ran.
+        self.room1 = RoomID.from_string("!expire-embedded:test")
+        self.get_success(
+            create_room(self.hs, self.room1.to_string(), self.u_alice.to_string())
+        )
 
         self.inject_room_member(self.room1, self.u_alice, Membership.JOIN)
         msg_event = self.inject_message(self.room1, self.u_alice, "t")
@@ -522,3 +559,106 @@ class RedactionTestCase(unittest.HomeserverTestCase):
         self.get_success(
             self.store.get_event(redaction_event.event_id, allow_none=True)
         )
+
+    def _outlier(
+        self, event_type: str, sender: str, depth: int, **fields: object
+    ) -> EventBase:
+        """An event of the hashed-ID room `!v10:test`."""
+        event = make_event_from_dict(
+            {
+                "type": event_type,
+                "sender": sender,
+                "room_id": "!v10:test",
+                "content": {"body": "t"},
+                "depth": depth,
+                "origin_server_ts": depth,
+                "auth_events": [],
+                "prev_events": [],
+                "hashes": {"sha256": ""},
+                "signatures": {},
+                **fields,
+            },
+            RoomVersions.V10,
+        )
+        event.internal_metadata.outlier = True
+        if event_type == EventTypes.Redaction:
+            event.internal_metadata.recheck_redaction = True
+        return event
+
+    def _persist_outliers(
+        self, *events: EventBase, rejected: EventBase | None = None
+    ) -> None:
+        pairs = []
+        for event in events:
+            context = EventContext.for_outlier(self.hs.get_storage_controllers())
+            if event is rejected:
+                context.rejected = RejectedReason.AUTH_ERROR
+            pairs.append((event, context))
+        self.get_success(self._persistence.persist_events(pairs))
+
+    @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
+    def test_redaction_is_saved_with_the_event(self) -> None:
+        room_id = "!v10:test"
+        self.get_success(
+            self.store.store_room(room_id, "@a:one", False, RoomVersions.V10)
+        )
+
+        def pair(depth: int, redactor: str = "@b:one") -> tuple[EventBase, EventBase]:
+            target = self._outlier(EventTypes.Message, "@a:one", depth)
+            redaction = self._outlier(
+                EventTypes.Redaction, redactor, depth + 1, redacts=target.event_id
+            )
+            return target, redaction
+
+        # The redaction arrives after, before or with its event.
+        for depth, order in ((10, "after"), (20, "before"), (30, "together")):
+            target, redaction = pair(depth)
+            if order == "after":
+                self._persist_outliers(target)
+                self.assertIsNone(self.saved_redaction(room_id, target.event_id))
+                self._persist_outliers(redaction)
+            elif order == "before":
+                self._persist_outliers(redaction)
+                self._persist_outliers(target)
+            else:
+                self._persist_outliers(target, redaction)
+            self.assertEqual(
+                self.saved_redaction(room_id, target.event_id),
+                redaction.event_id,
+                order,
+            )
+
+        # Another server may not redact it, whichever arrives first.
+        for depth, target_first in ((40, True), (50, False)):
+            target, redaction = pair(depth, "@b:two")
+            events = (target, redaction) if target_first else (redaction, target)
+            for event in events:
+                self._persist_outliers(event)
+            self.assertIsNone(self.saved_redaction(room_id, target.event_id))
+            # A later one from its own server still can.
+            allowed = self._outlier(
+                EventTypes.Redaction, "@c:one", depth + 2, redacts=target.event_id
+            )
+            self._persist_outliers(allowed)
+            self.assertEqual(
+                self.saved_redaction(room_id, target.event_id), allowed.event_id
+            )
+
+        # A rejected redaction does nothing.
+        for depth, together in ((60, False), (70, True)):
+            target, redaction = pair(depth)
+            if together:
+                self._persist_outliers(target, redaction, rejected=redaction)
+            else:
+                self._persist_outliers(target)
+                self._persist_outliers(redaction, rejected=redaction)
+            self.assertIsNone(self.saved_redaction(room_id, target.event_id))
+
+        # A create event cannot be redacted.
+        create = self._outlier(EventTypes.Create, "@a:one", 80, state_key="")
+        redaction = self._outlier(
+            EventTypes.Redaction, "@a:one", 81, redacts=create.event_id
+        )
+        self._persist_outliers(create)
+        self._persist_outliers(redaction)
+        self.assertIsNone(self.saved_redaction(room_id, create.event_id))

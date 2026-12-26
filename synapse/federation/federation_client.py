@@ -66,6 +66,7 @@ from synapse.federation.federation_base import (
     InvalidEventSignatureError,
     event_from_pdu_json,
     parse_events_from_pdu_json,
+    signature_requests_for_pdus,
 )
 from synapse.federation.transport.client import SendJoinResponse
 from synapse.http.client import is_unknown_endpoint
@@ -157,6 +158,18 @@ class FederationClient(FederationBase):
             clock=self._clock,
             max_len=1000,
             expiry_ms=120 * 1000,
+            reset_expiry_on_get=False,
+        )
+
+        # State events we were sent with a wrong signature: event ID -> (room ID, type).
+        # Only for room versions where the ID is a hash, which proves both of these.
+        self._wrongly_signed_state: ExpiringCache[str, tuple[str, str]] = ExpiringCache(
+            cache_name="wrongly_signed_state",
+            server_name=self.server_name,
+            hs=self.hs,
+            clock=self._clock,
+            max_len=10000,
+            expiry_ms=60 * 60 * 1000,
             reset_expiry_on_get=False,
         )
 
@@ -475,6 +488,42 @@ class FederationClient(FederationBase):
             destination, pdu, timeout=timeout
         )
 
+    async def _check_sigs_and_hash(
+        self,
+        room_version: RoomVersion,
+        pdu: EventBase,
+        record_failure_callback: Callable[[EventBase, str], Awaitable[None]]
+        | None = None,
+    ) -> EventBase:
+        try:
+            checked = await super()._check_sigs_and_hash(
+                room_version, pdu, record_failure_callback
+            )
+        except InvalidEventSignatureError as e:
+            if (
+                e.wrong_signature
+                and pdu.is_state()
+                and room_version.event_format != EventFormatVersions.ROOM_V1_V2
+            ):
+                self._wrongly_signed_state[pdu.event_id] = (pdu.room_id, pdu.type)
+            else:
+                self._wrongly_signed_state.pop(pdu.event_id, None)
+            raise
+        self._wrongly_signed_state.pop(pdu.event_id, None)
+        return checked
+
+    def get_type_of_wrongly_signed_state(
+        self, room_id: str, event_id: str
+    ) -> str | None:
+        """The type of a state event which we were recently sent with a wrong signature.
+
+        None if we were not, or if it is not from this room.
+        """
+        event_room_id, event_type = self._wrongly_signed_state.get(
+            event_id, (None, None)
+        )
+        return event_type if event_room_id == room_id else None
+
     @trace
     @tag_args
     async def get_pdu(
@@ -602,10 +651,17 @@ class FederationClient(FederationBase):
     @trace
     @tag_args
     async def get_room_state_ids(
-        self, destination: str, room_id: str, event_id: str
+        self,
+        destination: str,
+        room_id: str,
+        event_id: str,
+        timeout: int | None = None,
     ) -> tuple[list[str], list[str]]:
         """Calls the /state_ids endpoint to fetch the state at a particular point
         in the room, and the auth events for the given event
+
+        Args:
+            timeout: How long to wait for each request, in ms. None for the default.
 
         Returns:
             a tuple of (state event_ids, auth event_ids)
@@ -613,9 +669,14 @@ class FederationClient(FederationBase):
         Raises:
             InvalidResponseError: if fields in the response have the wrong type.
         """
-        result = await self.transport_layer.get_room_state_ids(
-            destination, room_id, event_id=event_id
-        )
+        if timeout is None:
+            result = await self.transport_layer.get_room_state_ids(
+                destination, room_id, event_id=event_id
+            )
+        else:
+            result = await self.transport_layer.get_room_state_ids(
+                destination, room_id, event_id=event_id, timeout=timeout
+            )
 
         state_event_ids = result["pdu_ids"]
         auth_event_ids = result.get("auth_chain_ids", [])
@@ -652,6 +713,7 @@ class FederationClient(FederationBase):
         room_id: str,
         event_id: str,
         room_version: RoomVersion,
+        timeout: int | None = None,
     ) -> tuple[list[EventBase], list[EventBase]]:
         """Calls the /state endpoint to fetch the state at a particular point
         in the room.
@@ -672,6 +734,7 @@ class FederationClient(FederationBase):
             destination,
             room_id,
             event_id,
+            **({} if timeout is None else {"timeout": timeout}),
         )
         state_events = result.state
         auth_events = result.auth_events
@@ -1227,6 +1290,9 @@ class FederationClient(FederationBase):
                     raise InvalidResponseError(
                         "State DAG rooms must not set servers_in_room, state or auth_chain fields"
                     )
+                await self.keyring.prefetch_keys(
+                    signature_requests_for_pdus(room_version, state_dag)
+                )
                 await concurrently_execute(_execute, itertools.chain(state_dag), 10000)
                 # NB: We *need* to copy to ensure that we don't have multiple
                 # references being passed on, as that causes... issues.
@@ -1259,6 +1325,11 @@ class FederationClient(FederationBase):
                     raise InvalidResponseError(
                         "Room does not support state DAGs but set state_dag field"
                     )
+                await self.keyring.prefetch_keys(
+                    signature_requests_for_pdus(
+                        room_version, itertools.chain(state, auth_chain)
+                    )
+                )
                 await concurrently_execute(
                     _execute, itertools.chain(state, auth_chain), 10000
                 )
@@ -1689,7 +1760,7 @@ class FederationClient(FederationBase):
         destination: str,
         room_id: str,
         earliest_events_ids: Iterable[str],
-        latest_events: Iterable[EventBase],
+        latest_events: Iterable[EventBase | str],
         limit: int,
         min_depth: int,
         timeout: int,
@@ -1704,14 +1775,16 @@ class FederationClient(FederationBase):
             earliest_events_ids: List of event ids. Effectively the
                 events we expected to receive, but haven't. `get_missing_events`
                 should only return events that didn't happen before these.
-            latest_events: List of events we have received that we don't
-                have all previous events for.
+            latest_events: List of events (or event IDs) we have received that we
+                don't have all previous events for.
             limit: Maximum number of events to return.
             min_depth: Minimum depth of events to return.
             timeout: Max time to wait in ms
             state_dag: True to walk the state DAG (MSC4242 rooms)
         """
-        latest_event_ids = [e.event_id for e in latest_events]
+        latest_event_ids = [
+            e if isinstance(e, str) else e.event_id for e in latest_events
+        ]
         try:
             try:
                 content = await self.transport_layer.get_missing_events(

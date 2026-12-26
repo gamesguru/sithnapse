@@ -6,6 +6,8 @@ database, reclaiming disk space.
 Depending on the amount of history being purged a call to the API may take
 several minutes or longer. During this period users will not be able to
 paginate further back in the room from the point being purged from.
+New events in the room, both from local users and over federation, will also be
+delayed until the purge finishes.
 
 Note that Synapse requires at least one message in each room, so it will never
 delete the last message in a room.

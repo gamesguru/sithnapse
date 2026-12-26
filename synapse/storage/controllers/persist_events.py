@@ -397,6 +397,8 @@ class EventsPersistenceStorageController:
         async with self.hs.get_worker_locks_handler().acquire_read_write_lock(
             NEW_EVENT_DURING_PURGE_LOCK_NAME, room_id, write=False
         ):
+            self.main_store.check_room_purge_is_finished(room_id)
+
             if isinstance(task, _PersistEventsTask):
                 batch_started = time.monotonic()
                 try:
@@ -748,21 +750,6 @@ class EventsPersistenceStorageController:
                             room_id, chunk
                         )
 
-            with Measure(
-                self._clock,
-                name="calculate_chain_cover_index_for_events",
-                server_name=self.server_name,
-            ):
-                # We now calculate chain ID/sequence numbers for any state events we're
-                # persisting. We ignore out of band memberships as we're not in the room
-                # and won't have their auth chain (we'll fix it up later if we join the
-                # room).
-                #
-                # See: docs/auth_chain_difference_algorithm.md
-                new_event_links = await self.persist_events_store.calculate_chain_cover_index_for_events(
-                    room_id, [e for e, _ in chunk]
-                )
-
             # Stop the state groups from being deleted while we're persisting
             # them.
             async with self._state_deletion_store.persisting_state_group_references(
@@ -800,7 +787,6 @@ class EventsPersistenceStorageController:
                     new_forward_extremities=new_forward_extremities,
                     use_negative_stream_ordering=backfilled,
                     inhibit_local_membership_updates=backfilled,
-                    new_event_links=new_event_links,
                     new_state_dag_forward_extremities=new_state_dag_extrems,
                     newly_joined_servers=newly_joined_servers,
                 )
@@ -1232,7 +1218,7 @@ class EventsPersistenceStorageController:
         # Remove any events which are prev_events of any existing events.
         existing_prevs: Collection[
             str
-        ] = await self.persist_events_store._get_events_which_are_prevs(result)
+        ] = await self.persist_events_store._get_events_which_are_prevs(result, room_id)
         result.difference_update(existing_prevs)
 
         # Finally handle the case where the new events have soft-failed prev

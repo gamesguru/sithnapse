@@ -1,5 +1,12 @@
 # Family 4 map: `event_edges`, `edge_index_outbox`, `room_edge_source_version`
 
+> **Historical status (2026-10-27).** The outbox, source-version clock, SQL
+> fallback, repair-from-SQL path, and generation machinery described below have
+> been removed. Edges now use mtxdb's CSR store; the old
+> `synapse_event_edges_migrate --to sql|mtxdb` command no longer exists. The
+> measurements and call-site map are retained as a snapshot of the pre-cutover
+> tree; they are not a description of current code.
+
 Dependency map for B2 family 4 (see `perf-track-b.md`). Only the measurement
 labels are implemented (`a912896dd7`). Line numbers are from the tree at the
 time of writing.

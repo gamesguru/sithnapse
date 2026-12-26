@@ -1,0 +1,1 @@
+When a server we backfill from does not have, or only partly provides, the room state before an event, ask it for the state before the event itself, then ask other servers in the room. If none of them has it, keep the event hidden and retry later.

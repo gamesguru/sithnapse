@@ -39,9 +39,6 @@ from synapse.storage.databases.main.embedded_event_json import (
     get_event_json_batch,
     put_event_json_batch,
 )
-from synapse.storage.databases.main.embedded_redactions import (
-    set_have_censored_batch,
-)
 from synapse.storage.databases.main.events_worker import EventsWorkerStore
 from synapse.synapse_rust.events import redact_event
 from synapse.util.duration import Duration
@@ -160,16 +157,6 @@ class CensorEventsStore(EventsWorkerStore, CacheInvalidationWorkerStore, SQLBase
                     updatevalues={"have_censored": True},
                 )
 
-                # Mirror the flag flip into the embedded engine if configured,
-                # keyed by the redacted event id -- see embedded_redactions.py.
-                if getattr(self, "_embedded_event_json_enabled", False):
-                    set_have_censored_batch(
-                        self._embedded_db_engine,
-                        self._embedded_db_namespace,
-                        [event_id],
-                        True,
-                    )
-
             if event_json_mirror_changed:
                 sync_now(pools=[Pool.EVENT_DAG])
 
@@ -202,7 +189,6 @@ class CensorEventsStore(EventsWorkerStore, CacheInvalidationWorkerStore, SQLBase
         if getattr(self, "_embedded_event_json_enabled", False):
             found = get_event_json_batch(
                 self._embedded_db_engine,
-                self._embedded_db_namespace,
                 [event_id],
             )
             if event_id in found:
@@ -217,32 +203,6 @@ class CensorEventsStore(EventsWorkerStore, CacheInvalidationWorkerStore, SQLBase
                 if room_id is not None:
                     put_event_json_batch(
                         self._embedded_db_engine,
-                        self._embedded_db_namespace,
-                        [
-                            (
-                                event_id,
-                                room_id,
-                                internal_metadata,
-                                pruned_json,
-                                format_version,
-                            )
-                        ],
-                        sync=sync,
-                    )
-                    mirrored = True
-            else:
-                row = self.db_pool.simple_select_one_txn(
-                    txn,
-                    table="event_json",
-                    keyvalues={"event_id": event_id},
-                    retcols=("room_id", "internal_metadata", "format_version"),
-                    allow_none=True,
-                )
-                if row:
-                    room_id, internal_metadata, format_version = row
-                    put_event_json_batch(
-                        self._embedded_db_engine,
-                        self._embedded_db_namespace,
                         [
                             (
                                 event_id,

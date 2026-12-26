@@ -43,22 +43,27 @@ class DatabaseConfigTestCase(unittest.TestCase):
         }
 
         self.assertEqual(conf["database"], expected_database_conf)
+        # The generated config must satisfy the required embedded engine, or a
+        # freshly generated homeserver would refuse to start.
+        self.assertEqual(
+            conf["embedded_db"],
+            {"engine": "mtxdb", "path": "/data_dir_path/mtxdb"},
+        )
 
     def _read_config(
         self, embedded_db: dict | None = None, env: dict[str, str] | None = None
     ) -> DatabaseConfig:
         """Helper: build a minimal config dict and parse it via DatabaseConfig."""
         config: dict = {"database": {"name": "sqlite3", "args": {}}}
-        if embedded_db is not None:
-            config["embedded_db"] = embedded_db
+        if embedded_db is None:
+            embedded_db = {"engine": "mtxdb", "path": "/tmp/test"}
+        config["embedded_db"] = embedded_db
 
         old_env = os.environ.copy()
         # These tests assert on the embedded-engine *environment* handling, so
         # start from a clean slate for every variable DatabaseConfig consults
         # rather than inheriting whatever the runner exported. In particular
-        # tests/utils.py sets SYNAPSE_MTXDB_WAL=1 whenever the engine is on, so
-        # without this an "unset WAL must be rejected" case would silently pass
-        # in a developer shell and fail in CI (or vice versa).
+        # tests/utils.py sets SYNAPSE_MTXDB_WAL whenever the engine is on.
         for var in (
             "SYNAPSE_EMBEDDED_DB_ENGINE",
             "SYNAPSE_EMBEDDED_DB_PATH",
@@ -85,16 +90,32 @@ class DatabaseConfigTestCase(unittest.TestCase):
         self.assertEqual(dc.embedded_db_sync_mode, "interval")
 
     def test_sync_mode_always_is_still_selectable(self) -> None:
-        dc = self._read_config(embedded_db={"sync_mode": "always"})
+        dc = self._read_config(
+            embedded_db={
+                "engine": "mtxdb",
+                "path": "/tmp/test",
+                "sync_mode": "always",
+            }
+        )
         self.assertEqual(dc.embedded_db_sync_mode, "always")
 
     def test_sync_mode_from_config_and_env(self) -> None:
-        dc = self._read_config(embedded_db={"sync_mode": "Interval"})
+        dc = self._read_config(
+            embedded_db={
+                "engine": "mtxdb",
+                "path": "/tmp/test",
+                "sync_mode": "Interval",
+            }
+        )
         self.assertEqual(dc.embedded_db_sync_mode, "interval")
 
         # The environment overrides the config file, as for the other switches.
         dc = self._read_config(
-            embedded_db={"sync_mode": "interval"},
+            embedded_db={
+                "engine": "mtxdb",
+                "path": "/tmp/test",
+                "sync_mode": "interval",
+            },
             env={"SYNAPSE_MTXDB_SYNC": "off"},
         )
         self.assertEqual(dc.embedded_db_sync_mode, "off")
@@ -122,6 +143,7 @@ class DatabaseConfigTestCase(unittest.TestCase):
 
         with self.assertRaises(ConfigError):
             self._read_config(
+                embedded_db={},
                 env={"SYNAPSE_EMBEDDED_DB_ENGINE": "mtxdb"},
             )
 
@@ -157,8 +179,9 @@ class DatabaseConfigTestCase(unittest.TestCase):
         self.assertEqual(dc.embedded_db_path, "/tmp/test")
 
     def test_neither_set_ok(self) -> None:
-        """engine + path both unset → no error."""
-        dc = self._read_config()
+        """DatabaseConfig permits both unset; app/_base.py rejects that at
+        startup, which is where the CSR edge store becomes mandatory."""
+        dc = self._read_config(embedded_db={})
         self.assertIsNone(dc.embedded_db_engine)
         self.assertIsNone(dc.embedded_db_path)
 
@@ -362,23 +385,15 @@ class EmbeddedDbWorkerGuardTestCase(unittest.TestCase):
             embedded_db_engine=None,
         )
 
-    def test_single_process_wal_unset_ok(self) -> None:
-        """embedded_db + no worker deployment + SYNAPSE_MTXDB_WAL unset →
-        no error. WAL is only required in a worker deployment: a single
-        process never goes through the cross-process
-        get_many_with_refresh gate that WAL's read-committed overlay
-        closes, so requiring it here would cost the journal for no
-        corresponding benefit."""
-        self._make_worker_config(wal_env=None)
+    def test_single_process_wal_ok(self) -> None:
+        """A single process always sees what it has written itself."""
+        for wal in (None, "0", "1"):
+            self._make_worker_config(wal_env=wal)
 
-    def test_worker_deployment_wal_unset_raises(self) -> None:
-        """embedded_db + a worker deployment + SYNAPSE_MTXDB_WAL unset →
-        ConfigError: without the journal, a read-only worker's
-        get_many_with_refresh gate can keep reporting a committed write
-        as absent for up to the checkpoint rewrite budget."""
-        with self.assertRaises(ConfigError):
+    def test_worker_deployment_wal_is_on_by_default(self) -> None:
+        for worker_app in ("synapse.app.generic_worker", None):
             self._make_worker_config(
-                worker_app="synapse.app.generic_worker",
+                worker_app=worker_app,
                 instance_map={"main": {"host": "127.0.0.1", "port": 8008}},
                 wal_env=None,
             )
@@ -386,7 +401,7 @@ class EmbeddedDbWorkerGuardTestCase(unittest.TestCase):
     def test_worker_deployment_wal_falsey_raises(self) -> None:
         """embedded_db + a worker deployment + a falsey SYNAPSE_MTXDB_WAL
         → ConfigError."""
-        for falsey in ("", "0", "false", "no", "off", " OFF "):
+        for falsey in ("0", "false", "no", "off", " OFF "):
             with self.assertRaises(ConfigError):
                 self._make_worker_config(
                     worker_app="synapse.app.generic_worker",
@@ -398,18 +413,17 @@ class EmbeddedDbWorkerGuardTestCase(unittest.TestCase):
         """embedded_db + a worker deployment + a truthy SYNAPSE_MTXDB_WAL
         → no error. The accepted set must match mtxdb_syn.rs's
         wal_enabled_from()."""
-        for truthy in ("1", "true", "yes", "on", "enabled", " TRUE "):
+        for truthy in ("", "1", "true", "yes", "on", "enabled", " TRUE "):
             self._make_worker_config(
                 worker_app="synapse.app.generic_worker",
                 instance_map={"main": {"host": "127.0.0.1", "port": 8008}},
                 wal_env=truthy,
             )
 
-    def test_instance_map_worker_deployment_wal_unset_raises(self) -> None:
-        """embedded_db + non-empty instance_map (no worker_app, still a
-        worker deployment) + SYNAPSE_MTXDB_WAL unset → ConfigError."""
+    def test_instance_map_worker_deployment_wal_off_raises(self) -> None:
+        """Also in the main process, which has no worker_app."""
         with self.assertRaises(ConfigError):
             self._make_worker_config(
                 instance_map={"main": {"host": "127.0.0.1", "port": 8008}},
-                wal_env=None,
+                wal_env="0",
             )

@@ -21,10 +21,14 @@ use std::{
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PySet, PyTuple};
 use pythonize::depythonize;
-use rezzy::basespec::event_types::MAX_POWER_LEVEL_JSON;
+use rezzy::basespec::{
+    event_types::MAX_POWER_LEVEL_JSON, room_versions::RoomVersionSpec, rules::Rules,
+};
+use rezzy::unstable::{cygnus::Cygnus, msc3389::Msc3389, room_versions::lookup_any, v2_1_1::cdo};
 use rezzy::{
     auth::roaring::AuthGraph, basespec::event_types::EventType, is_valid_mxid,
-    resolve_semilattice_fold, EventContent, LeanEvent, RoomId, SharedState, StateResVersion,
+    is_valid_principal_identifier, resolve_iterative_sort_rules, EventContent, IterativeInputs,
+    LeanEvent, RoomId, SharedState, StateResVersion,
 };
 use serde_json::Value;
 
@@ -190,10 +194,6 @@ impl EventContent for ResolverContent {
             .as_str()
     }
 
-    fn get_cdo_active_member(&self) -> Option<&str> {
-        self.get("tk.nutra.cdo")?.get("active_member")?.as_str()
-    }
-
     fn get_join_rule(&self) -> Option<&str> {
         self.get(rezzy::basespec::event_types::FIELD_JOIN_RULE)?
             .as_str()
@@ -277,12 +277,19 @@ impl EventContent for ResolverContent {
             .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(sender)))
     }
 
-    fn additional_creators_are_valid(&self) -> bool {
+    fn additional_creators_are_valid(&self, principals: bool) -> bool {
         match self.get(rezzy::basespec::event_types::FIELD_ADDITIONAL_CREATORS) {
             None => true,
             Some(v) => v.as_array().is_some_and(|arr| {
-                arr.iter()
-                    .all(|entry| entry.as_str().is_some_and(is_valid_mxid))
+                arr.iter().all(|entry| {
+                    entry.as_str().is_some_and(|id| {
+                        if principals {
+                            is_valid_principal_identifier(id)
+                        } else {
+                            is_valid_mxid(id)
+                        }
+                    })
+                })
             }),
         }
     }
@@ -490,7 +497,6 @@ fn py_to_lean_event(py_ev: &Bound<'_, PyAny>) -> PyResult<LeanEvent<String, Reso
     let depth: u64 = py_ev.getattr("depth")?.extract()?;
 
     let prev_events: Vec<String> = py_ev.call_method0("prev_event_ids")?.extract()?;
-    let auth_events: Vec<String> = py_ev.call_method0("auth_event_ids")?.extract()?;
     let prev_state_events: Vec<String> = py_ev
         .getattr("prev_state_events")
         .and_then(|value| value.extract())
@@ -509,7 +515,7 @@ fn py_to_lean_event(py_ev: &Bound<'_, PyAny>) -> PyResult<LeanEvent<String, Reso
     let auth_events = if msc4242_state_dags {
         prev_state_events
     } else {
-        auth_events
+        py_ev.call_method0("auth_event_ids")?.extract()?
     };
     let rejected_reason: Option<String> = py_ev.getattr("rejected_reason")?.extract()?;
     let soft_failed: bool = py_ev
@@ -545,7 +551,7 @@ fn py_to_lean_event(py_ev: &Bound<'_, PyAny>) -> PyResult<LeanEvent<String, Reso
     })
 }
 
-/// Resolve the conflicted set on top of `base_state` using the v2 lattice fold.
+/// Resolve the conflicted set on top of `base_state` using the v2 iterative sort.
 ///
 /// `base_state` is the starting state the conflicted events are applied to (for
 /// v2 this is the restricted `base_state` the Python resolver also uses, not the
@@ -562,7 +568,7 @@ fn py_to_lean_event(py_ev: &Bound<'_, PyAny>) -> PyResult<LeanEvent<String, Reso
         state_res_version = 2,
     )
 )]
-pub fn resolve_v2_via_lattice_fold<'py>(
+pub fn resolve_v2_via_iterative_sort<'py>(
     py: Python<'py>,
     base_state: Bound<'py, PyDict>,
     conflicted_event_ids: Bound<'py, PyAny>,
@@ -597,16 +603,46 @@ fn parse_event_map(
     Ok(parsed_events)
 }
 
-/// Pick the rezzy algorithm: rezzy's own mapping from the room version when it
-/// recognises it (this is how MSC4242 gets V2.2, which Synapse calls v2.1), and
-/// otherwise Synapse's `StateResolutionVersions` value, so room versions rezzy
-/// has never heard of (e.g. `org.matrix.msc3757.10`) resolve as before.
+const HYDRA_V11: &str = "org.matrix.hydra.11";
+
+/// Rules for `org.matrix.hydra.11`, the unstable identifier for what became room
+/// version 12. Rezzy only knows the stable identifier, and its auth checks
+/// reject every event in a room whose version they do not recognise.
+#[derive(Clone, Copy)]
+struct Hydra;
+
+impl Rules for Hydra {
+    fn lookup(room_version: &str) -> Option<&'static RoomVersionSpec> {
+        lookup_any(if room_version == HYDRA_V11 {
+            "12"
+        } else {
+            room_version
+        })
+    }
+}
+
+/// Pick the rezzy algorithm from the room version (this is how MSC4242 gets
+/// V2.2, which Synapse calls v2.1). `state_res_version` is only used when no
+/// room version is given.
+///
+/// A room version rezzy does not know is an error: its auth checks would reject
+/// every event, silently dropping all the conflicted state.
 fn rezzy_state_res_version(
     room_version: Option<&str>,
     state_res_version: i32,
 ) -> PyResult<StateResVersion> {
-    if let Some(version) = room_version.and_then(StateResVersion::from_room_version) {
-        return Ok(version);
+    if let Some(room_version) = room_version {
+        let spec = Hydra::lookup(room_version).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "room version {room_version} is not supported by the Rust state resolver"
+            ))
+        })?;
+        if spec.resolver == cdo::VERSION {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "unsupported CDO state resolution version",
+            ));
+        }
+        return Ok(spec.resolver);
     }
     match state_res_version {
         2 => Ok(StateResVersion::V2),
@@ -646,12 +682,22 @@ fn resolve_v2_from_parsed_events<'py>(
     // its identifier to the V2.2 state-DAG algorithm.
     let rezzy_version = rezzy_state_res_version(room_version, state_res_version)?;
     let resolved = py.detach(|| {
-        resolve_semilattice_fold(
+        let mut pl_cache = HashMap::new();
+        let empty_key = String::new();
+        let inputs = IterativeInputs::new(
             &base_state_map,
             &conflicted_events,
             parsed_events,
             rezzy_version,
-        )
+            &mut pl_cache,
+            &empty_key,
+        );
+        match room_version {
+            Some(HYDRA_V11) => resolve_iterative_sort_rules(Hydra, inputs),
+            Some("tk.nutra.cygnus.12") => resolve_iterative_sort_rules(Cygnus, inputs),
+            Some("org.matrix.msc3389.10") => resolve_iterative_sort_rules(Msc3389, inputs),
+            _ => rezzy::with_rules!(rezzy_version, rules => resolve_iterative_sort_rules(rules, inputs)),
+        }
     });
 
     let py_resolved = PyDict::new(py);
@@ -670,7 +716,7 @@ pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
         &child_module
     )?)?;
     child_module.add_function(wrap_pyfunction!(
-        resolve_v2_via_lattice_fold,
+        resolve_v2_via_iterative_sort,
         &child_module
     )?)?;
     m.add_submodule(&child_module)?;
@@ -749,7 +795,7 @@ mod tests {
             assert_eq!(content.get_event_power_level("m.room.name"), Some(50));
             assert_eq!(content.get_creator(), Some("@a:test"));
             assert!(content.has_additional_creator("@b:test"));
-            assert!(content.additional_creators_are_valid());
+            assert!(content.additional_creators_are_valid(false));
         }
     }
 
@@ -795,7 +841,21 @@ mod tests {
             .expect("valid event content");
         let valid = ResolverContent::SharedValue(Arc::new(valid));
         let invalid = ResolverContent::SharedValue(Arc::new(invalid));
-        assert!(valid.additional_creators_are_valid());
-        assert!(!invalid.additional_creators_are_valid());
+        assert!(valid.additional_creators_are_valid(false));
+        assert!(!invalid.additional_creators_are_valid(false));
+    }
+
+    #[test]
+    fn resolver_content_checks_principal_identifiers_for_cygnus() {
+        let principal: Value = serde_json::from_str(r#"{"additional_creators":["@abc_DEF-123"]}"#)
+            .expect("valid event content");
+        let mxid: Value = serde_json::from_str(r#"{"additional_creators":["@a:test"]}"#)
+            .expect("valid event content");
+        let principal = ResolverContent::SharedValue(Arc::new(principal));
+        let mxid = ResolverContent::SharedValue(Arc::new(mxid));
+
+        assert!(principal.additional_creators_are_valid(true));
+        assert!(!mxid.additional_creators_are_valid(true));
+        assert!(mxid.additional_creators_are_valid(false));
     }
 }

@@ -18,8 +18,9 @@
 #
 #
 import io
+import itertools
 from typing import Any, Generator
-from unittest.mock import ANY, Mock, create_autospec
+from unittest.mock import ANY, Mock, create_autospec, patch
 
 from netaddr import IPSet
 from parameterized import parameterized
@@ -35,8 +36,10 @@ from twisted.web.http_headers import Headers
 
 from synapse.api.errors import HttpResponseException, RequestSendFailed
 from synapse.api.ratelimiting import Ratelimiter
+from synapse.api.room_versions import RoomVersions
 from synapse.config._base import ConfigError
 from synapse.config.ratelimiting import RatelimitSettings
+from synapse.federation.transport.client import TransportLayerClient
 from synapse.http.matrixfederationclient import (
     ByteParser,
     MatrixFederationHttpClient,
@@ -512,6 +515,129 @@ class FederationClientTests(HomeserverTestCase):
         self.assertIsInstance(f.value, RequestSendFailed)
         self.assertTrue(f.value.can_retry)
         self.assertIsInstance(f.value.inner_exception, defer.TimeoutError)
+
+    @parameterized.expand(
+        itertools.product(
+            ["get_room_state_ids", "get_room_state"], ["headers", "body"], [True, False]
+        )
+    )
+    def test_state_request_with_short_timeout_does_not_back_off(
+        self, method: str, stage: str, short_timeout: bool
+    ) -> None:
+        """A server which is too slow for a caller in a hurry is not down."""
+        self.reactor.lookups["slow"] = "1.2.3.4"
+        transport = TransportLayerClient(self.hs)
+        kwargs: dict[str, Any] = {"timeout": 10_000} if short_timeout else {}
+        if method == "get_room_state":
+            kwargs["room_version"] = RoomVersions.V10
+        d = defer.ensureDeferred(
+            getattr(transport, method)(
+                destination="slow:8008", room_id="!r:slow", event_id="$e", **kwargs
+            )
+        )
+        self.pump()
+        if stage == "body":
+            client = self.reactor.tcpClients[0][2].buildProtocol(None)
+            assert client is not None
+            client.makeConnection(Mock())
+            client.dataReceived(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+            )
+        # Long enough for every attempt.
+        for _ in range(200):
+            self.reactor.advance(30)
+        self.assertIsInstance(self.failureResultOf(d).value, RequestSendFailed)
+
+        timings = self.get_success(
+            self.hs.get_datastores().main.get_destination_retry_timings("slow:8008")
+        )
+        self.assertEqual(timings is None, short_timeout)
+
+    @parameterized.expand(
+        itertools.product(
+            ["get_json", "post_json", "delete_json", "put_json", "send_direct_request"],
+            [True, False],
+            [True, False],
+        )
+    )
+    def test_backoff_waits_for_the_body(
+        self, method: str, good_body: bool, ignore_backoff: bool
+    ) -> None:
+        """Response headers alone don't clear a backoff: the body must parse too."""
+        store = self.hs.get_datastores().main
+        interval = 2 * self.hs.config.federation.destination_min_retry_interval_ms
+        self.get_success(
+            store.set_destination_retry_timings("testserv:8008", 1, 1, interval)
+        )
+        # Let the backoff run out, so that we may try again.
+        self.reactor.advance(interval / 1000 + 1)
+
+        if method == "send_direct_request":
+            # This always ignores the backoff.
+            ignore_backoff = True
+            request = self.cl.send_direct_request("GET", "testserv:8008", "foo/bar")
+        else:
+            request = getattr(self.cl, method)(
+                "testserv:8008", "foo/bar", ignore_backoff=ignore_backoff
+            )
+        with patch.object(
+            self.hs.get_notifier(), "notify_remote_server_up"
+        ) as server_up:
+            d = defer.ensureDeferred(request)
+            self.pump()
+            client = self.reactor.tcpClients[0][2].buildProtocol(None)
+            assert client is not None
+            client.makeConnection(Mock())
+            body = b"{}" if good_body else b"{!"
+            client.dataReceived(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: 2\r\n\r\n" + body
+            )
+            self.pump()
+            if good_body:
+                self.assertEqual(self.successResultOf(d), {})
+            else:
+                self.assertIsInstance(self.failureResultOf(d).value, RequestSendFailed)
+
+        timings = self.get_success(store.get_destination_retry_timings("testserv:8008"))
+        self.assertEqual(server_up.called, good_body)
+        if good_body:
+            self.assertIsNone(timings)
+            return
+        assert timings is not None
+        self.assertEqual(timings.failure_ts, 1)
+        if ignore_backoff:
+            self.assertEqual(timings.retry_interval, interval)
+        else:
+            self.assertGreater(timings.retry_interval, interval)
+
+    def test_body_failure_after_another_request_clears_backoff(self) -> None:
+        store = self.hs.get_datastores().main
+        minimum = self.hs.config.federation.destination_min_retry_interval_ms
+        interval = minimum * 4
+        self.get_success(
+            store.set_destination_retry_timings("testserv:8008", 1, 1, interval)
+        )
+        self.reactor.advance(interval / 1000 + 1)
+        d = defer.ensureDeferred(self.cl.get_json("testserv:8008", "foo/bar"))
+        self.pump()
+        client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
+        client.makeConnection(Mock())
+        client.dataReceived(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Content-Length: 2\r\n\r\n"
+        )
+        self.pump()
+        self.get_success(
+            store.set_destination_retry_timings("testserv:8008", None, 0, 0)
+        )
+        client.dataReceived(b"{!")
+        self.pump()
+        self.assertIsInstance(self.failureResultOf(d).value, RequestSendFailed)
+        timings = self.get_success(store.get_destination_retry_timings("testserv:8008"))
+        assert timings is not None
+        self.assertEqual(timings.retry_interval, minimum)
 
     def test_client_requires_trailing_slashes(self) -> None:
         """

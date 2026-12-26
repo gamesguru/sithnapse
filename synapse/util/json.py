@@ -85,3 +85,49 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 strict_json_decoder = json.JSONDecoder(
     parse_constant=_reject_invalid_json, object_pairs_hook=_reject_duplicate_keys
 )
+
+
+class _DuplicateKeysObject(dict[str, Any]):
+    """An object decoded from JSON which contained the same key more than once."""
+
+
+def _mark_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build an object from its key/value pairs, marking it if any key is repeated."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        return _DuplicateKeysObject(result)
+    return result
+
+
+# Like `strict_json_decoder`, but marks objects with duplicate keys rather than
+# rejecting the whole document. For documents holding several independent values,
+# where a malformed one should not affect the others. Callers must check for
+# duplicates with `is_duplicate_keys_object` or `contains_duplicate_keys`.
+duplicate_marking_json_decoder = json.JSONDecoder(
+    parse_constant=_reject_invalid_json, object_pairs_hook=_mark_duplicate_keys
+)
+
+
+def is_duplicate_keys_object(value: object) -> bool:
+    """Whether `value` is itself an object which contained duplicate keys.
+
+    Only works on values from `duplicate_marking_json_decoder`.
+    """
+    return isinstance(value, _DuplicateKeysObject)
+
+
+def contains_duplicate_keys(value: object) -> bool:
+    """Whether `value`, or anything inside it, is an object with duplicate keys.
+
+    Only works on values from `duplicate_marking_json_decoder`.
+    """
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if is_duplicate_keys_object(item):
+            return True
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False

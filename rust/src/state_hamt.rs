@@ -16,43 +16,29 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use hmac::{Hmac, KeyInit, Mac};
+use mtxdb::DigestAlgorithm;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule, PyModuleMethods};
 use rezzy::{
     hamt::{HamtNode, NodeRef, PersistedInternalNode, RootHandle, StateGroupId, StructuralHash},
     incremental::LtHash,
 };
-use sha2::{Digest, Sha256};
 
-type HmacSha256 = Hmac<Sha256>;
 type RootHandleParts = ([u8; 32], [u8; 32]);
 type PersistedNodeBytes = (StructuralHash, Vec<u8>);
 type BuiltRoot = (RootHandleParts, Vec<PersistedNodeBytes>);
 type PyRootHandleParts = (Vec<u8>, Vec<u8>);
 type PyPersistedNodeBytes = (Vec<u8>, Vec<u8>);
 type PyBuiltRoot = (PyRootHandleParts, Vec<PyPersistedNodeBytes>);
-type PyTypedRootDirEntry = (String, Vec<u8>);
-type PyBuiltTypedRoot = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<PyPersistedNodeBytes>);
-type PyDecodedTypedRoot = (Vec<u8>, Vec<u8>, Vec<PyTypedRootDirEntry>);
 type PyBuiltRootWithLattice = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<PyPersistedNodeBytes>);
 type PyStateUpdate = (String, String, Option<String>);
 type PyAppliedStateUpdate = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<PyPersistedNodeBytes>);
 type PyApplyOutcome = (Option<PyAppliedStateUpdate>, Vec<Vec<u8>>);
-type PyBuiltTypedRootWithLattice = (
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<PyPersistedNodeBytes>,
-);
-type PyApplyTypedOutcome = (Option<PyAppliedStateUpdate>, Vec<Vec<u8>>);
 type PyStateEntry = (String, String, String);
 type MaterializationNodes = HashMap<StructuralHash, Arc<HamtNode<String, String>>>;
 type PyReachabilityAudit = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 type PyStateLookup = (Vec<PyStateEntry>, Vec<Vec<u8>>);
 
-const TYPED_ROOT_FORMAT: u8 = 0x02;
 const PACKED_ENTRIES_FORMAT: u8 = 1;
 
 trait StateEntrySink {
@@ -109,161 +95,6 @@ impl StateEntrySink for PackedEntrySink {
     }
 }
 
-/// The compact directory at the root of a typed state HAMT. The directory is
-/// sorted by event type and points at one state_key -> event_id HAMT per type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TypedRoot {
-    /// Local structural identity of the typed directory itself (room-keyed,
-    /// derived from the public room ID via HMAC-SHA256, used only to skip an
-    /// unchanged directory across reloads — never compared across servers and
-    /// never used as the state-group identity).
-    pub structural_hash: StructuralHash,
-    /// The cross-server, deduplicable state-group identifier: the unkeyed
-    /// `LtHash` digest over the same logical `(event_type, state_key,
-    /// event_id)` entries the flat HAMT root would hash, exactly as
-    /// `RootHandle::state_group_id` does for the flat path. This MUST NOT be
-    /// derived from the keyed `structural_hash` of subtrees.
-    pub state_group_id: StateGroupId,
-    pub directory: Vec<(String, StructuralHash)>,
-}
-
-impl TypedRoot {
-    pub(crate) fn encode_v1(&self) -> Result<Vec<u8>, String> {
-        let count = u16::try_from(self.directory.len())
-            .map_err(|_| "typed root has too many event types".to_owned())?;
-        let mut bytes = Vec::new();
-        bytes.push(TYPED_ROOT_FORMAT);
-        bytes.extend_from_slice(&self.structural_hash);
-        bytes.extend_from_slice(&self.state_group_id);
-        bytes.extend_from_slice(&count.to_le_bytes());
-        for (event_type, hash) in &self.directory {
-            let event_type_bytes = event_type.as_bytes();
-            let len = u16::try_from(event_type_bytes.len())
-                .map_err(|_| "event type is too long for typed root".to_owned())?;
-            bytes.extend_from_slice(&len.to_le_bytes());
-            bytes.extend_from_slice(event_type_bytes);
-            bytes.extend_from_slice(hash);
-        }
-        Ok(bytes)
-    }
-
-    pub(crate) fn decode_v1(bytes: &[u8]) -> Result<Self, String> {
-        let mut cursor = 0usize;
-        let take = |cursor: &mut usize, count: usize| -> Result<&[u8], String> {
-            let end = cursor
-                .checked_add(count)
-                .ok_or_else(|| "typed root length overflow".to_owned())?;
-            let value = bytes
-                .get(*cursor..end)
-                .ok_or_else(|| "truncated typed root".to_owned())?;
-            *cursor = end;
-            Ok(value)
-        };
-        if take(&mut cursor, 1)?[0] != TYPED_ROOT_FORMAT {
-            return Err("not a typed HAMT root".to_owned());
-        }
-        let structural_hash: StructuralHash = take(&mut cursor, 32)?.try_into().unwrap();
-        let state_group_id: StateGroupId = take(&mut cursor, 32)?.try_into().unwrap();
-        let count = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap());
-        let mut directory = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            let len = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap());
-            let event_type = std::str::from_utf8(take(&mut cursor, len as usize)?)
-                .map_err(|_| "typed root event type is not UTF-8".to_owned())?
-                .to_owned();
-            let hash: StructuralHash = take(&mut cursor, 32)?.try_into().unwrap();
-            directory.push((event_type, hash));
-        }
-        if cursor != bytes.len() {
-            return Err("trailing bytes in typed root".to_owned());
-        }
-        if directory.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return Err("typed root directory is not strictly sorted".to_owned());
-        }
-        Ok(Self {
-            structural_hash,
-            state_group_id,
-            directory,
-        })
-    }
-}
-
-fn typed_subtree_key(room_key: &[u8; 32], event_type: &str) -> [u8; 32] {
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(room_key).expect("HMAC key is valid");
-    mac.update(b"typed-state-subtree:");
-    mac.update(event_type.as_bytes());
-    mac.finalize().into_bytes().into()
-}
-
-fn typed_root_hash(room_key: &[u8; 32], directory: &[(String, StructuralHash)]) -> StructuralHash {
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(room_key).expect("HMAC key is valid");
-    mac.update(b"typed-state-root:");
-    for (event_type, hash) in directory {
-        mac.update(&(event_type.len() as u32).to_le_bytes());
-        mac.update(event_type.as_bytes());
-        mac.update(hash);
-    }
-    let digest = mac.finalize().into_bytes();
-    digest.into()
-}
-
-fn build_typed_root_and_nodes(
-    room_id: &str,
-    entries: Vec<(String, String, String)>,
-) -> Result<(TypedRoot, Vec<PersistedNodeBytes>), String> {
-    let (root, _lattice, nodes) = build_typed_root_nodes_and_lattice(room_id, entries)?;
-    Ok((root, nodes))
-}
-
-/// Same as [`build_typed_root_and_nodes`], but also returns the full,
-/// retained `LtHash` lattice — not just its collapsed `state_group_id`
-/// digest — so a caller can later apply incremental updates against this
-/// typed root via [`apply_typed_state_updates_impl`], mirroring
-/// [`build_root_handle_nodes_and_lattice`] for the flat path.
-fn build_typed_root_nodes_and_lattice(
-    room_id: &str,
-    entries: Vec<(String, String, String)>,
-) -> Result<(TypedRoot, LtHash, Vec<PersistedNodeBytes>), String> {
-    let room_key = room_typed_key(room_id);
-    let mut by_type: std::collections::BTreeMap<String, Vec<(String, String)>> =
-        std::collections::BTreeMap::new();
-    // The state-group identity is the unkeyed LtHash lattice over every
-    // logical (event_type, state_key, event_id) entry — this must match the
-    // flat path bit-for-bit (see build_root_handle_and_nodes), since LtHash's
-    // addition is commutative/associative: summing it here, partitioned by
-    // type, is provably identical to summing it there over the flat list, as
-    // long as every entry contributes exactly once via the same `insert()`
-    // encoding. It is NOT derived from the (keyed) subtree structural hashes.
-    let mut lattice = LtHash::default();
-    for (event_type, state_key, event_id) in &entries {
-        lattice.insert(event_type, state_key, event_id);
-    }
-    for (event_type, state_key, event_id) in entries {
-        by_type
-            .entry(event_type)
-            .or_default()
-            .push((state_key, event_id));
-    }
-
-    let mut directory = Vec::with_capacity(by_type.len());
-    let mut nodes = Vec::new();
-    let mut seen = HashSet::new();
-    for (event_type, type_entries) in by_type {
-        let subtree_key = typed_subtree_key(&room_key, &event_type);
-        let subtree = rezzy::hamt::build_hamt(&subtree_key, type_entries)
-            .map_err(|e| format!("Failed to build typed HAMT subtree: {e:?}"))?;
-        let subtree_hash = subtree.structural_hash;
-        collect_persisted_nodes(subtree, &mut seen, &mut nodes);
-        directory.push((event_type, subtree_hash));
-    }
-    let root = TypedRoot {
-        structural_hash: typed_root_hash(&room_key, &directory),
-        state_group_id: rezzy::hamt::state_group_id_from_lthash(&lattice),
-        directory,
-    };
-    Ok((root, lattice, nodes))
-}
-
 #[must_use]
 /// Return the canonical rezzy structural namespace for a room.
 ///
@@ -271,13 +102,6 @@ fn build_typed_root_nodes_and_lattice(
 /// Matrix state HAMT it is the canonical room ID itself, not a digest of it.
 pub fn room_structural_key_raw(room_id: &str) -> Vec<u8> {
     room_id.as_bytes().to_vec()
-}
-
-/// The typed-root directory uses HMAC-SHA256 as its private subtree namespace
-/// and therefore still needs a fixed-width key. This is separate from the
-/// canonical flat HAMT structural key above.
-fn room_typed_key(room_id: &str) -> [u8; 32] {
-    Sha256::digest(room_id.as_bytes()).into()
 }
 
 /// Derive a fixed-width, room-scoped prefix used to lay out this room's HAMT
@@ -288,7 +112,8 @@ fn room_typed_key(room_id: &str) -> [u8; 32] {
 /// event)) -- already a uniformly-distributed digest -- so we decode it directly
 /// rather than hashing it again. For pre-MSC4291 versions the room ID is an
 /// opaque, low-entropy string (`!<random localpart>:<server_name>`), so we
-/// SHA-256 it and truncate the digest.
+/// hash it with BLAKE3 and truncate the digest. `mtxdb::state_hamt::room_hamt_prefix`
+/// is the same derivation, and the offline migration writes stores with it.
 ///
 /// Callers must pass the real `room_version.msc4291_room_ids_as_hashes` flag
 /// (the official per-room-version marker) rather than comparing version
@@ -325,8 +150,8 @@ pub fn room_hamt_prefix_raw(
         }
         prefix.copy_from_slice(&decoded[..PREFIX_LEN]);
     } else {
-        let full_key = room_typed_key(room_id);
-        prefix.copy_from_slice(&full_key[..PREFIX_LEN]);
+        let digest = DigestAlgorithm::Blake3.digest(room_id.as_bytes());
+        prefix.copy_from_slice(&digest[..PREFIX_LEN]);
     }
 
     Ok(prefix)
@@ -364,6 +189,22 @@ pub(crate) fn build_root_handle_and_nodes(
     Ok((root_handle_parts(&root_handle), nodes))
 }
 
+/// Reject duplicate `(event_type, state_key)` entries before building a root.
+/// `rezzy::hamt::build_hamt` resolves duplicate keys with "last value wins",
+/// while the `LtHash` lattice folds in every entry, so accepting duplicates
+/// would make `state_group_id` diverge from the materialized tree.
+fn ensure_unique_state_keys(entries: &[(String, String, String)]) -> Result<(), String> {
+    let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(entries.len());
+    for (event_type, state_key, _) in entries {
+        if !seen.insert((event_type, state_key)) {
+            return Err(format!(
+                "duplicate state key in state HAMT entries: ({event_type:?}, {state_key:?})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Same as [`build_root_handle_and_nodes`], but also returns the full,
 /// retained `LtHash` lattice — not just its collapsed `state_group_id`
 /// digest — so a caller can later apply incremental updates against this
@@ -373,6 +214,7 @@ fn build_root_handle_nodes_and_lattice(
     room_id: &str,
     entries: Vec<(String, String, String)>,
 ) -> Result<(RootHandle, LtHash, Vec<PersistedNodeBytes>), String> {
+    ensure_unique_state_keys(&entries)?;
     let structural_key = room_structural_key_raw(room_id);
     let mut lattice = LtHash::default();
     for (event_type, state_key, event_id) in &entries {
@@ -388,8 +230,7 @@ fn build_root_handle_nodes_and_lattice(
             )
         });
     let (root_handle, root_node) =
-        rezzy::hamt::build_hamt_root_handle(&structural_key, &lattice, entries)
-            .map_err(|e| format!("Failed to build HAMT root: {e:?}"))?;
+        rezzy::hamt::build_hamt_root_handle(&structural_key, &lattice, entries);
 
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
@@ -537,10 +378,8 @@ fn apply_flat_state_updates_impl(
                     Err(rezzy::hamt::HamtMutateError::Resolve(missing_hash)) => {
                         return Ok(ApplyOutcome::Missing(HashSet::from([missing_hash])));
                     }
-                    Err(rezzy::hamt::HamtMutateError::HashCollision { depth, bucket_size }) => {
-                        return Err(format!(
-                            "hash collision at depth {depth} with bucket size {bucket_size}"
-                        ));
+                    Err(rezzy::hamt::HamtMutateError::CorruptNode(reason)) => {
+                        return Err(format!("HAMT corrupt node: {reason}"));
                     }
                     Err(rezzy::hamt::HamtMutateError::MaxDepthExceeded { depth }) => {
                         return Err(format!("HAMT maximum depth exceeded at depth {depth}"));
@@ -589,197 +428,6 @@ fn apply_flat_state_updates_impl(
     Ok(ApplyOutcome::Applied(AppliedStateUpdate {
         structural_hash: root.structural_hash,
         state_group_id: rezzy::hamt::state_group_id_from_lthash(&lattice),
-        lattice_bytes: lattice_to_bytes(&lattice),
-        new_nodes,
-    }))
-}
-
-/// Result of applying updates to a typed root: the re-encoded `TypedRoot`
-/// bytes, its (recomputed) `state_group_id`, the updated retained lattice,
-/// and only the newly created subtree nodes.
-struct AppliedTypedStateUpdate {
-    typed_root_bytes: Vec<u8>,
-    state_group_id: StateGroupId,
-    lattice_bytes: Vec<u8>,
-    new_nodes: Vec<PersistedNodeBytes>,
-}
-
-/// Same [`ApplyOutcome`] split as the flat path: a resolver miss is
-/// retryable data, not an error.
-enum ApplyTypedOutcome {
-    Applied(AppliedTypedStateUpdate),
-    Missing(HashSet<StructuralHash>),
-}
-
-/// Applies a batch of single-key changes to an existing typed root by
-/// updating only the touched event types' subtrees via O(log₃₂ S_T)
-/// path-copying, and touching only their directory entries — not by
-/// rebuilding the whole typed structure from a full entry list. This is the
-/// typed-root analogue of [`apply_flat_state_updates_impl`]; doing anything
-/// less here (e.g. calling `build_typed_root` fresh from a materialized
-/// entry list on every update) would reintroduce the same O(S)-per-PDU tax
-/// this whole design exists to eliminate, just on the typed side instead of
-/// the flat side.
-///
-/// `nodes` must include, for every event type touched by `updates`, the
-/// nodes along the path(s) to the changed keys within that type's subtree
-/// (the subtree root at minimum) — not the whole typed structure. A type
-/// with no existing subtree (its first-ever entry) needs no prior nodes:
-/// `rezzy::hamt::build_hamt` with an empty entry list produces a valid
-/// empty root to insert into, so a brand-new event type is not a special
-/// case requiring a different code path.
-fn apply_typed_state_updates_impl(
-    room_id: &str,
-    typed_root_bytes: &[u8],
-    nodes: Vec<(Vec<u8>, Vec<u8>)>,
-    lattice_bytes: &[u8],
-    updates: Vec<(String, String, Option<String>)>,
-) -> Result<ApplyTypedOutcome, String> {
-    let room_key = room_typed_key(room_id);
-    let mut lattice = lattice_from_bytes(lattice_bytes)?;
-
-    let typed_root = TypedRoot::decode_v1(typed_root_bytes)?;
-
-    let expected_hash = typed_root_hash(&room_key, &typed_root.directory);
-    if typed_root.structural_hash != expected_hash {
-        return Err(format!(
-            "Typed root structural hash is corrupt: stored {:?}, \
-             recomputed {expected_hash:?}",
-            typed_root.structural_hash
-        ));
-    }
-    let expected_sg_id = rezzy::hamt::state_group_id_from_lthash(&lattice);
-    if typed_root.state_group_id != expected_sg_id {
-        return Err(format!(
-            "Typed root state_group_id is corrupt: stored {:?}, \
-             recomputed from lattice {expected_sg_id:?}",
-            typed_root.state_group_id
-        ));
-    }
-
-    let mut directory: std::collections::BTreeMap<String, StructuralHash> =
-        typed_root.directory.into_iter().collect();
-
-    // NOTE: unlike `apply_flat_state_updates_impl`, these nodes cannot be
-    // verified against a single key here: each belongs to a specific
-    // event_type's subtree, hashed under that type's `typed_subtree_key`
-    // (derived from `room_key` -- see below), not `room_key` itself, and
-    // `nodes` carries no per-entry type tag to pick the right one. Doing this
-    // properly would mean walking `directory` (type -> subtree root hash) and
-    // assigning each node to a type via BFS from its subtree root before
-    // decoding it, rather than decoding this flat list up front.
-    let mut node_map: HashMap<StructuralHash, Arc<HamtNode<String, String>>> = HashMap::new();
-    for (hash_bytes, node_bytes) in nodes {
-        let hash = structural_hash_from_slice(&hash_bytes)?;
-        let node = decode_persisted_node_unverified(&node_bytes, hash)?;
-        node_map.insert(hash, node);
-    }
-    let known: HashSet<StructuralHash> = node_map.keys().copied().collect();
-
-    let mut by_type: std::collections::BTreeMap<String, Vec<(String, Option<String>)>> =
-        std::collections::BTreeMap::new();
-    for (event_type, state_key, new_event_id) in updates {
-        by_type
-            .entry(event_type)
-            .or_default()
-            .push((state_key, new_event_id));
-    }
-
-    let mut seen_new = HashSet::new();
-    let mut new_nodes = Vec::new();
-
-    for (event_type, type_updates) in by_type {
-        let subtree_key = typed_subtree_key(&room_key, &event_type);
-
-        let mut subtree_root = match directory.get(&event_type) {
-            Some(hash) => match node_map.get(hash).cloned() {
-                Some(node) => node,
-                None => return Ok(ApplyTypedOutcome::Missing(HashSet::from([*hash]))),
-            },
-            None => rezzy::hamt::build_hamt(&subtree_key, Vec::<(String, String)>::new())
-                .map_err(|e| format!("Failed to build empty typed subtree: {e:?}"))?,
-        };
-
-        for (state_key, new_event_id) in type_updates {
-            let mut resolver =
-                |hash: &StructuralHash| -> Result<Arc<HamtNode<String, String>>, StructuralHash> {
-                    node_map.get(hash).cloned().ok_or(*hash)
-                };
-
-            macro_rules! handle_typed_mutate_err {
-                ($result:expr) => {
-                    match $result {
-                        Ok(pair) => pair,
-                        Err(rezzy::hamt::HamtMutateError::Resolve(missing_hash)) => {
-                            return Ok(ApplyTypedOutcome::Missing(HashSet::from([missing_hash])));
-                        }
-                        Err(rezzy::hamt::HamtMutateError::HashCollision { depth, bucket_size }) => {
-                            return Err(format!(
-                                "hash collision at depth {depth} with bucket size {bucket_size}"
-                            ));
-                        }
-                        Err(rezzy::hamt::HamtMutateError::MaxDepthExceeded { depth }) => {
-                            return Err(format!("HAMT maximum depth exceeded at depth {depth}"));
-                        }
-                    }
-                };
-            }
-
-            match new_event_id {
-                Some(new_id) => {
-                    let (new_subtree_root, old_value) =
-                        handle_typed_mutate_err!(rezzy::hamt::insert(
-                            &subtree_root,
-                            &subtree_key,
-                            state_key.clone(),
-                            new_id.clone(),
-                            &mut resolver
-                        ));
-                    match old_value {
-                        Some(old) => lattice.replace(&event_type, &state_key, &old, &new_id),
-                        None => lattice.insert(&event_type, &state_key, &new_id),
-                    }
-                    subtree_root = new_subtree_root;
-                }
-                None => {
-                    let (new_subtree_root, old_value) =
-                        handle_typed_mutate_err!(rezzy::hamt::remove(
-                            &subtree_root,
-                            &subtree_key,
-                            state_key.as_str(),
-                            &mut resolver
-                        ));
-                    if let Some(old) = old_value {
-                        lattice.remove(&event_type, &state_key, &old);
-                    }
-                    subtree_root = new_subtree_root;
-                }
-            }
-            node_map.insert(subtree_root.structural_hash, subtree_root.clone());
-        }
-
-        if subtree_root.datamap == 0 && subtree_root.nodemap == 0 {
-            // The subtree lost its last entry -- drop the directory entry
-            // entirely rather than keeping a pointer to an empty subtree.
-            directory.remove(&event_type);
-        } else {
-            directory.insert(event_type, subtree_root.structural_hash);
-        }
-        collect_new_persisted_nodes(subtree_root, &known, &mut seen_new, &mut new_nodes);
-    }
-
-    let directory: Vec<(String, StructuralHash)> = directory.into_iter().collect();
-    let new_root = TypedRoot {
-        structural_hash: typed_root_hash(&room_key, &directory),
-        state_group_id: rezzy::hamt::state_group_id_from_lthash(&lattice),
-        directory,
-    };
-    let state_group_id = new_root.state_group_id;
-    let typed_root_bytes = new_root.encode_v1()?;
-
-    Ok(ApplyTypedOutcome::Applied(AppliedTypedStateUpdate {
-        typed_root_bytes,
-        state_group_id,
         lattice_bytes: lattice_to_bytes(&lattice),
         new_nodes,
     }))
@@ -896,12 +544,14 @@ pub(crate) fn materialize_from_node_map(
             .ok_or_else(|| format!("Missing persisted HAMT node: {hash:02x?}"))
     };
 
-    root_node.visit_entries(&mut resolver, &mut |key, value| {
-        let (event_type, state_key): (String, String) = serde_json::from_str(key)
-            .map_err(|e| format!("Failed to decode HAMT state key: {e}"))?;
-        entries.push((event_type, state_key, value.clone()));
-        Ok::<(), String>(())
-    })?;
+    root_node
+        .visit_entries(&mut resolver, &mut |key, value| {
+            let (event_type, state_key): (String, String) = serde_json::from_str(key)
+                .map_err(|e| format!("Failed to decode HAMT state key: {e}"))?;
+            entries.push((event_type, state_key, value.clone()));
+            Ok::<(), String>(())
+        })
+        .map_err(|e| e.to_string())?;
 
     Ok(entries)
 }
@@ -924,20 +574,22 @@ fn pack_materialized_from_node_map(
             .cloned()
             .ok_or_else(|| format!("Missing persisted HAMT node: {hash:02x?}"))
     };
-    root_node.visit_entries(&mut resolver, &mut |key, value| {
-        let (event_type, state_key): (String, String) = serde_json::from_str(key)
-            .map_err(|e| format!("Failed to decode HAMT state key: {e}"))?;
-        for field in [&event_type, &state_key, value] {
-            let length = u32::try_from(field.len())
-                .map_err(|_| "state entry field is too long".to_owned())?;
-            output.extend_from_slice(&length.to_le_bytes());
-            output.extend_from_slice(field.as_bytes());
-        }
-        count = count
-            .checked_add(1)
-            .ok_or_else(|| "too many state entries".to_owned())?;
-        Ok::<(), String>(())
-    })?;
+    root_node
+        .visit_entries(&mut resolver, &mut |key, value| {
+            let (event_type, state_key): (String, String) = serde_json::from_str(key)
+                .map_err(|e| format!("Failed to decode HAMT state key: {e}"))?;
+            for field in [&event_type, &state_key, value] {
+                let length = u32::try_from(field.len())
+                    .map_err(|_| "state entry field is too long".to_owned())?;
+                output.extend_from_slice(&length.to_le_bytes());
+                output.extend_from_slice(field.as_bytes());
+            }
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| "too many state entries".to_owned())?;
+            Ok::<(), String>(())
+        })
+        .map_err(|e| e.to_string())?;
     output[1..5].copy_from_slice(&count.to_le_bytes());
     Ok(output)
 }
@@ -1126,100 +778,6 @@ pub fn apply_flat_state_updates(
     })
 }
 
-#[pyfunction]
-#[pyo3(text_signature = "(room_id, entries, /)")]
-pub fn build_typed_root(
-    room_id: &str,
-    entries: Vec<(String, String, String)>,
-) -> PyResult<PyBuiltTypedRoot> {
-    let (root, nodes) = build_typed_root_and_nodes(room_id, entries)
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-    let root_bytes = root
-        .encode_v1()
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-    Ok((
-        root.structural_hash.to_vec(),
-        root.state_group_id.to_vec(),
-        root_bytes,
-        nodes
-            .into_iter()
-            .map(|(hash, bytes)| (hash.to_vec(), bytes))
-            .collect(),
-    ))
-}
-
-#[pyfunction]
-#[pyo3(text_signature = "(room_id, entries, /)")]
-pub fn build_typed_root_with_lattice(
-    room_id: &str,
-    entries: Vec<(String, String, String)>,
-) -> PyResult<PyBuiltTypedRootWithLattice> {
-    let (root, lattice, nodes) = build_typed_root_nodes_and_lattice(room_id, entries)
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-    let root_bytes = root
-        .encode_v1()
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-    Ok((
-        root.structural_hash.to_vec(),
-        root.state_group_id.to_vec(),
-        lattice_to_bytes(&lattice),
-        root_bytes,
-        nodes
-            .into_iter()
-            .map(|(hash, bytes)| (hash.to_vec(), bytes))
-            .collect(),
-    ))
-}
-
-#[pyfunction]
-#[pyo3(text_signature = "(room_id, typed_root_bytes, nodes, lattice_bytes, updates, /)")]
-pub fn apply_typed_state_updates(
-    room_id: &str,
-    typed_root_bytes: Vec<u8>,
-    nodes: Vec<(Vec<u8>, Vec<u8>)>,
-    lattice_bytes: Vec<u8>,
-    updates: Vec<PyStateUpdate>,
-) -> PyResult<PyApplyTypedOutcome> {
-    let outcome =
-        apply_typed_state_updates_impl(room_id, &typed_root_bytes, nodes, &lattice_bytes, updates)
-            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-
-    Ok(match outcome {
-        ApplyTypedOutcome::Applied(applied) => (
-            Some((
-                applied.typed_root_bytes,
-                applied.state_group_id.to_vec(),
-                applied.lattice_bytes,
-                applied
-                    .new_nodes
-                    .into_iter()
-                    .map(|(hash, bytes)| (hash.to_vec(), bytes))
-                    .collect(),
-            )),
-            Vec::new(),
-        ),
-        ApplyTypedOutcome::Missing(missing) => (
-            None,
-            missing.into_iter().map(|hash| hash.to_vec()).collect(),
-        ),
-    })
-}
-
-#[pyfunction]
-#[pyo3(text_signature = "(root_bytes, /)")]
-pub fn decode_typed_root(root_bytes: Vec<u8>) -> PyResult<PyDecodedTypedRoot> {
-    let root =
-        TypedRoot::decode_v1(&root_bytes).map_err(pyo3::exceptions::PyValueError::new_err)?;
-    Ok((
-        root.structural_hash.to_vec(),
-        root.state_group_id.to_vec(),
-        root.directory
-            .into_iter()
-            .map(|(event_type, hash)| (event_type, hash.to_vec()))
-            .collect(),
-    ))
-}
-
 /// Materialize a state group's entries from already-fetched node bytes.
 ///
 /// Unlike [`lookup_state_entries`], this takes no `room_id`
@@ -1291,26 +849,14 @@ pub fn materialize_state_entries_packed(
 /// actually depends on.
 fn lookup_state_entries_impl<S: StateEntrySink>(
     structural_key: &[u8],
-    typed_key: &[u8; 32],
     root_node_bytes: &[u8],
     nodes: Vec<(StructuralHash, Vec<u8>)>,
     keys: &[(String, String)],
     sink: &mut S,
 ) -> Result<Vec<StructuralHash>, String> {
-    let typed_root = TypedRoot::decode_v1(root_node_bytes).ok();
-    let root_node = if typed_root.is_none() {
-        Some(decode_persisted_node_with_key(
-            root_node_bytes,
-            structural_key,
-        )?)
-    } else {
-        None
-    };
-    let root_hash = root_node.as_ref().map(|node| node.structural_hash);
-    let mut node_map = root_node
-        .as_ref()
-        .map(|node| HashMap::from([(node.structural_hash, node.clone())]))
-        .unwrap_or_default();
+    let root_node = decode_persisted_node_with_key(root_node_bytes, structural_key)?;
+    let root_hash = root_node.structural_hash;
+    let mut node_map = HashMap::from([(root_hash, root_node)]);
     let mut raw_bytes: HashMap<StructuralHash, Vec<u8>> = HashMap::new();
     for (hash, node_bytes) in nodes {
         let node = decode_persisted_node_unverified(&node_bytes, hash)?;
@@ -1318,77 +864,25 @@ fn lookup_state_entries_impl<S: StateEntrySink>(
         node_map.insert(hash, node);
     }
 
-    if let Some(typed_root) = typed_root {
-        let directory: HashMap<String, StructuralHash> =
-            typed_root.directory.iter().cloned().collect();
-        let mut missing = HashSet::new();
-        for (event_type, state_key) in keys {
-            let Some(subtree_root_hash) = directory.get(event_type) else {
-                continue;
-            };
-            // Typed subtrees are built from `(state_key, event_id)` pairs, so
-            // their HAMT key is the raw state key. The flat HAMT instead uses
-            // the JSON `(event_type, state_key)` tuple.
-            let encoded_key = state_key.clone();
-            let mut resolver = |hash: &StructuralHash| {
-                node_map.get(hash).cloned().ok_or_else(|| {
-                    missing.insert(*hash);
-                })
-            };
-            let Some(subtree_root) = node_map.get(subtree_root_hash) else {
-                missing.insert(*subtree_root_hash);
-                continue;
-            };
-            if let Ok(Some(event_id)) = subtree_root.search(
-                &typed_subtree_key(typed_key, event_type),
-                &encoded_key,
-                &mut resolver,
-            ) {
-                sink.push(event_type, state_key, &event_id)?;
-            }
+    let missing = lookup_from_node_map_into(&root_hash, structural_key, keys, &node_map, sink)?;
+    // Verify only nodes actually reachable from this root: the fetched batch can
+    // legitimately contain nodes for other rooms.
+    let mut seen = HashSet::from([root_hash]);
+    let mut stack = vec![root_hash];
+    while let Some(hash) = stack.pop() {
+        if let Some(bytes) = raw_bytes.get(&hash) {
+            decode_persisted_node_verified(bytes, structural_key, hash)?;
         }
-        for (event_type, subtree_root_hash) in typed_root.directory {
-            let subtree_key = typed_subtree_key(typed_key, &event_type);
-            let mut seen = HashSet::from([subtree_root_hash]);
-            let mut stack = vec![subtree_root_hash];
-            while let Some(hash) = stack.pop() {
-                if let Some(bytes) = raw_bytes.get(&hash) {
-                    decode_persisted_node_verified(bytes, &subtree_key, hash)?;
-                }
-                if let Some(node) = node_map.get(&hash) {
-                    for child in &node.children {
-                        let child_hash = child.structural_hash();
-                        if seen.insert(child_hash) {
-                            stack.push(child_hash);
-                        }
-                    }
+        if let Some(node) = node_map.get(&hash) {
+            for child in &node.children {
+                let child_hash = child.structural_hash();
+                if seen.insert(child_hash) {
+                    stack.push(child_hash);
                 }
             }
         }
-        Ok(missing.into_iter().collect())
-    } else {
-        let root_hash = root_hash.expect("flat root was decoded above");
-        let missing = lookup_from_node_map_into(&root_hash, structural_key, keys, &node_map, sink)?;
-        // A flat root uses the room structural key directly. As above, verify
-        // only nodes actually reachable from this root: the fetched batch can
-        // legitimately contain nodes for other rooms.
-        let mut seen = HashSet::from([root_hash]);
-        let mut stack = vec![root_hash];
-        while let Some(hash) = stack.pop() {
-            if let Some(bytes) = raw_bytes.get(&hash) {
-                decode_persisted_node_verified(bytes, structural_key, hash)?;
-            }
-            if let Some(node) = node_map.get(&hash) {
-                for child in &node.children {
-                    let child_hash = child.structural_hash();
-                    if seen.insert(child_hash) {
-                        stack.push(child_hash);
-                    }
-                }
-            }
-        }
-        Ok(missing.into_iter().collect())
     }
+    Ok(missing.into_iter().collect())
 }
 
 #[pyfunction]
@@ -1400,7 +894,6 @@ pub fn lookup_state_entries(
     keys: Vec<(String, String)>,
 ) -> PyResult<PyStateLookup> {
     let structural_key = room_structural_key_raw(room_id);
-    let typed_key = room_typed_key(room_id);
     let nodes = nodes
         .into_iter()
         .map(|(hash_bytes, node_bytes)| {
@@ -1410,15 +903,9 @@ pub fn lookup_state_entries(
     let mut sink = TupleEntrySink {
         entries: Vec::new(),
     };
-    let missing = lookup_state_entries_impl(
-        &structural_key,
-        &typed_key,
-        &root_node_bytes,
-        nodes,
-        &keys,
-        &mut sink,
-    )
-    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let missing =
+        lookup_state_entries_impl(&structural_key, &root_node_bytes, nodes, &keys, &mut sink)
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
     Ok((
         sink.entries,
         missing.into_iter().map(|hash| hash.to_vec()).collect(),
@@ -1436,7 +923,6 @@ pub fn lookup_state_entries_packed(
     keys: Vec<(String, String)>,
 ) -> PyResult<(Py<PyBytes>, Vec<Vec<u8>>)> {
     let structural_key = room_structural_key_raw(room_id);
-    let typed_key = room_typed_key(room_id);
     let nodes = nodes
         .into_iter()
         .map(|(hash_bytes, node_bytes)| {
@@ -1444,15 +930,9 @@ pub fn lookup_state_entries_packed(
         })
         .collect::<PyResult<Vec<_>>>()?;
     let mut sink = PackedEntrySink::new();
-    let missing = lookup_state_entries_impl(
-        &structural_key,
-        &typed_key,
-        &root_node_bytes,
-        nodes,
-        &keys,
-        &mut sink,
-    )
-    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let missing =
+        lookup_state_entries_impl(&structural_key, &root_node_bytes, nodes, &keys, &mut sink)
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
     let packed = sink
         .finish()
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
@@ -1567,13 +1047,6 @@ pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
         &child_module
     )?)?;
     child_module.add_function(wrap_pyfunction!(apply_flat_state_updates, &child_module)?)?;
-    child_module.add_function(wrap_pyfunction!(build_typed_root, &child_module)?)?;
-    child_module.add_function(wrap_pyfunction!(
-        build_typed_root_with_lattice,
-        &child_module
-    )?)?;
-    child_module.add_function(wrap_pyfunction!(apply_typed_state_updates, &child_module)?)?;
-    child_module.add_function(wrap_pyfunction!(decode_typed_root, &child_module)?)?;
     child_module.add_function(wrap_pyfunction!(materialize_state_entries, &child_module)?)?;
     child_module.add_function(wrap_pyfunction!(
         materialize_state_entries_packed,
@@ -1604,264 +1077,6 @@ mod tests {
         match outcome.expect(msg) {
             ApplyOutcome::Applied(applied) => applied,
             ApplyOutcome::Missing(missing) => panic!("unexpected missing nodes: {missing:02x?}"),
-        }
-    }
-
-    fn expect_applied_typed(
-        outcome: Result<ApplyTypedOutcome, String>,
-        msg: &str,
-    ) -> AppliedTypedStateUpdate {
-        match outcome.expect(msg) {
-            ApplyTypedOutcome::Applied(applied) => applied,
-            ApplyTypedOutcome::Missing(missing) => {
-                panic!("unexpected missing nodes: {missing:02x?}")
-            }
-        }
-    }
-
-    #[test]
-    fn apply_typed_state_updates_matches_full_rebuild_with_few_new_nodes() {
-        // The typed-root analogue of apply_flat_state_updates_matches_full_
-        // rebuild_with_few_new_nodes: a one-key replace against an existing
-        // typed root must converge on exactly what a full build_typed_root
-        // rebuild of the resulting state produces, and write only a small,
-        // depth-bounded number of new subtree nodes -- not O(S_T), and
-        // definitely not O(S).
-        let room_id = "!room:test.example";
-        let mut entries: Vec<(String, String, String)> = (0..300)
-            .map(|i| {
-                (
-                    "m.room.member".to_owned(),
-                    format!("@user-{i}:test.example"),
-                    format!("$original-{i}"),
-                )
-            })
-            .collect();
-        entries.push((
-            "m.room.create".to_owned(),
-            String::new(),
-            "$create".to_owned(),
-        ));
-        entries.push((
-            "m.room.power_levels".to_owned(),
-            String::new(),
-            "$pl".to_owned(),
-        ));
-
-        let (typed_root, lattice, nodes) =
-            build_typed_root_nodes_and_lattice(room_id, entries.clone())
-                .expect("initial typed root should build");
-        let total_node_count = nodes.len();
-        let typed_root_bytes = typed_root.encode_v1().expect("typed root should encode");
-
-        // --- Replace one existing key within the m.room.member subtree ---
-        let changed_key = "@user-150:test.example".to_owned();
-        let applied = expect_applied_typed(
-            apply_typed_state_updates_impl(
-                room_id,
-                &typed_root_bytes,
-                nodes.iter().map(|(h, b)| (h.to_vec(), b.clone())).collect(),
-                &lattice_to_bytes(&lattice),
-                vec![(
-                    "m.room.member".to_owned(),
-                    changed_key.clone(),
-                    Some("$replaced-150".to_owned()),
-                )],
-            ),
-            "incremental typed replace should apply",
-        );
-
-        assert!(
-            applied.new_nodes.len() < 10,
-            "expected a small, depth-bounded number of new subtree nodes for one \
-             changed key out of {} entries, got {}",
-            entries.len(),
-            applied.new_nodes.len()
-        );
-        assert!(
-            applied.new_nodes.len() < total_node_count,
-            "incremental typed update must not rewrite the whole structure"
-        );
-
-        let mut rebuilt_entries = entries.clone();
-        let idx = rebuilt_entries
-            .iter()
-            .position(|(_, sk, _)| sk == &changed_key)
-            .expect("changed key must exist in original entries");
-        rebuilt_entries[idx].2 = "$replaced-150".to_owned();
-        let (rebuilt_typed_root, _, _) =
-            build_typed_root_nodes_and_lattice(room_id, rebuilt_entries.clone())
-                .expect("full typed rebuild should build");
-
-        let applied_typed_root =
-            TypedRoot::decode_v1(&applied.typed_root_bytes).expect("applied root should decode");
-        assert_eq!(
-            applied_typed_root.structural_hash, rebuilt_typed_root.structural_hash,
-            "incrementally updated typed root must have the same directory structural_hash as \
-             a full rebuild of the resulting state"
-        );
-        assert_eq!(
-            applied_typed_root.directory, rebuilt_typed_root.directory,
-            "incrementally updated typed root must have the same per-type subtree hashes as a \
-             full rebuild of the resulting state"
-        );
-        assert_eq!(
-            applied.state_group_id, rebuilt_typed_root.state_group_id,
-            "incrementally updated typed root must have the same cross-server state_group_id \
-             as a full rebuild of the resulting state"
-        );
-
-        // --- Insert a state key for a brand-new event type (no prior subtree) ---
-        let applied_typed_root_bytes = applied.typed_root_bytes.clone();
-        let mut combined_nodes = nodes;
-        combined_nodes.extend(applied.new_nodes.clone());
-
-        let applied2 = expect_applied_typed(
-            apply_typed_state_updates_impl(
-                room_id,
-                &applied_typed_root_bytes,
-                combined_nodes
-                    .iter()
-                    .map(|(h, b)| (h.to_vec(), b.clone()))
-                    .collect(),
-                &applied.lattice_bytes,
-                vec![(
-                    "m.room.join_rules".to_owned(),
-                    String::new(),
-                    Some("$join_rules".to_owned()),
-                )],
-            ),
-            "incremental insert of a brand-new event type should apply",
-        );
-
-        let mut rebuilt_entries2 = rebuilt_entries;
-        rebuilt_entries2.push((
-            "m.room.join_rules".to_owned(),
-            String::new(),
-            "$join_rules".to_owned(),
-        ));
-        let (rebuilt_typed_root2, _, _) =
-            build_typed_root_nodes_and_lattice(room_id, rebuilt_entries2)
-                .expect("second full typed rebuild should build");
-        let applied_typed_root2 = TypedRoot::decode_v1(&applied2.typed_root_bytes)
-            .expect("second applied root should decode");
-
-        assert_eq!(
-            applied_typed_root2.directory, rebuilt_typed_root2.directory,
-            "adding a brand-new event type incrementally must match a full rebuild"
-        );
-        assert_eq!(applied2.state_group_id, rebuilt_typed_root2.state_group_id);
-    }
-
-    #[test]
-    fn apply_typed_state_updates_removes_empty_type_directory_entry() {
-        let room_id = "!room:test.example";
-        let entries = vec![
-            (
-                "m.room.create".to_owned(),
-                String::new(),
-                "$create".to_owned(),
-            ),
-            (
-                "m.room.join_rules".to_owned(),
-                String::new(),
-                "$join_rules".to_owned(),
-            ),
-        ];
-        let (typed_root, lattice, nodes) = build_typed_root_nodes_and_lattice(room_id, entries)
-            .expect("initial typed root should build");
-        assert!(
-            typed_root
-                .directory
-                .iter()
-                .any(|(event_type, _)| event_type == "m.room.join_rules"),
-            "initial directory should contain the removed event type"
-        );
-        let empty_subtree_hash = rezzy::hamt::build_hamt(
-            &typed_subtree_key(&room_typed_key(room_id), "m.room.join_rules"),
-            Vec::<(String, String)>::new(),
-        )
-        .expect("empty typed subtree should build")
-        .structural_hash;
-
-        let applied = expect_applied_typed(
-            apply_typed_state_updates_impl(
-                room_id,
-                &typed_root.encode_v1().expect("typed root should encode"),
-                nodes.iter().map(|(h, b)| (h.to_vec(), b.clone())).collect(),
-                &lattice_to_bytes(&lattice),
-                vec![("m.room.join_rules".to_owned(), String::new(), None)],
-            ),
-            "removing a type's final state entry should apply",
-        );
-        let applied_root =
-            TypedRoot::decode_v1(&applied.typed_root_bytes).expect("applied root should decode");
-
-        let (rebuilt_root, _, _) = build_typed_root_nodes_and_lattice(
-            room_id,
-            vec![(
-                "m.room.create".to_owned(),
-                String::new(),
-                "$create".to_owned(),
-            )],
-        )
-        .expect("full rebuild should build");
-
-        assert_eq!(applied_root.directory, rebuilt_root.directory);
-        assert_eq!(applied_root.structural_hash, rebuilt_root.structural_hash);
-        assert!(
-            !applied_root
-                .directory
-                .iter()
-                .any(|(event_type, _)| event_type == "m.room.join_rules"),
-            "an emptied subtree must not remain in the typed root directory"
-        );
-        assert!(
-            applied
-                .new_nodes
-                .iter()
-                .any(|(hash, _)| *hash == empty_subtree_hash),
-            "the emptied subtree remains an emitted immutable node"
-        );
-    }
-
-    #[test]
-    fn apply_typed_state_updates_reports_missing_node_for_retry() {
-        let room_id = "!room:test.example";
-        let entries: Vec<(String, String, String)> = (0..200)
-            .map(|i| {
-                (
-                    "m.room.member".to_owned(),
-                    format!("@user-{i}:test.example"),
-                    format!("${i}"),
-                )
-            })
-            .collect();
-        let (typed_root, lattice, _nodes) = build_typed_root_nodes_and_lattice(room_id, entries)
-            .expect("initial typed root should build");
-        let typed_root_bytes = typed_root.encode_v1().expect("typed root should encode");
-
-        let outcome = apply_typed_state_updates_impl(
-            room_id,
-            &typed_root_bytes,
-            Vec::new(), // deliberately withhold the subtree root and every path node
-            &lattice_to_bytes(&lattice),
-            vec![(
-                "m.room.member".to_owned(),
-                "@user-150:test.example".to_owned(),
-                Some("$replaced".to_owned()),
-            )],
-        )
-        .expect("should not be a hard error");
-
-        match outcome {
-            ApplyTypedOutcome::Missing(missing) => assert!(
-                !missing.is_empty(),
-                "expected at least one missing hash to retry with"
-            ),
-            ApplyTypedOutcome::Applied(_) => {
-                panic!("expected a Missing outcome when subtree nodes were withheld")
-            }
         }
     }
 
@@ -2126,6 +1341,11 @@ mod tests {
         assert_eq!(prefix1, prefix2);
         assert_ne!(prefix1, other_prefix);
         assert_eq!(prefix1.len(), 8);
+        // The mtxdb CLI converts and reads stores under the same prefix.
+        assert_eq!(
+            hex::encode(room_hamt_prefix_raw("!room:test.example", false).unwrap()),
+            "2fb55c933b8a960a"
+        );
     }
 
     #[test]
@@ -2173,118 +1393,11 @@ mod tests {
     }
 
     #[test]
-    fn typed_root_roundtrips_sorted_directory() {
-        let entries = vec![
-            (
-                "m.room.member".to_owned(),
-                "@alice:test".to_owned(),
-                "$1".to_owned(),
-            ),
-            ("m.room.create".to_owned(), "".to_owned(), "$2".to_owned()),
-        ];
-        let (root, nodes) =
-            build_typed_root_and_nodes("!room:test", entries).expect("typed root should build");
-        assert_eq!(root.directory[0].0, "m.room.create");
-        assert_eq!(root.directory[1].0, "m.room.member");
-        assert!(!nodes.is_empty());
-        let encoded = root.encode_v1().expect("typed root should encode");
-        assert_eq!(
-            TypedRoot::decode_v1(&encoded).expect("typed root should decode"),
-            root
-        );
-        assert_eq!(encoded[0], TYPED_ROOT_FORMAT);
-    }
-
-    #[test]
-    fn typed_root_state_group_id_matches_flat_root() {
-        // Same logical state, built two ways, must converge on the same
-        // cross-server state-group identity. The keyed structural hashes are
-        // expected to differ (flat vs. typed layouts are different local
-        // structures); state_group_id must not.
-        let room_id = "!room:test.example";
-        let entries = vec![
-            (
-                "m.room.member".to_owned(),
-                "@alice:test".to_owned(),
-                "$1".to_owned(),
-            ),
-            ("m.room.create".to_owned(), "".to_owned(), "$2".to_owned()),
-            (
-                "m.room.power_levels".to_owned(),
-                "".to_owned(),
-                "$3".to_owned(),
-            ),
-        ];
-
-        let (flat_parts, _) =
-            build_root_handle_and_nodes(room_id, entries.clone()).expect("flat root should build");
-        let (typed_root, _) =
-            build_typed_root_and_nodes(room_id, entries).expect("typed root should build");
-
-        let (_, flat_state_group_id) = flat_parts;
-        assert_eq!(
-            typed_root.state_group_id, flat_state_group_id,
-            "typed root's state_group_id must equal the flat root's for identical state"
-        );
-        assert_ne!(
-            flat_state_group_id, [0u8; 32],
-            "state_group_id must not be the digest of the zero lattice"
-        );
-    }
-
-    #[test]
-    fn typed_root_lookup_uses_subtree_namespace_before_flat_decode() {
-        let room_id = "!typed-lookup:test.example";
-        let entries = vec![
-            (
-                "m.room.member".to_owned(),
-                "@alice:test.example".to_owned(),
-                "$member".to_owned(),
-            ),
-            ("m.room.name".to_owned(), String::new(), "$name".to_owned()),
-        ];
-        let (root, _lattice, nodes) =
-            build_typed_root_nodes_and_lattice(room_id, entries).expect("typed root builds");
-        let mut sink = TupleEntrySink {
-            entries: Vec::new(),
-        };
-        let result = lookup_state_entries_impl(
-            &room_structural_key_raw(room_id),
-            &room_typed_key(room_id),
-            &root.encode_v1().expect("typed root encodes"),
-            nodes.into_iter().collect(),
-            &[("m.room.member".to_owned(), "@alice:test.example".to_owned())],
-            &mut sink,
-        )
-        .expect("typed lookup succeeds");
-        assert_eq!(
-            sink.entries,
-            vec![(
-                "m.room.member".to_owned(),
-                "@alice:test.example".to_owned(),
-                "$member".to_owned()
-            )]
-        );
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn typed_root_rejects_unsorted_directory() {
-        let root = TypedRoot {
-            structural_hash: [0u8; 32],
-            state_group_id: [0u8; 32],
-            directory: vec![("z".to_owned(), [1u8; 32]), ("a".to_owned(), [2u8; 32])],
-        };
-        let mut encoded = vec![TYPED_ROOT_FORMAT];
-        encoded.extend_from_slice(&root.structural_hash);
-        encoded.extend_from_slice(&root.state_group_id);
-        encoded.extend_from_slice(&2u16.to_le_bytes());
-        for (event_type, hash) in root.directory {
-            encoded.extend_from_slice(&(event_type.len() as u16).to_le_bytes());
-            encoded.extend_from_slice(event_type.as_bytes());
-            encoded.extend_from_slice(&hash);
-        }
-        assert!(TypedRoot::decode_v1(&encoded).is_err());
+    fn duplicate_state_keys_are_rejected() {
+        let entries: Vec<(String, String, String)> = ["$1", "$2"]
+            .map(|id| ("m.room.name".to_owned(), String::new(), id.to_owned()))
+            .into();
+        assert!(build_root_handle_and_nodes("!r:test", entries).is_err());
     }
 
     #[test]
@@ -2421,10 +1534,8 @@ mod tests {
             .1 = root_bytes.clone();
 
         let structural_key = room_structural_key_raw(room_id);
-        let typed_key = room_typed_key(room_id);
         assert!(lookup_state_entries_impl(
             &structural_key,
-            &typed_key,
             &root_bytes,
             nodes,
             &[],
@@ -2475,7 +1586,6 @@ mod tests {
             nodes.into_iter().chain(other_nodes).collect();
 
         let structural_key = room_structural_key_raw(room_id);
-        let typed_key = room_typed_key(room_id);
         let keys = vec![("m.room.name".to_owned(), "".to_owned())];
 
         let mut sink = TupleEntrySink {
@@ -2483,7 +1593,6 @@ mod tests {
         };
         let missing = lookup_state_entries_impl(
             &structural_key,
-            &typed_key,
             &root_node_bytes,
             combined_nodes,
             &keys,

@@ -27,6 +27,7 @@ from typing import (
     Mapping,
 )
 
+from synapse.handlers.worker_lock import NEW_EVENT_DURING_PURGE_LOCK_NAME
 from synapse.logging.context import nested_logging_context
 from synapse.metrics.background_process_metrics import wrap_as_background_process
 from synapse.storage.database import LoggingTransaction
@@ -60,11 +61,19 @@ class PurgeEventsStorageController:
         )
 
     async def purge_room(self, room_id: str) -> None:
-        """Deletes all record of a room"""
+        """Deletes all record of a room
+
+        Raises:
+            RuntimeError: If some of the room's data could not be deleted from mtxdb.
+                Everything else has been deleted. See `finish_purges`.
+        """
 
         with nested_logging_context(room_id):
             await self.stores.main.purge_room(room_id)
-            await self.stores.state.purge_room_state(room_id)
+            try:
+                await self.stores.main.finish_purges(room_id)
+            finally:
+                await self.stores.state.purge_room_state(room_id)
 
     async def purge_history(
         self, room_id: str, token: str, delete_local_events: bool
@@ -80,20 +89,28 @@ class PurgeEventsStorageController:
                 if True, we will delete local events as well as remote ones
                 (instead of just marking them as outliers and deleting their
                 state groups).
+
+        Raises:
+            RuntimeError: If some of the history could not be deleted from mtxdb.
+                Everything else has been deleted. See `finish_purges`.
         """
         with nested_logging_context(room_id):
-            state_groups = await self.stores.main.purge_history(
-                room_id, token, delete_local_events
-            )
+            # A backfilled event can arrive during the SQL purge or its later
+            # state-group cleanup. Keep event persistence out of the room until
+            # every purge decision based on the old event set is complete.
+            async with self.hs.get_worker_locks_handler().acquire_read_write_lock(
+                NEW_EVENT_DURING_PURGE_LOCK_NAME, room_id, write=True
+            ):
+                state_groups = await self.stores.main.purge_history(
+                    room_id, token, delete_local_events
+                )
+                await self.stores.main.finish_purges(room_id)
 
-            logger.info("[purge] finding state groups that can be deleted")
-            sg_to_delete = await self._find_unreferenced_groups(state_groups)
-
-            # Mark these state groups as pending deletion, they will actually
-            # get deleted automatically later.
-            await self.stores.state_deletion.mark_state_groups_as_pending_deletion(
-                sg_to_delete
-            )
+                if state_groups:
+                    # They will actually get deleted automatically later.
+                    await self.stores.state_deletion.mark_state_groups_as_pending_deletion(
+                        await self._find_unreferenced_groups(state_groups)
+                    )
 
     async def _find_unreferenced_groups(
         self,

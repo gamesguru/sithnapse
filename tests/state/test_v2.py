@@ -38,21 +38,23 @@ from twisted.internet import defer
 from synapse.api.constants import EventTypes, JoinRules, Membership
 from synapse.api.room_versions import (
     KNOWN_ROOM_VERSIONS,
+    EventFormatVersions,
     RoomVersion,
     RoomVersions,
     StateResolutionVersions,
 )
 from synapse.event_auth import auth_types_for_event
-from synapse.events import EventBase
+from synapse.events import EventBase, make_event_from_dict
 from synapse.state.v2 import (
     ConflictCache,
     _get_auth_chain_difference,
     _get_power_level_for_sender,
+    _resolve_conflicted_set,
     lexicographical_topological_sort,
     resolve_events_with_store,
 )
 from synapse.storage.databases.main.event_federation import StateDifference
-from synapse.types import EventID, StateMap
+from synapse.types import EventID, JsonDict, StateMap
 from synapse.util.duration import Duration
 
 from tests import unittest
@@ -644,7 +646,7 @@ class StateTestCase(unittest.TestCase):
 
     @unittest.skip_unless(HAVE_RUST_STATE_RES, "synapse_rust.state_res unavailable")
     def test_rust_used_on_miss_skipped_on_hit(self) -> None:
-        """A v2 conflict-cache miss invokes the Rust lattice fold; subsequent
+        """A v2 conflict-cache miss invokes the Rust iterative sort; subsequent
         hits (including when only unrelated unconflicted state differs) do not,
         while a different base state does."""
         import synapse.synapse_rust.state_res as rust_res
@@ -661,14 +663,14 @@ class StateTestCase(unittest.TestCase):
         # differ.
         under_ipower = [self._state("T1"), self._state("T2")]
 
-        real = rust_res.resolve_v2_via_lattice_fold
+        real = rust_res.resolve_v2_via_iterative_sort
         calls: list[Any] = []
 
         def spy(*args: Any, **kwargs: Any) -> Any:
             calls.append(args)
             return real(*args, **kwargs)
 
-        with mock.patch.object(rust_res, "resolve_v2_via_lattice_fold", spy):
+        with mock.patch.object(rust_res, "resolve_v2_via_iterative_sort", spy):
             self._resolve_with_cache(V2_ROOM, with_zara, conflict_cache)
             self.assertEqual(len(calls), 1, "cache miss should invoke Rust")
 
@@ -705,7 +707,7 @@ class StateTestCase(unittest.TestCase):
             raise RuntimeError("forced fallback for the Rust/Python parity test")
 
         python_cache: dict[bytes, StateMap[str]] = {}
-        with mock.patch.object(rust_res, "resolve_v2_via_lattice_fold", explode):
+        with mock.patch.object(rust_res, "resolve_v2_via_iterative_sort", explode):
             python_result = self._resolve_with_cache(V2_ROOM, state_sets, python_cache)
 
         # The fallback deliberately raises, so trial must not treat the
@@ -723,20 +725,20 @@ class StateTestCase(unittest.TestCase):
             )
             if room_version.state_res
             in (StateResolutionVersions.V2, StateResolutionVersions.V2_1)
+            and not room_version.msc3757_enabled
         ]
     )
     @unittest.skip_unless(HAVE_RUST_STATE_RES, "synapse_rust.state_res unavailable")
     def test_rust_accepts_every_room_version(self, room_version_id: str) -> None:
         """The Rust resolver must accept every room version that Synapse routes to
-        it, including ones rezzy has never heard of (it falls back to the
-        `state_res_version` number for those). Otherwise every resolution in such
+        it. Otherwise every resolution in such
         a room logs an error and silently drops to the slow Python path."""
         import synapse.synapse_rust.state_res as rust_res
 
         room_version = KNOWN_ROOM_VERSIONS.get(room_version_id, RoomVersions.MSC4242v12)
 
         self.assertEqual(
-            rust_res.resolve_v2_via_lattice_fold(
+            rust_res.resolve_v2_via_iterative_sort(
                 {},
                 [],
                 {},
@@ -747,27 +749,27 @@ class StateTestCase(unittest.TestCase):
         )
 
     @unittest.skip_unless(HAVE_RUST_STATE_RES, "synapse_rust.state_res unavailable")
-    def test_rust_rejects_unknown_room_version_and_state_res(self) -> None:
-        """With a room version rezzy does not know and no usable fallback number,
-        the Rust resolver refuses rather than guessing an algorithm."""
+    def test_rust_rejects_unknown_room_version(self) -> None:
+        """Rezzy's auth checks reject every event in a room whose version they do
+        not know, so the Rust resolver must refuse rather than return a result
+        without any of the conflicted state."""
         import synapse.synapse_rust.state_res as rust_res
 
         with self.assertRaises(ValueError):
-            rust_res.resolve_v2_via_lattice_fold(
-                {}, [], {}, room_version="not.a.room.version", state_res_version=99
+            rust_res.resolve_v2_via_iterative_sort(
+                {}, [], {}, room_version="not.a.room.version", state_res_version=2
             )
 
     @unittest.skip_unless(HAVE_RUST_STATE_RES, "synapse_rust.state_res unavailable")
-    def test_rust_used_for_room_version_unknown_to_rezzy(self) -> None:
+    def test_rust_used_for_hydra(self) -> None:
         """`HydraV11` is not a room version rezzy recognises. It must still be
-        resolved by Rust (via the `state_res_version` fallback), not by the
-        Python fallback."""
+        resolved by Rust (as room version 12), not by the Python fallback."""
         import synapse.synapse_rust.state_res as rust_res
 
         self._build_cache_scenario()
         state_sets = [self._state("PA", "T1"), self._state("PA", "T2")]
 
-        real = rust_res.resolve_v2_via_lattice_fold
+        real = rust_res.resolve_v2_via_iterative_sort
         results: list[Any] = []
 
         def spy(*args: Any, **kwargs: Any) -> Any:
@@ -776,10 +778,145 @@ class StateTestCase(unittest.TestCase):
             results.append(real(*args, **kwargs))
             return results[-1]
 
-        with mock.patch.object(rust_res, "resolve_v2_via_lattice_fold", spy):
+        with mock.patch.object(rust_res, "resolve_v2_via_iterative_sort", spy):
             self._resolve_with_cache(V21_ROOM, state_sets, {})
 
         self.assertEqual(len(results), 1, "expected exactly one Rust resolution")
+
+    @parameterized.expand(
+        [
+            (room_version.identifier,)
+            for room_version in KNOWN_ROOM_VERSIONS.values()
+            if room_version.state_res
+            in (StateResolutionVersions.V2, StateResolutionVersions.V2_1)
+            and room_version.event_format != EventFormatVersions.ROOM_V1_V2
+            and not room_version.msc4242_state_dags
+        ]
+    )
+    def test_conflicts_resolve_in_every_room_version(
+        self, room_version_id: str
+    ) -> None:
+        """Conflicted state must survive resolution in every room version, and
+        must match the Python resolver.
+
+        This uses real events, whose create event names the room version, as the
+        Rust resolver's auth checks depend on it.
+        """
+        room_version = KNOWN_ROOM_VERSIONS[room_version_id]
+        hydra = room_version.msc4291_room_ids_as_hashes
+        events: list[EventBase] = []
+
+        def add(
+            type: str,
+            state_key: str,
+            sender: str,
+            content: JsonDict,
+            auth_events: list[EventBase],
+        ) -> EventBase:
+            # The create event is implied in rooms where it determines the room ID.
+            if events and not hydra:
+                auth_events = [events[0], *auth_events]
+            event_dict = {
+                "type": type,
+                "state_key": state_key,
+                "sender": sender,
+                "content": content,
+                "auth_events": [e.event_id for e in auth_events],
+                "prev_events": [],
+                "depth": len(events) + 1,
+                "origin_server_ts": len(events) + 1,
+                "hashes": {},
+                "signatures": {},
+            }
+            if not hydra:
+                event_dict["room_id"] = ROOM_ID
+            elif events:
+                event_dict["room_id"] = events[0].room_id
+            event = make_event_from_dict(event_dict, room_version)
+            events.append(event)
+            return event
+
+        # Creators must not be listed in the power levels from v12.
+        users = {} if hydra else {ALICE: 100}
+        join = {"membership": Membership.JOIN}
+
+        create = add(
+            EventTypes.Create,
+            "",
+            ALICE,
+            {"creator": ALICE, "room_version": room_version_id},
+            [],
+        )
+        alice = add(EventTypes.Member, ALICE, ALICE, join, [])
+        power1 = add(
+            EventTypes.PowerLevels, "", ALICE, {"users": {**users, BOB: 50}}, [alice]
+        )
+        rules1 = add(
+            EventTypes.JoinRules, "", ALICE, {"join_rule": "public"}, [alice, power1]
+        )
+        bob = add(EventTypes.Member, BOB, BOB, join, [power1, rules1])
+        rules2 = add(
+            EventTypes.JoinRules, "", ALICE, {"join_rule": "invite"}, [alice, power1]
+        )
+        power2 = add(
+            EventTypes.PowerLevels,
+            "",
+            ALICE,
+            {"users": {**users, BOB: 60}},
+            [alice, power1],
+        )
+        topic1 = add(EventTypes.Topic, "", BOB, {"topic": "1"}, [bob, power1])
+        topic2 = add(EventTypes.Topic, "", ALICE, {"topic": "2"}, [alice, power2])
+        # Only MSC3757 lets Bob set state under a key that starts with his user ID.
+        owned = add("org.example.owned", BOB + "_x", BOB, {}, [bob, power1])
+
+        def state(*state_events: EventBase) -> StateMap[str]:
+            return {(e.type, e.state_key): e.event_id for e in state_events}
+
+        agreed = state(create, alice, bob)
+        state_sets = [
+            {**agreed, **state(power1, rules1, topic1, owned)},
+            {**agreed, **state(power2, rules2, topic2)},
+        ]
+        expected = {**agreed, **state(power2, rules2, topic2)}
+        if room_version.msc3757_enabled:
+            expected.update(state(owned))
+
+        def resolve() -> StateMap[str]:
+            event_map = {e.event_id: e for e in events}
+            return dict(
+                self.successResultOf(
+                    defer.ensureDeferred(
+                        resolve_events_with_store(
+                            FakeClock(),
+                            create.room_id,
+                            room_version,
+                            state_sets,
+                            event_map=event_map,
+                            state_res_store=TestStateResolutionStore(event_map),
+                        )
+                    )
+                )
+            )
+
+        self.assertEqual(resolve(), expected)
+
+        with mock.patch(
+            "synapse.state.v2._resolve_conflicted_set_with_rust",
+            lambda clock,
+            room_id,
+            version,
+            conflicted,
+            base,
+            _unconflicted,
+            event_map,
+            store: (
+                _resolve_conflicted_set(
+                    clock, room_id, version, conflicted, base, event_map, store
+                )
+            ),
+        ):
+            self.assertEqual(resolve(), expected)
 
     def build_event_graph(
         self,
@@ -1420,6 +1557,37 @@ class RustAuthChainDifferenceInputTestCase(unittest.TestCase):
     several container shapes and assert the answer never changes, which keeps
     both the exact-`dict` fast path and the `values()` fallback honest.
     """
+
+    def test_msc4242_resolver_does_not_require_calculated_auth_event_ids(self) -> None:
+        """MSC4242's Rust resolver uses prev_state_events, not auth_events."""
+        import synapse.synapse_rust.state_res as rust_res
+
+        room_version = RoomVersions.MSC4242v12
+        event = make_test_event(
+            {"state_key": ""},
+            room_version=room_version,
+            room_id="!msc4242:test",
+            type=EventTypes.Topic,
+            sender=ALICE,
+            origin_server_ts=1,
+            depth=1,
+            prev_state_events=[],
+            prev_events=[],
+            content={"topic": "topic"},
+        )
+
+        # The event deliberately has no calculated auth-event metadata. The
+        # MSC4242 resolver must take its graph edges from prev_state_events.
+        self.assertEqual(
+            rust_res.resolve_v2_via_iterative_sort(
+                {},
+                [],
+                {event.event_id: event},
+                room_version=room_version.identifier,
+                state_res_version=room_version.state_res,
+            ),
+            {},
+        )
 
     def setUp(self) -> None:
         # A -> B -> C, all present in the event map. The production caller only

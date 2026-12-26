@@ -226,7 +226,9 @@ async def resolve_events_with_store(
                         new_to_fetch.add(aid)
         to_fetch = new_to_fetch
 
-    logger.debug(
+    # INFO, not DEBUG: this is the per-resolution split the workers + interval
+    # stall investigation needs, and CI logs at INFO.
+    logger.info(
         "[gg-state-timing] state_v2_auth_prefetch "
         "conflicted=%d auth_diff_ms=%.1f rounds=%d requested=%d loaded=%d "
         "prefetch_ms=%.1f",
@@ -489,32 +491,38 @@ async def _resolve_conflicted_set_with_rust(
     unavailable or raises. The fallback is logged at error level so a genuine
     Rust/Python divergence is not silently masked.
     """
-    if room_version.state_res in (
-        StateResolutionVersions.V2,
-        StateResolutionVersions.V2_1,
+    # Rezzy does not implement MSC3757's state key ownership rule, and would reject
+    # state events that the rule allows.
+    if (
+        room_version.state_res
+        in (
+            StateResolutionVersions.V2,
+            StateResolutionVersions.V2_1,
+        )
+        and not room_version.msc3757_enabled
     ):
         try:
             import synapse.synapse_rust.state_res as rust_res
 
             logger.debug(
-                "Resolving state %s via Rust rezzy lattice fold",
+                "Resolving state %s via Rust rezzy iterative sort",
                 "v2.1"
                 if room_version.state_res == StateResolutionVersions.V2_1
                 else "v2",
             )
 
             _gg_rust_res_start = time.monotonic()
-            resolved_state_rust: StateMap[str] = rust_res.resolve_v2_via_lattice_fold(
+            resolved_state_rust: StateMap[str] = rust_res.resolve_v2_via_iterative_sort(
                 dict(base_state),
                 list(full_conflicted_set),
                 event_map,
                 # Pass the actual room version so rezzy can select V2.2 for
-                # MSC4242 state-DAG rooms. `state_res_version` is the fallback
-                # for room versions rezzy does not recognise.
+                # MSC4242 state-DAG rooms. It raises for room versions it does
+                # not recognise.
                 room_version=room_version.identifier,
                 state_res_version=room_version.state_res,
             )
-            logger.debug(
+            logger.info(
                 "[gg-state-timing] state_v2_rust_resolve "
                 "conflicted=%d event_map=%d elapsed_ms=%.1f",
                 len(full_conflicted_set),
@@ -538,7 +546,7 @@ async def _resolve_conflicted_set_with_rust(
             # well established we want a divergence to be loudly visible, not
             # hidden behind a routine-looking fallback.
             logger.exception(
-                "Failed to run Rust state resolution via lattice fold, falling back to python",
+                "Failed to run Rust state resolution via iterative sort, falling back to python",
                 exc_info=e,
             )
 

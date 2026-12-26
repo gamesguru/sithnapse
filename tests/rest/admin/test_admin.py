@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import urllib.parse
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from parameterized import parameterized
 
@@ -35,7 +35,7 @@ from synapse.http.server import JsonResource
 from synapse.rest.admin import VersionServlet
 from synapse.rest.client import login, media, room
 from synapse.server import HomeServer
-from synapse.types import UserID
+from synapse.types import ScheduledTask, TaskStatus, UserID
 from synapse.util.clock import Clock
 
 from tests import unittest
@@ -544,6 +544,36 @@ class PurgeHistoryTestCase(unittest.HomeserverTestCase):
 
         self.assertEqual(200, channel.code, msg=channel.json_body)
         self.assertEqual("complete", channel.json_body["status"])
+
+    @parameterized.expand([("t123-456", "t123.0.456"), ("t123--456", "t123.0.-456")])
+    def test_resumes_purge_task_with_legacy_token(
+        self, saved_token: str, expected_token: str
+    ) -> None:
+        """Old scheduled tasks keep their cutoff after token format changes."""
+        pagination = self.hs.get_pagination_handler()
+        task = ScheduledTask(
+            id="legacy-purge",
+            action="purge_history",
+            status=TaskStatus.ACTIVE,
+            timestamp=0,
+            resource_id=self.room_id,
+            params={"token": saved_token, "delete_local_events": True},
+            result=None,
+            error=None,
+        )
+        received: list[tuple[str, str, bool]] = []
+
+        async def purge_history(
+            room_id: str, token: str, delete_local_events: bool
+        ) -> str | None:
+            received.append((room_id, token, delete_local_events))
+            return None
+
+        with patch.object(pagination, "purge_history", purge_history):
+            status, result, error = self.get_success(pagination._purge_history(task))
+
+        self.assertEqual((status, result, error), (TaskStatus.COMPLETE, None, None))
+        self.assertEqual(received, [(self.room_id, expected_token, True)])
 
 
 class ExperimentalFeaturesTestCase(unittest.HomeserverTestCase):

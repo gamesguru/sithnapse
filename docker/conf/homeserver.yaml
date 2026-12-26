@@ -85,6 +85,10 @@ database:
     database: "/data/homeserver.db"
 {% endif %}
 
+embedded_db:
+  engine: mtxdb
+  path: /data/mtxdb
+
 ## Performance ##
 
 event_cache_size: "{{ SYNAPSE_EVENT_CACHE_SIZE or "10K" }}"

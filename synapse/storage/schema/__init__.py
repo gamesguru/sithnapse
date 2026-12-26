@@ -19,7 +19,7 @@
 #
 #
 
-SCHEMA_VERSION = 96  # remember to update the list below when updating
+SCHEMA_VERSION = 97  # remember to update the list below when updating
 """Represents the expectations made by the codebase about the database schema
 
 This should be incremented whenever the codebase changes its requirements on the
@@ -197,15 +197,48 @@ Changes in SCHEMA_VERSION = 96
       keys that were once active.
     - Add the durable publication and rebuild-checkpoint tables for the
       embedded forward-edge index.
+
+Changes in SCHEMA_VERSION = 97
+    - Remove the retired event-edge migration background update. Event DAG
+      adjacency lives in mtxdb's CSR store for every room.
+    - Add the `auth_chain_backend` marker recording which backend holds
+      authoritative auth edges. Existing databases remain SQL-authoritative
+      until `synapse_auth_edges_migrate` verifies the mtxdb copy and flips it.
+    - Drop the unused SQL chain-cover tables and sequence; auth-chain reads
+      now traverse the direct event-auth graph.
+    - Add a background-built event-room ordering index with origin_server_ts
+      between topological_ordering and stream_ordering.
+    - Add `server_key_response_blobs` and `server_keys_json.response_id` so a
+      signed server-key response is stored once instead of once per key.
+    - Index `server_keys_json.response_id` for blob reference checks.
+    - Stop reading the retired SQL event-edge backend marker and remove any queued
+      replacement-index update. Event adjacency is stored in the CSR. The
+      obsolete `edge_backend` table is left in place so a previous release that
+      still checks it can start again if this build refuses the store at startup.
+    - Retain the signed response blob per distinct server-signing key body,
+      and track event-backed/retired state for MSC4499 key retention and
+      historical notary queries. Track when a body was last listed as active,
+      and whether directly, to choose the live key for request authentication.
+    - Add `server_signature_key_candidates.direct_active_until_ms`, the expiry of
+      the last direct listing.
+    - Add `embedded_purge_cleanup`, the queue of purged events and redactions
+      still to be deleted from mtxdb.
+    - Record the room and state mappings in queued purge cleanup so a repeated purge
+      can finish the original deletion under the room lock.
+    - Record whether queued purge cleanup is for a whole room, so that the room's
+      edges and timeline are still deleted after a crash.
 """
 
 
 SCHEMA_COMPAT_VERSION = (
     # HAMT state roots are authoritative in the embedded engine when one is
     # configured, delayed-event IDs are globally unique rather than scoped to
-    # a user localpart, and the embedded forward-edge publication bridge is
-    # present.
-    96
+    # a user localpart, the embedded forward-edge publication bridge is
+    # present, SQL chain-cover tables have been dropped, and signed
+    # server-key responses are stored once in `server_key_response_blobs`
+    # rather than inline in every per-key row, and per-body responses/event
+    # backing/retired state are available for MSC4499 retention and history.
+    97
 )
 """Limit on how far the synapse codebase can be rolled back without breaking db compat
 

@@ -70,7 +70,11 @@ class TransportLayerClient:
         self.client.shutdown()
 
     async def get_room_state_ids(
-        self, destination: str, room_id: str, event_id: str
+        self,
+        destination: str,
+        room_id: str,
+        event_id: str,
+        timeout: int | None = None,
     ) -> JsonDict:
         """Requests the IDs of all state for a given room at the given event.
 
@@ -79,6 +83,8 @@ class TransportLayerClient:
                 to get the state from.
             room_id: the room we want the state of
             event_id: The event we want the context at.
+            timeout: How long to wait for each request, in ms. None for the default.
+                If set, a failure does not count towards backing off from the server.
 
         Returns:
             Results in a dict received from the remote homeserver.
@@ -90,11 +96,19 @@ class TransportLayerClient:
             destination,
             path=path,
             args={"event_id": event_id},
+            timeout=timeout,
+            # Being slower than our caller can wait does not mean that it is down.
+            backoff_on_failure=timeout is None,
             try_trailing_slash_on_400=True,
         )
 
     async def get_room_state(
-        self, room_version: RoomVersion, destination: str, room_id: str, event_id: str
+        self,
+        room_version: RoomVersion,
+        destination: str,
+        room_id: str,
+        event_id: str,
+        timeout: int | None = None,
     ) -> "StateRequestResponse":
         """Requests the full state for a given room at the given event.
 
@@ -104,6 +118,8 @@ class TransportLayerClient:
                 to get the state from.
             room_id: the room we want the state of
             event_id: The event we want the context at.
+            timeout: How long to wait for each request, in ms. None for the default.
+                If set, a failure does not count towards backing off from the server.
 
         Returns:
             Results in a dict received from the remote homeserver.
@@ -116,7 +132,9 @@ class TransportLayerClient:
             # This can take a looooooong time for large rooms. Give this a generous
             # timeout of 10 minutes to avoid the partial state resync timing out early
             # and trying a bunch of servers who haven't seen our join yet.
-            timeout=600_000,
+            timeout=600_000 if timeout is None else timeout,
+            # Being slower than our caller can wait does not mean that it is down.
+            backoff_on_failure=timeout is None,
             parser=_StateParser(room_version),
         )
 

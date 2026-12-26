@@ -27,8 +27,11 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from types import FrameType, TracebackType
 from typing import (
+    Generator,
     Literal,
     TypeVar,
     overload,
@@ -107,11 +110,13 @@ def get_postgres_clone_strategy() -> tuple[str, str]:
 # DB to disk and query it with the sqlite CLI.
 SQLITE_PERSIST_DB = os.environ.get("SYNAPSE_TEST_PERSIST_SQLITE_DB") is not None
 
-# When set, every test homeserver runs its HAMT state store through the
-# embedded engine (mtxdb) instead of plain SQL -- the trial-embedded
-# CI job's whole purpose. The embedded engine is just a local file, so no
-# "is a server reachable" check is needed here -- config/database.py opens
-# it directly.
+# Every test homeserver runs with the embedded engine (mtxdb). Event
+# adjacency now lives only in mtxdb's CSR store -- the SQL `event_edges` path
+# was removed -- and the forward lookup runs during ordinary room creation, so
+# a homeserver that never opened a store fails with "mtxdb not opened". The
+# engine is just a local file, so no "is a server reachable" check is needed;
+# config/database.py opens it directly. Tests of the missing-engine config
+# error exercise DatabaseConfig directly instead of creating a homeserver.
 #
 # Deliberately *not* falling back to the bare deployment switches
 # (SYNAPSE_EMBEDDED_DB_ENGINE / SYNAPSE_EMBEDDED_DB_PATH / SYNAPSE_MTXDB):
@@ -121,12 +126,15 @@ SQLITE_PERSIST_DB = os.environ.get("SYNAPSE_TEST_PERSIST_SQLITE_DB") is not None
 # store. Only the SYNAPSE_TEST_-prefixed, test-only variables are honoured
 # here. SYNAPSE_TEST_MTXDB is a shorthand alias for
 # the common case of just wanting the mtxdb engine, without spelling out the name.
-EMBEDDED_DB_ENGINE = os.environ.get("SYNAPSE_TEST_EMBEDDED_DB_ENGINE")
-if EMBEDDED_DB_ENGINE is None and os.environ.get("SYNAPSE_TEST_MTXDB"):
+# Event adjacency is CSR-backed and has no SQL fallback, so every test
+# homeserver must have an mtxdb store even when a test run did not explicitly
+# opt into exercising the embedded state/event-json backend.
+EMBEDDED_DB_ENGINE = os.environ.get("SYNAPSE_TEST_EMBEDDED_DB_ENGINE", "mtxdb")
+if os.environ.get("SYNAPSE_TEST_MTXDB"):
     EMBEDDED_DB_ENGINE = "mtxdb"
 
 EMBEDDED_DB_PATH = os.environ.get("SYNAPSE_TEST_EMBEDDED_DB_PATH")
-_embedded_db_path_is_tmp = EMBEDDED_DB_PATH is None and EMBEDDED_DB_ENGINE
+_embedded_db_path_is_tmp = EMBEDDED_DB_PATH is None
 if _embedded_db_path_is_tmp:
     EMBEDDED_DB_PATH = tempfile.mkdtemp()
 elif EMBEDDED_DB_PATH is not None:
@@ -195,28 +203,8 @@ if EMBEDDED_DB_NO_SYNC:
     # thrown away, so opt in explicitly, exactly as a test-only run must.
     os.environ.setdefault("SYNAPSE_TEST_MTXDB_ALLOW_UNSAFE_OFF", "1")
 
-# synapse/config/workers.py requires the write-ahead journal
-# (SYNAPSE_MTXDB_WAL) whenever the embedded engine is on *and* the
-# deployment is multi-process (worker_app set or a non-empty instance_map --
-# see WorkerConfig.read_config's embedded_db_engine guards): with no SQL
-# fallback for the data it owns, a committed write can be reported absent by
-# a read-only worker until a checkpoint rewrite refreshes its index (and
-# that rewrite can be deferred), and the WAL's get_read_committed overlay is
-# the only read path that closes that window independently of the
-# checkpoint rewrite. This is a visibility requirement, not a durability
-# one -- a single process never goes through that cross-process gate at
-# all, so the check is worker-conditional, not blanket.
-#
-# Trial's test homeservers are single-process, so that check never actually
-# requires this. Default WAL on anyway, the same rule
-# scripts-dev/complement.sh applies to containers, purely so every
-# embedded-engine trial run exercises the WAL path Complement and
-# production both use by default, not because leaving it off would fail
-# validation here. Only the TEST_-scoped variable is honoured; an explicit
-# falsey override clears any SYNAPSE_MTXDB_WAL this process inherited
-# (rather than merely skipping the on-default), so it's still possible to
-# exercise the single-process WAL-off path deterministically regardless of
-# the shell's own environment.
+# The write-ahead log is on by default. SYNAPSE_TEST_MTXDB_WAL=0 turns it off for a
+# test run, whatever SYNAPSE_MTXDB_WAL is in the shell.
 _wal_env = os.environ.get("SYNAPSE_TEST_MTXDB_WAL")
 _wal_off = _wal_env is not None and _wal_env.strip().lower() in (
     "",
@@ -226,7 +214,7 @@ _wal_off = _wal_env is not None and _wal_env.strip().lower() in (
     "off",
 )
 if _wal_off:
-    os.environ.pop("SYNAPSE_MTXDB_WAL", None)
+    os.environ["SYNAPSE_MTXDB_WAL"] = "0"
 elif EMBEDDED_DB_ENGINE:
     os.environ["SYNAPSE_MTXDB_WAL"] = "1"
 
@@ -237,8 +225,9 @@ if EMBEDDED_DB_ENGINE:
         file=sys.stderr,
     )
 
-if _embedded_db_path_is_tmp and not os.environ.get(
-    "SYNAPSE_TEST_KEEP_EMBEDDED_DB_PATH"
+if _embedded_db_path_is_tmp and not (
+    os.environ.get("SYNAPSE_TEST_KEEP_EMBEDDED_DB_PATH")
+    or os.environ.get("SYNAPSE_TEST_MTXDB_KEEP_ROOTS")
 ):
     # Clean up an auto-created store (set e.g. when debugging a failure and
     # you want to inspect the store afterwards). An explicitly-configured
@@ -250,6 +239,111 @@ if _embedded_db_path_is_tmp and not os.environ.get(
 
     assert EMBEDDED_DB_PATH is not None
     atexit.register(_cleanup_embedded_db, EMBEDDED_DB_PATH)
+
+# Roots handed to individual test homeservers (see `default_config`). An
+# explicitly-configured `SYNAPSE_TEST_EMBEDDED_DB_PATH` is never removed as a
+# whole, so without this a long-lived worker would accumulate one root per
+# homeserver forever.
+_EMBEDDED_DB_PER_HOMESERVER_ROOTS: set[str] = set()
+
+
+def _keep_embedded_db_roots() -> bool:
+    """Whether per-homeserver roots should be left on disk for debugging."""
+    return bool(
+        os.environ.get("SYNAPSE_TEST_KEEP_EMBEDDED_DB_PATH")
+        or os.environ.get("SYNAPSE_TEST_MTXDB_KEEP_ROOTS")
+    )
+
+
+def release_embedded_homeserver_root(path: str | None) -> None:
+    """Forget and (unless asked to keep it) remove a per-homeserver root.
+
+    Only roots this process created and handed to a homeserver are removed, so
+    an explicitly-configured `SYNAPSE_TEST_EMBEDDED_DB_PATH` is never touched.
+    Safe to call more than once: callers can release a root both from the
+    cleanup that closes its client and from the atexit fallback.
+    """
+    if not path or path not in _EMBEDDED_DB_PER_HOMESERVER_ROOTS:
+        return
+    _EMBEDDED_DB_PER_HOMESERVER_ROOTS.discard(path)
+    if _keep_embedded_db_roots():
+        return
+    import shutil
+
+    shutil.rmtree(path, ignore_errors=True)
+
+
+if EMBEDDED_DB_ENGINE:
+
+    def _cleanup_per_homeserver_roots() -> None:
+        for root in list(_EMBEDDED_DB_PER_HOMESERVER_ROOTS):
+            release_embedded_homeserver_root(root)
+
+    atexit.register(_cleanup_per_homeserver_roots)
+
+_EMBEDDED_DB_TEMPLATE: str | None = None
+_EMBEDDED_DB_TEMPLATE_FAILED = False
+_SKIP_EMBEDDED_DB_ROOT_CREATION: ContextVar[bool] = ContextVar(
+    "skip_embedded_db_root_creation", default=False
+)
+
+
+@contextmanager
+def without_embedded_db_root_creation() -> Generator[None, None, None]:
+    """Build a worker config without copying an unused writer database root."""
+    token = _SKIP_EMBEDDED_DB_ROOT_CREATION.set(True)
+    try:
+        yield
+    finally:
+        _SKIP_EMBEDDED_DB_ROOT_CREATION.reset(token)
+
+
+def _embedded_db_template(parent: str) -> str | None:
+    """An empty, closed mtxdb root, created once per process in a subprocess.
+
+    Creating a store fsyncs its descriptor, WAL and their directories (about
+    8 syncs, ~95ms on a slow disk), and every test homeserver needs its own
+    root. Copying a pre-built empty root costs no fsyncs. The subprocess keeps
+    the template out of this process's global store handle.
+    """
+    global _EMBEDDED_DB_TEMPLATE, _EMBEDDED_DB_TEMPLATE_FAILED
+    if _EMBEDDED_DB_TEMPLATE is not None or _EMBEDDED_DB_TEMPLATE_FAILED:
+        return _EMBEDDED_DB_TEMPLATE
+    import subprocess
+
+    template = os.path.join(parent, ".empty-template")
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys;"
+                "from synapse.synapse_rust import mtxdb_engine as e;"
+                "e.open_client(sys.argv[1]);e.close_client()",
+                template,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+    except Exception:
+        # Fall back to letting each homeserver create its own root.
+        _EMBEDDED_DB_TEMPLATE_FAILED = True
+        return None
+    _EMBEDDED_DB_TEMPLATE = template
+    return template
+
+
+def _new_embedded_homeserver_root(parent: str) -> str:
+    """A fresh per-homeserver root, copied from the empty template when possible."""
+    root = os.path.join(parent, uuid.uuid4().hex)
+    template = _embedded_db_template(parent)
+    if template is not None:
+        import shutil
+
+        shutil.copytree(template, root)
+    return root
+
 
 # the dbname we will connect to in order to create the base database.
 POSTGRES_DBNAME_FOR_INITIAL_CREATE = "postgres"
@@ -323,6 +417,16 @@ def _drain_template_background_updates_postgres() -> None:
         time.sleep(0.001)
         reactor.advance(0.01)
     stc.successResultOf(d_sd)
+
+    # The drain homeserver is a one-off and does not go through
+    # `HomeserverTestCase.tearDown`, so release its embedded store here.
+    # Otherwise the first real test would find this root already open and
+    # (correctly) refuse to open its own.
+    if EMBEDDED_DB_ENGINE:
+        from synapse.synapse_rust import mtxdb_engine
+
+        mtxdb_engine.close_client(durable=False)
+        release_embedded_homeserver_root(config.database.embedded_db_path)
 
 
 def setupdb() -> None:
@@ -550,17 +654,21 @@ def default_config(
         "listeners": [{"port": 0, "type": "http"}],
     }
 
-    if EMBEDDED_DB_ENGINE and EMBEDDED_DB_PATH:
-        # Many test homeservers (each with their own fresh SQL database, so
-        # each restarting its state_group id sequence at 1) can share this
-        # one mtxdb file across a whole trial worker process. Without a
-        # unique namespace per homeserver, two different tests' state_group
-        # 1 would collide on the same mtxdb keys and silently read each
-        # other's data.
+    if (
+        EMBEDDED_DB_ENGINE
+        and EMBEDDED_DB_PATH
+        and not _SKIP_EMBEDDED_DB_ROOT_CREATION.get()
+    ):
+        # Each test homeserver has its own fresh SQL database, so its
+        # state_group sequence restarts at 1. Give each one its own mtxdb
+        # root so those ids cannot collide now that keys are unsalted.
+        # `HomeserverTestCase.tearDown` closes the global client after every
+        # test, so the next homeserver actually opens this path.
+        homeserver_root = _new_embedded_homeserver_root(EMBEDDED_DB_PATH)
+        _EMBEDDED_DB_PER_HOMESERVER_ROOTS.add(homeserver_root)
         config_dict["embedded_db"] = {
             "engine": EMBEDDED_DB_ENGINE,
-            "path": EMBEDDED_DB_PATH,
-            "namespace": f"trial-{os.getpid()}-{uuid.uuid4().hex}",
+            "path": homeserver_root,
             "no_sync": EMBEDDED_DB_NO_SYNC,
             # Tests rely on FLUSH_DELAY_SECS to know exactly how far to
             # advance the reactor to drain the coalescer. Pin the runtime

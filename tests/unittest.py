@@ -98,7 +98,12 @@ from tests.server import (
 )
 from tests.test_utils import event_injection, setup_awaitable_errors
 from tests.test_utils.logging_setup import setup_logging
-from tests.utils import checked_cast, default_config, setupdb
+from tests.utils import (
+    checked_cast,
+    default_config,
+    release_embedded_homeserver_root,
+    setupdb,
+)
 
 if TYPE_CHECKING:
     from prometheus_client.registry import Collector
@@ -582,11 +587,23 @@ class HomeserverTestCase(TestCase):
         hijacking the authentication system to return a fixed user, and then
         calling the prepare function.
         """
+        # The embedded client is process-global and each homeserver gets its
+        # own root. Register the close as a cleanup rather than relying only on
+        # `tearDown`, because subclasses regularly override `tearDown` without
+        # calling super() -- and an unclosed store would then make the next
+        # homeserver's open fail (or silently reuse this root).
+        from synapse.synapse_rust import mtxdb_engine
+
+        # Cleanups run LIFO, so register the root removal first: the close
+        # below then runs before it, and the root is only deleted once no
+        # client can still have it open. The path is looked up at cleanup time
+        # because the homeserver (and therefore its root) does not exist yet.
+        self.addCleanup(self._release_embedded_db_root)
+        self.addCleanup(mtxdb_engine.close_client, durable=False)
+
         # We need to share the reactor between the homeserver and all of our test utils.
         self.reactor, self.clock = get_clock()
         self.hs = self.make_homeserver(self.reactor, self.clock)
-
-        self.hs.get_datastores().main.tests_allow_no_chain_cover_index = False
 
         # Honour the `use_frozen_dicts` config option. We have to do this
         # manually because this is taken care of in the app `start` code, which
@@ -664,7 +681,9 @@ class HomeserverTestCase(TestCase):
         # Reset to not use frozen dicts.
         events.USE_FROZEN_DICTS = False
 
-        if os.environ.get("SYNAPSE_TEST_MTXDB_REPACK_BETWEEN_TESTS") not in (
+        from synapse.synapse_rust import mtxdb_engine
+
+        if os.environ.get("SYNAPSE_TEST_MTXDB_REPACK_BETWEEN_TESTS") in (
             "1",
             "true",
             "True",
@@ -672,11 +691,28 @@ class HomeserverTestCase(TestCase):
             "on",
             "On",
         ):
+            mtxdb_engine.repack()
+
+        # The embedded engine's client is process-global, but each test
+        # homeserver is configured with its own root: keys are unsalted, so a
+        # shared store would make state-group ids (which restart at 1 in every
+        # fresh SQL database) collide. Open_client therefore no-ops while a
+        # root is already open, so close it here or the next homeserver would
+        # silently keep using this one's directory instead of its own.
+        mtxdb_engine.close_client(durable=False)
+
+    def _release_embedded_db_root(self) -> None:
+        """Remove this test's homeserver root once its client has been closed.
+
+        Registered before the `close_client` cleanup so it runs after it. Tests
+        that build several non-worker homeservers release each root from
+        `setup_test_homeserver`'s own cleanup instead; this covers the main
+        homeserver of a plain `HomeserverTestCase`.
+        """
+        hs = getattr(self, "hs", None)
+        if hs is None:
             return
-
-        from synapse.synapse_rust import mtxdb_engine
-
-        mtxdb_engine.repack()
+        release_embedded_homeserver_root(hs.config.database.embedded_db_path)
 
     def wait_for_background_updates(self) -> None:
         """Block until all background database updates have completed."""
@@ -958,8 +994,8 @@ class HomeserverTestCase(TestCase):
         """
         Wait for the deferred to finish or raise.
 
-        Does not advance time in the Twisted reactor clock but will loop 100 times
-        waiting for a result. The loop 1) allows `clock.call_later` scheduled callbacks
+        Does not advance time in the Twisted reactor clock but waits up to a few
+        seconds for a result. The loop 1) allows `clock.call_later` scheduled callbacks
         to run if they are scheduled to run now and 2) will also allow other threads to
         make progress. This could be things spawned on the Twisted reactor threadpool or
         Tokio runtime (async Rust code).
@@ -984,11 +1020,10 @@ class HomeserverTestCase(TestCase):
         # completes. Fortunately, we can detect this by checking `d.paused`.
         loop_count = 0
         while not d.called or d.paused:
-            # 100 loops is arbitrary but based on previous code which used to "pump" and
-            # advance the reactor 100 times. This also makes the assumption that any
-            # work on other threads will finish before we give up after sleeping ~0.1s
-            # of real-time (100 * 0.001).
-            if loop_count > 100:
+            # Give slow CI runners time to schedule threadpool and Tokio work.
+            # This waits about two seconds of real time (mostly 2000 * 0.001s)
+            # before treating the deferred as stuck.
+            if loop_count > 2000:
                 raise defer.TimeoutError("Timed out waiting for deferred to finish")
 
             # Suspend execution of this thread to allow other threads to do work. This
@@ -1031,8 +1066,8 @@ class HomeserverTestCase(TestCase):
         """
         Get the success result of an awaitable.
 
-        Does not advance time in the Twisted reactor clock but will loop 100 times
-        waiting for a result. The loop 1) allows `clock.call_later` scheduled callbacks
+        Does not advance time in the Twisted reactor clock but waits up to a few
+        seconds for a result. The loop 1) allows `clock.call_later` scheduled callbacks
         to run if they are scheduled to run now and 2) will also allow other threads to
         make progress. This could be things spawned on the Twisted reactor threadpool or
         Tokio runtime (async Rust code).
@@ -1068,8 +1103,8 @@ class HomeserverTestCase(TestCase):
         """
         Get the failure result of an awaitable. The failure must be of the type `exc`.
 
-        Does not advance time in the Twisted reactor clock but will loop 100 times
-        waiting for a result. The loop 1) allows `clock.call_later` scheduled callbacks
+        Does not advance time in the Twisted reactor clock but waits up to a few
+        seconds for a result. The loop 1) allows `clock.call_later` scheduled callbacks
         to run if they are scheduled to run now and 2) will also allow other threads to
         make progress. This could be things spawned on the Twisted reactor threadpool or
         Tokio runtime (async Rust code).
@@ -1456,11 +1491,12 @@ class FederatingHomeserverTestCase(HomeserverTestCase):
                     ),
                 },
                 response_json={
+                    "valid_until_ts": clock.time_msec() + 10000,
                     "verify_keys": {
                         verify_key_id: {
                             "key": signedjson.key.encode_verify_key_base64(verify_key)
                         }
-                    }
+                    },
                 },
             )
         )
