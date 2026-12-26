@@ -22,6 +22,7 @@
 import json
 import logging
 import uuid
+from collections.abc import Collection
 from typing import Any, Callable, cast
 
 from synapse.api.errors import SynapseError
@@ -171,6 +172,7 @@ def _enqueue_purge_mirror_cleanup_txn(
     room_id: str | None = None,
     mapping_event_ids: list[str] | None = None,
     timeline_rows: list[tuple[str, str, int, int, int]] | None = None,
+    state_groups: Collection[int] = (),
 ) -> None:
     """Persist cleanup targets in the same transaction that removes SQL rows."""
     if (
@@ -179,12 +181,13 @@ def _enqueue_purge_mirror_cleanup_txn(
         or retained_event_ids
         or mapping_event_ids
         or timeline_rows
+        or state_groups
     ):
         txn.execute(
             "INSERT INTO embedded_purge_cleanup"
             " (purge_id, redacted_event_ids, deleted_event_ids, retained_event_ids, room_id,"
-            " mapping_event_ids, timeline_rows)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " mapping_event_ids, timeline_rows, state_groups)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 purge_id,
                 json.dumps(redacted_event_ids),
@@ -193,6 +196,7 @@ def _enqueue_purge_mirror_cleanup_txn(
                 room_id,
                 json.dumps(mapping_event_ids or []),
                 json.dumps(timeline_rows or []),
+                json.dumps(sorted(state_groups)),
             ),
         )
 
@@ -384,11 +388,12 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 list[str],
                 list[str],
                 list[tuple[str, str, int, int, int]],
+                list[int],
             ]
         ]:
             sql = (
                 "SELECT purge_id, redacted_event_ids, deleted_event_ids, retained_event_ids,"
-                " mapping_event_ids, timeline_rows"
+                " mapping_event_ids, timeline_rows, state_groups"
                 " FROM embedded_purge_cleanup"
             )
             if purge_id is not None:
@@ -405,8 +410,9 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                     set(json.loads(retained)),
                     set(json.loads(mappings)),
                     [tuple(row) for row in json.loads(timeline)],
+                    json.loads(groups),
                 )
-                for row_id, redacted, deleted, retained, mappings, timeline in txn.fetchall()
+                for row_id, redacted, deleted, retained, mappings, timeline, groups in txn.fetchall()
             ]
 
             result = []
@@ -417,6 +423,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 retained_ids,
                 mapping_ids,
                 timeline,
+                groups,
             ) in pending:
                 rooms: dict[str, str] = {}
                 for batch in batch_iter(redacted_ids | purged_ids, 100):
@@ -466,6 +473,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                         still_outliers,
                         list((mapping_ids - normal_ids) | deleted_ids),
                         [row for row in timeline if row[1] not in normal_ids],
+                        groups,
                     )
                 )
             return result
@@ -483,6 +491,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             retained_ids,
             mapping_ids,
             timeline_rows,
+            groups,
         ) in pending:
             try:
                 reactor = self.hs.get_reactor()
@@ -522,6 +531,15 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                     self._embedded_db_engine,
                     remaining,
                 )
+                if groups:
+                    # Keep the original candidates until mapping deletion and
+                    # scheduling their reclamation have both succeeded.
+                    unreferenced = await self.hs.get_storage_controllers().purge_events._find_unreferenced_groups(
+                        groups
+                    )
+                    await self.hs.get_datastores().state_deletion.mark_state_groups_as_pending_deletion(
+                        unreferenced
+                    )
                 await self.db_pool.simple_delete(
                     table="embedded_purge_cleanup",
                     keyvalues={"purge_id": row_id},
@@ -908,6 +926,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 room_id,
                 mapping_event_ids=mapping_event_ids,
                 timeline_rows=timeline_rows,
+                state_groups=referenced_state_groups,
             )
         if timeline_rows and not getattr(self, "_embedded_event_json_enabled", False):
             cleanups.append(

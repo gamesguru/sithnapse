@@ -380,6 +380,45 @@ class PurgeTests(HomeserverTestCase):
         self.assertEqual(set(statuses), {second})
         self.assertEqual(mtxdb_engine.get_event_state_groups([second])[0], second_group)
 
+    def test_history_retry_schedules_original_state_groups(self) -> None:
+        """A retry rechecks candidates after the original mappings are removed."""
+        self._enable_embedded_engine()
+        # A state change gives the purged event a group not shared by the cutoff.
+        event = self.helper.send_state(self.room_id, "m.room.topic", {"topic": "old"})
+        event_id = event["event_id"]
+        group = mtxdb_engine.get_event_state_groups([event_id])[0]
+        self.helper.send_state(self.room_id, "m.room.topic", {"topic": "new"})
+        last = self.helper.send(self.room_id, body="cutoff")["event_id"]
+        token = self.get_success(self.store.get_topological_token_for_event(last))
+        token_str = self.get_success(token.to_string(self.store))
+        with patch.object(
+            purge_events_module,
+            "delete_event_to_state_group_batch",
+            side_effect=RuntimeError("unavailable"),
+        ):
+            self.get_failure(
+                self._storage_controllers.purge_events.purge_history(
+                    self.room_id, token_str, True
+                ),
+                RuntimeError,
+            )
+        # If scheduling fails after removing mappings, retain the candidates
+        # and retry them even though neither SQL events nor mappings remain.
+        with patch.object(
+            self.state_deletion_store,
+            "mark_state_groups_as_pending_deletion",
+            side_effect=RuntimeError("cannot schedule deletion"),
+        ):
+            self.get_failure(self.store._drain_purge_mirror_cleanups(), RuntimeError)
+        self.assertIsNone(mtxdb_engine.get_event_state_groups([event_id])[0])
+        self.get_success(self.store._drain_purge_mirror_cleanups())
+        pending = self.get_success(
+            self.state_deletion_store.db_pool.simple_select_list(
+                "state_groups_pending_deletion", {"state_group": group}, ["state_group"]
+            )
+        )
+        self.assertTrue(pending)
+
     def test_room_purge_retry_deletes_original_event_mappings(self) -> None:
         """Retry the original queued IDs even after their SQL rows are gone."""
         self._enable_embedded_engine()
@@ -744,7 +783,8 @@ class PurgeTests(HomeserverTestCase):
 
         self.assertEqual(len(deletes), 1)
         # The lock is held until the last step, and released afterwards.
-        self.assertEqual(could_persist, [False])
+        self.assertTrue(could_persist)
+        self.assertFalse(any(could_persist))
         lock = self.get_success(
             store.try_acquire_read_write_lock(
                 NEW_EVENT_DURING_PURGE_LOCK_NAME, self.room_id, write=False

@@ -206,9 +206,9 @@ again and stored as non-outliers keep their new mappings and timeline entries.
 State-group cleanup is still attempted before a history purge reports failure.
 
 Older queued deletions have no recorded room. Stop all Synapse processes and
-start the writer first to finish those deletions before retrying a purge. Startup
-attempts every queued cleanup and refuses to serve if any fails; resolve the
-storage error and retry. Do not discard queue rows to bypass this check.
+start the writer first to finish those deletions before retrying a purge.
+Startup attempts every queued cleanup and refuses to serve if any fails; resolve
+the storage error and retry. Do not discard queue rows to bypass this check.
 
 ## Starting the server on a converted store
 
