@@ -20,7 +20,6 @@
 #
 
 import logging
-import os
 import time
 from typing import (
     TYPE_CHECKING,
@@ -61,7 +60,7 @@ from synapse.storage.databases.main.embedded_common import (
     ffi_timing,
     mark_dirty,
     mirror_timing,
-    start_background_commit,
+    open_engine,
     stop_background_commit,
 )
 from synapse.storage.databases.state.bg_updates import (
@@ -231,19 +230,16 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             # there's nothing here for `EventContext.serialize` retries to
             # lose. Only ever populated when `_embedded_db_is_writer` is
             # False; harmless if unused.
+            flush_delay = (
+                hs.config.database.embedded_db_flush_delay_secs or FLUSH_DELAY_SECS
+            )
             try:
-                engine = get_embedded_engine(self._embedded_db_engine)
-                _oet = time.monotonic()
-                if self._embedded_db_is_writer:
-                    engine.open_client(self._embedded_db_path)
-                else:
-                    engine.open_client_read_only(self._embedded_db_path)
-                ffi_timing("embedded_engine_open", time.monotonic() - _oet)
-                # `stats()` only counts logical reads when explicitly enabled,
-                # avoiding atomic increments on the hot read path in normal
-                # deployments. Enable them for the opt-in end-of-run report.
-                if os.environ.get("SYNAPSE_MTXDB_STATS"):
-                    engine.set_stats_enabled(True)
+                open_engine(
+                    self._embedded_db_engine,
+                    self._embedded_db_path,
+                    is_writer=self._embedded_db_is_writer,
+                    flush_delay_secs=flush_delay,
+                )
                 logger.info(
                     "Opened embedded %s engine (%s) at %s for state HAMT offload",
                     self._embedded_db_engine,
@@ -279,18 +275,10 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 # Commit-aware flush coalescer: dirty marking happens via
                 # txn.call_after (after SQL commit), debounced 250-500ms (or 2.0s on HDD).
                 # Replaces the former 1-second periodic sync timer.
-                flush_delay = (
-                    hs.config.database.embedded_db_flush_delay_secs or FLUSH_DELAY_SECS
-                )
                 self._flush_coalescer = _FlushCoalescer(
                     hs.get_clock(), flush_delay_secs=flush_delay
                 )
                 _set_coalescer(self._flush_coalescer)
-                # Interval mode publishes committed writes and leaves the
-                # actual fsync to mtxdb's shared group committer. Starting it
-                # once through the three-pool binding is idempotent for a
-                # shared WAL and also supports the legacy per-pool layout.
-                start_background_commit(flush_delay)
                 hs.register_sync_shutdown_handler(
                     phase="during",
                     eventType="shutdown",

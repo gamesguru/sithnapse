@@ -1,0 +1,1 @@
+Fix a server started with `daemonize`, `worker_daemonize` or `synctl` hanging soon after its first writes to mtxdb.

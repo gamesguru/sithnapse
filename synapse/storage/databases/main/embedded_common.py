@@ -11,6 +11,7 @@ import traceback
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from enum import Enum, auto
+from functools import partial
 from typing import IO, TYPE_CHECKING, Any, Callable, Iterable, Iterator, TypeVar
 
 from synapse.util.timings_flush import register_periodic_flush
@@ -1121,6 +1122,75 @@ def configure_sync(*, no_sync: bool, mode: SyncMode | None = None) -> None:
         mode = SyncMode.ALWAYS
     _sync_mode = mode
     _sync_disabled = mode is SyncMode.OFF
+
+
+# Opens this process's engine again, with the settings it was opened with. Set by
+# `open_engine`.
+_reopen_engine: Callable[[], None] | None = None
+
+
+def open_engine(
+    engine_name: str, path: str, is_writer: bool, flush_delay_secs: float
+) -> None:
+    """Open the embedded engine for this process. The writer also starts the
+    group committer.
+
+    Args:
+        engine_name: the `embedded_db.engine` config value.
+        path: the `embedded_db.path` config value.
+        is_writer: whether to open for writing. Only one process may do so.
+        flush_delay_secs: how often the group committer makes writes durable.
+    """
+    global _reopen_engine
+
+    from synapse.storage.databases.embedded_engine import get_embedded_engine
+
+    engine = get_embedded_engine(engine_name)
+    started = time.monotonic()
+    if is_writer:
+        engine.open_client(path)
+    else:
+        engine.open_client_read_only(path)
+    ffi_timing("embedded_engine_open", time.monotonic() - started)
+    # `stats()` only counts logical reads when explicitly enabled, avoiding
+    # atomic increments on the hot read path in normal deployments. Enable them
+    # for the opt-in end-of-run report.
+    if os.environ.get("SYNAPSE_MTXDB_STATS"):
+        engine.set_stats_enabled(True)
+    if is_writer:
+        # Interval mode publishes committed writes and leaves the actual fsync to
+        # mtxdb's shared group committer. Starting it once through the three-pool
+        # binding is idempotent for a shared WAL and also supports the legacy
+        # per-pool layout.
+        start_background_commit(flush_delay_secs)
+
+    # A daemon changes its working directory, so keep the absolute path.
+    _reopen_engine = partial(
+        open_engine, engine_name, os.path.abspath(path), is_writer, flush_delay_secs
+    )
+
+
+@contextmanager
+def engine_closed_for_fork() -> Iterator[None]:
+    """Close the embedded engine while this process forks to become a daemon, and
+    open it again in the child.
+
+    A fork does not copy the engine's threads. A child that kept using its
+    parent's engine would wait forever for the group committer.
+
+    The parent leaves without returning here. If the fork is abandoned, the engine
+    stays closed, because the process is about to exit.
+    """
+    reopen = _reopen_engine
+    if reopen is None:
+        yield
+        return
+
+    from synapse.storage.databases.embedded_engine import get_embedded_engine
+
+    get_embedded_engine("mtxdb").close_client()
+    yield
+    reopen()
 
 
 def publishes_at_commit() -> bool:

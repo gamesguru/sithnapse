@@ -83,6 +83,7 @@ from synapse.module_api.callbacks.spamchecker_callbacks import load_legacy_spam_
 from synapse.module_api.callbacks.third_party_event_rules_callbacks import (
     load_legacy_third_party_event_rules,
 )
+from synapse.storage.databases.main.embedded_common import engine_closed_for_fork
 from synapse.types import ISynapseReactor, StrCollection
 from synapse.util import SYNAPSE_VERSION
 from synapse.util.caches.lrucache import setup_expire_lru_cache_entries
@@ -230,7 +231,8 @@ def start_reactor(
         if print_pidfile:
             print(pid_file)
 
-        daemonize_process(pid_file, logger)
+        with engine_closed_for_fork():
+            daemonize_process(pid_file, logger)
 
     run()
 
