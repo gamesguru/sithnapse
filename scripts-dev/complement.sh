@@ -5,7 +5,7 @@
 # It makes a Synapse image which represents the current checkout,
 # builds a synapse-complement image on top, then runs tests with it.
 #
-# By default the script will fetch the latest Complement main branch and
+# By default the script will fetch the latest `dev` branch of our Complement fork and
 # run tests with that. This can be overridden to use a custom Complement
 # checkout by setting the COMPLEMENT_DIR environment variable to the
 # filepath of a local Complement checkout or by setting the COMPLEMENT_REF
@@ -187,8 +187,8 @@ main() {
 
   # Check for a user-specified Complement checkout
   if [[ -z "$COMPLEMENT_DIR" ]]; then
-    COMPLEMENT_REF=${COMPLEMENT_REF:-main}
-    COMPLEMENT_REPO=${COMPLEMENT_REPO:-matrix-org/complement}
+    COMPLEMENT_REF=${COMPLEMENT_REF:-dev}
+    COMPLEMENT_REPO=${COMPLEMENT_REPO:-gamesguru/complement}
     echo "COMPLEMENT_DIR not set. Fetching ${COMPLEMENT_REPO} at ${COMPLEMENT_REF}..." >&2
 
     # Download the Complement checkout at the specified ref.
