@@ -97,6 +97,7 @@ fn synapse_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(get_rust_file_digest, m)?)?;
     m.add_function(wrap_pyfunction!(get_rustc_version, m)?)?;
     m.add_function(wrap_pyfunction!(reset_logging_config, m)?)?;
+    m.add_function(wrap_pyfunction!(logging::log_queue::close_mtxdb_log, m)?)?;
 
     acl::register_module(py, m)?;
     logging::context::register_module(py, m)?;

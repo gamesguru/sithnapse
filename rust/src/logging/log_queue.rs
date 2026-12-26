@@ -273,8 +273,11 @@ fn flush_before_fork(py: Python<'_>) {
     py.detach(|| current_queue().flush(FLUSH_TIMEOUT));
 }
 
+/// Write out waiting messages before the process exits, and send any later ones
+/// to stderr. This runs at a normal exit. Call it before `os._exit`, which skips
+/// that.
 #[pyfunction]
-fn close_at_exit(py: Python<'_>) {
+pub fn close_mtxdb_log(py: Python<'_>) {
     py.detach(|| current_queue().close(FLUSH_TIMEOUT));
 }
 
@@ -296,7 +299,7 @@ pub fn register(py: Python<'_>) -> PyResult<()> {
         )?;
     }
     py.import("atexit")?
-        .call_method1("register", (wrap_pyfunction!(close_at_exit, py)?,))?;
+        .call_method1("register", (wrap_pyfunction!(close_mtxdb_log, py)?,))?;
     Ok(())
 }
 

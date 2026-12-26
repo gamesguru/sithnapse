@@ -44,7 +44,7 @@ def open_with_damaged_wal(path):
 
 
 class MtxdbLoggingTestCase(unittest.TestCase):
-    def _run_script(self, script: str, *args: str) -> list[str]:
+    def _run_script(self, script: str, *args: str, exit_code: int = 0) -> list[str]:
         result = subprocess.run(
             [sys.executable, "-c", _SETUP + script, *args],
             env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
@@ -53,7 +53,7 @@ class MtxdbLoggingTestCase(unittest.TestCase):
             text=True,
             timeout=120,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, exit_code, result.stderr)
         # mtxdb's own fallback, or a message that came too late for Python.
         self.assertNotIn("WAL tail", result.stderr)
         return result.stdout.splitlines()
@@ -73,6 +73,38 @@ class MtxdbLoggingTestCase(unittest.TestCase):
         path = self._make_dir()
         lines = self._run_script("open_with_damaged_wal(sys.argv[1])", path)
         self._assert_reported(lines, path)
+
+    def _check_failed_start(self, error: str) -> None:
+        # Two, so that one is still in the queue while the other is being written.
+        paths = [self._make_dir(), self._make_dir()]
+        lines = self._run_script(
+            f"""
+from unittest.mock import Mock
+from synapse.app._base import register_start
+
+async def start():
+    for path in sys.argv[1:]:
+        open_with_damaged_wal(path)
+        mtxdb_engine.close_client()
+    raise {error}
+
+hs = Mock()
+hs.get_clock.return_value.call_when_running = lambda callback: callback()
+register_start(hs, start)
+""",
+            *paths,
+            exit_code=1,
+        )
+        for path in paths:
+            self._assert_reported(lines, path)
+
+    def test_message_is_written_when_startup_fails(self) -> None:
+        """A failed start leaves without running the exit functions."""
+        self._check_failed_start("Exception('failed to start')")
+
+    def test_message_is_written_when_startup_quits(self) -> None:
+        """As for an exception, but through `quit_with_error`."""
+        self._check_failed_start("SystemExit(1)")
 
     def test_messages_from_both_sides_of_a_fork_are_written(self) -> None:
         """As when Synapse daemonizes: the parent leaves straight after the fork,
