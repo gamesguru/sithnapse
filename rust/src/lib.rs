@@ -88,9 +88,10 @@ fn synapse_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         ));
     }
 
-    // Route `tracing` events (Rezzy's diagnostics) into Python logging.
+    // Route `tracing` events (mtxdb's and Rezzy's diagnostics) into Python logging.
     lazy_static::initialize(&LOGGING_HANDLE);
     logging::tracing_bridge::install();
+    logging::log_queue::register(py)?;
 
     m.add_function(wrap_pyfunction!(sum_as_string, m)?)?;
     m.add_function(wrap_pyfunction!(get_rust_file_digest, m)?)?;

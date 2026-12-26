@@ -1,0 +1,1 @@
+Send problems reported by mtxdb to Python's log. They are queued and written by a separate thread, so that logging never blocks the database.

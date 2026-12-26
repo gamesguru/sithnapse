@@ -13,14 +13,20 @@
  *
  */
 
-//! Forwards `tracing` events (e.g. Rezzy's reconciliation diagnostics) into the
-//! `log` crate, and from there into Python logging via `pyo3-log`.
+//! Forwards `tracing` events (e.g. mtxdb's error reports and Rezzy's
+//! reconciliation diagnostics) into the `log` crate, and from there into Python
+//! logging via `pyo3-log`.
 //!
 //! Severity is preserved and the event's `target` becomes the Python logger
 //! name. Whether an event is emitted is decided by the Python logging
 //! configuration: [`Subscriber::enabled`] defers to `log`'s max level and the
 //! installed logger's `enabled`, which `pyo3-log` answers from the Python
 //! logger's effective level.
+//!
+//! mtxdb's events go through [`log_queue`], because mtxdb may hold a database lock
+//! when it reports one. They are written by another thread, so they appear under
+//! the `sentinel` logcontext. All other events are written straight away and keep
+//! the logcontext of the thread that reported them.
 //!
 //! Spans are not recorded; only events are forwarded.
 
@@ -30,6 +36,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{subscriber::Interest, Event, Level, Metadata, Subscriber};
+
+use super::log_queue::{self, Message};
 
 static NEXT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -43,6 +51,12 @@ fn to_log_level(level: &Level) -> log::Level {
         Level::DEBUG => log::Level::Debug,
         Level::TRACE => log::Level::Trace,
     }
+}
+
+/// Whether an event may have been reported while holding a database lock. mtxdb
+/// also uses Rezzy, but only parts of it that report nothing.
+fn is_from_mtxdb(target: &str) -> bool {
+    target == "mtxdb" || target.starts_with("mtxdb::")
 }
 
 #[derive(Default)]
@@ -97,16 +111,20 @@ impl Subscriber for LogBridge {
         let metadata = event.metadata();
         let mut fields = Fields::default();
         event.record(&mut fields);
-        log::logger().log(
-            &log::Record::builder()
-                .level(to_log_level(metadata.level()))
-                .target(metadata.target())
-                .module_path(metadata.module_path())
-                .file(metadata.file())
-                .line(metadata.line())
-                .args(format_args!("{}{}", fields.message, fields.extra))
-                .build(),
-        );
+        fields.message.push_str(&fields.extra);
+        let message = Message {
+            level: to_log_level(metadata.level()),
+            target: metadata.target(),
+            module_path: metadata.module_path(),
+            file: metadata.file(),
+            line: metadata.line(),
+            text: fields.message,
+        };
+        if is_from_mtxdb(message.target) {
+            log_queue::push(message);
+        } else {
+            message.write_to_log();
+        }
     }
 
     fn enter(&self, _span: &Id) {}
@@ -123,6 +141,10 @@ pub fn install() {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use pyo3::Python;
+
     use super::*;
 
     #[test]
@@ -132,5 +154,41 @@ mod tests {
         assert_eq!(to_log_level(&Level::INFO), log::Level::Info);
         assert_eq!(to_log_level(&Level::DEBUG), log::Level::Debug);
         assert_eq!(to_log_level(&Level::TRACE), log::Level::Trace);
+    }
+
+    #[test]
+    fn only_mtxdb_events_are_queued() {
+        assert!(is_from_mtxdb("mtxdb"));
+        assert!(is_from_mtxdb("mtxdb::engine::shard"));
+        assert!(!is_from_mtxdb("mtxdb_tools"));
+        assert!(!is_from_mtxdb("rezzy::state::delta"));
+    }
+
+    /// mtxdb may report a problem while holding a lock that the thread with the
+    /// GIL is waiting for, so reporting it must not need the GIL.
+    #[test]
+    fn mtxdb_events_do_not_wait_for_the_gil() {
+        Python::initialize();
+        lazy_static::initialize(&crate::LOGGING_HANDLE);
+
+        let report = |event: fn()| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                tracing::subscriber::with_default(LogBridge, event);
+                let _ = sender.send(());
+            });
+            receiver
+        };
+        Python::attach(|_py| {
+            // An event that is written straight away does wait, which shows that
+            // this thread's hold on the GIL matters.
+            report(|| tracing::error!(target: "rezzy::test", "needs the GIL"))
+                .recv_timeout(Duration::from_millis(200))
+                .expect_err("the GIL was not held");
+
+            report(|| tracing::error!(target: "mtxdb::test", "does not need the GIL"))
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the event waited for the GIL");
+        });
     }
 }
