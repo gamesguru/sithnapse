@@ -46,7 +46,11 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
-from synapse.storage.databases.main.embedded_common import retry_on_contention
+from synapse.storage.databases.main.embedded_common import (
+    Pool,
+    retry_on_contention,
+    sync_now,
+)
 
 if TYPE_CHECKING:
     from synapse.events import EventBase
@@ -110,7 +114,11 @@ def put_timeline_rows(
 
 
 def remove_timeline_rows(rows: Sequence[tuple[str, str, int, int, int]]) -> None:
-    """Remove timeline keys and ID mappings for SQL-purged events."""
+    """Remove timeline keys and ID mappings for SQL-purged events.
+
+    They are gone from disk when this returns, as the caller then forgets which
+    ones it had to remove.
+    """
     if not rows:
         return
     from synapse.synapse_rust.mtxdb_engine import timeline_remove_rows
@@ -118,6 +126,7 @@ def remove_timeline_rows(rows: Sequence[tuple[str, str, int, int, int]]) -> None
     retry_on_contention(
         lambda: timeline_remove_rows(list(rows)), label="timeline_remove"
     )
+    sync_now(pools=[Pool.EVENT_DAG])
 
 
 def timeline_rows_for_events(
@@ -148,6 +157,7 @@ def purge_room_timeline(room_id: str) -> None:
     from synapse.synapse_rust.mtxdb_engine import timeline_purge_room
 
     timeline_purge_room(room_id)
+    sync_now(pools=[Pool.EVENT_DAG])
 
 
 def page_topological(

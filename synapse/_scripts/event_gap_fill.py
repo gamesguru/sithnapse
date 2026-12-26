@@ -428,6 +428,8 @@ def _check_version(gaps: JsonDict) -> None:
 
 async def _load_gaps(hs: HomeServer, gaps: JsonDict) -> list[Gaps]:
     _check_version(gaps)
+    if not gaps["rooms"]:
+        return []
     rooms, _ = await _load(hs, list(gaps["rooms"]))
     return [
         Gaps(room, gaps["rooms"][room.room_id]["waiting"])

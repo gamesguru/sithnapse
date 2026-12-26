@@ -278,6 +278,16 @@ class EventGapFillTestCase(unittest.HomeserverTestCase):
     def _check(self, gaps: JsonDict) -> JsonDict:
         return self.get_success(check(self.hs, gaps, self._answers()))[self.room_id]
 
+    def test_check_with_no_rooms(self) -> None:
+        gaps: JsonDict = {"version": gap_fill.GAPS_VERSION, "rooms": {}}
+        with mock.patch.object(gap_fill, "_load") as load:
+            load.side_effect = AssertionError("empty room list must not query SQL")
+            self.assertEqual(
+                self.get_success(check(self.hs, gaps, self._answers())), {}
+            )
+        load.assert_not_called()
+        self.assertEqual(self.servers.requests, [])
+
     def test_fills_gap(self) -> None:
         self._serve("remote", self.first, self.second)
         self._serve_keys()

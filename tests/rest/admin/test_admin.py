@@ -545,7 +545,10 @@ class PurgeHistoryTestCase(unittest.HomeserverTestCase):
         self.assertEqual(200, channel.code, msg=channel.json_body)
         self.assertEqual("complete", channel.json_body["status"])
 
-    def test_resumes_purge_task_with_legacy_token(self) -> None:
+    @parameterized.expand([("t123-456", "t123.0.456"), ("t123--456", "t123.0.-456")])
+    def test_resumes_purge_task_with_legacy_token(
+        self, saved_token: str, expected_token: str
+    ) -> None:
         """Old scheduled tasks keep their cutoff after token format changes."""
         pagination = self.hs.get_pagination_handler()
         task = ScheduledTask(
@@ -554,7 +557,7 @@ class PurgeHistoryTestCase(unittest.HomeserverTestCase):
             status=TaskStatus.ACTIVE,
             timestamp=0,
             resource_id=self.room_id,
-            params={"token": "t123-456", "delete_local_events": True},
+            params={"token": saved_token, "delete_local_events": True},
             result=None,
             error=None,
         )
@@ -570,7 +573,7 @@ class PurgeHistoryTestCase(unittest.HomeserverTestCase):
             status, result, error = self.get_success(pagination._purge_history(task))
 
         self.assertEqual((status, result, error), (TaskStatus.COMPLETE, None, None))
-        self.assertEqual(received, [(self.room_id, "t123.0.456", True)])
+        self.assertEqual(received, [(self.room_id, expected_token, True)])
 
 
 class ExperimentalFeaturesTestCase(unittest.HomeserverTestCase):

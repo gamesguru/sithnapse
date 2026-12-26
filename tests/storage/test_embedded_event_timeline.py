@@ -25,6 +25,7 @@ from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
 from synapse.storage.databases.main import embedded_event_timeline, stream
+from synapse.storage.databases.main.embedded_common import Pool
 from synapse.types import RoomStreamToken
 from synapse.util.clock import Clock
 
@@ -187,6 +188,18 @@ class EmbeddedEventTimelineTestCase(HomeserverTestCase):
         self.assertNotIn(self.sent[0], remaining_ids)
         self.assertNotIn(self.sent[11], remaining_ids)
         self.assertIn(self.sent[-1], remaining_ids)
+
+    def test_removed_rows_are_flushed_to_disk(self) -> None:
+        """Otherwise a crash could bring back rows of a purge already reported
+        as complete."""
+        with mock.patch.object(embedded_event_timeline, "sync_now") as sync:
+            embedded_event_timeline.remove_timeline_rows(
+                [(self.room_id, self.sent[0], 1, 1, 1)]
+            )
+            sync.assert_called_once_with(pools=[Pool.EVENT_DAG])
+            sync.reset_mock()
+            embedded_event_timeline.purge_room_timeline(self.room_id)
+            sync.assert_called_once_with(pools=[Pool.EVENT_DAG])
 
     def test_room_purge_removes_the_room_from_the_index(self) -> None:
         self.assertIsNotNone(

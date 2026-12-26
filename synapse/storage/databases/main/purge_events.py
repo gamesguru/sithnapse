@@ -168,18 +168,31 @@ def _enqueue_purge_mirror_cleanup_txn(
     redacted_event_ids: list[str],
     deleted_event_ids: list[str],
     retained_event_ids: list[str] | None = None,
+    room_id: str | None = None,
+    mapping_event_ids: list[str] | None = None,
+    timeline_rows: list[tuple[str, str, int, int, int]] | None = None,
 ) -> None:
     """Persist cleanup targets in the same transaction that removes SQL rows."""
-    if redacted_event_ids or deleted_event_ids or retained_event_ids:
+    if (
+        redacted_event_ids
+        or deleted_event_ids
+        or retained_event_ids
+        or mapping_event_ids
+        or timeline_rows
+    ):
         txn.execute(
             "INSERT INTO embedded_purge_cleanup"
-            " (purge_id, redacted_event_ids, deleted_event_ids, retained_event_ids)"
-            " VALUES (?, ?, ?, ?)",
+            " (purge_id, redacted_event_ids, deleted_event_ids, retained_event_ids, room_id,"
+            " mapping_event_ids, timeline_rows)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 purge_id,
                 json.dumps(redacted_event_ids),
                 json.dumps(deleted_event_ids),
                 json.dumps(retained_event_ids or []),
+                room_id,
+                json.dumps(mapping_event_ids or []),
+                json.dumps(timeline_rows or []),
             ),
         )
 
@@ -257,7 +270,7 @@ The tables with a `room_id` column regardless of whether they have a useful inde
 class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
     async def purge_history(
         self, room_id: str, token: str, delete_local_events: bool
-    ) -> set[int]:
+    ) -> tuple[set[int], list[str]]:
         """Deletes room history before a certain point.
 
         Note that only a single purge can occur at once, this is guaranteed via
@@ -272,10 +285,12 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 state groups).
 
         Returns:
-            The set of state groups that are referenced by deleted events.
+            The state groups referenced by deleted events and the cleanup steps
+            which failed after the SQL deletion committed.
         """
 
         parsed_token = await RoomStreamToken.parse(self, token)
+        await self._retry_room_purge_cleanups(room_id)
 
         purge_id = str(uuid.uuid4())
         post_commit: list[tuple[str, Callable[[], None]]] = []
@@ -288,8 +303,8 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             post_commit,
             purge_id,
         )
-        await self._run_post_commit(post_commit, purge_id)
-        return referenced_state_groups
+        failed = await self._run_post_commit(post_commit, purge_id)
+        return referenced_state_groups, failed
 
     async def _run_post_commit(
         self, steps: list[tuple[str, Callable[[], None]]], purge_id: str
@@ -299,25 +314,50 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         reactor.
 
         Returns:
-            The labels of the steps which failed. Doesn't include queued deletions
-            of events and redactions, as those are retried at the next startup.
+            The labels of all steps which failed, including queued deletions.
         """
+        failed: list[str] = []
         if getattr(self, "_embedded_event_json_enabled", False):
             try:
                 await self._drain_purge_mirror_cleanups(purge_id)
             except Exception:
                 # The SQL purge has committed, so the caller must still go on
                 # to clean up its state groups. The queued row survives, and is
-                # retried at the next startup.
+                # retried by a later purge of this room or at the next startup.
+                failed.append(f"queued deletions ({purge_id})")
                 logger.exception(
                     "[purge] could not delete purged events from mtxdb; "
-                    "will retry at the next startup"
+                    "will retry on another purge or at the next startup"
                 )
-        if not steps:
-            return []
-        return await defer_to_thread(self.hs.get_reactor(), _run_purge_cleanups, steps)
+        if steps:
+            failed.extend(
+                await defer_to_thread(self.hs.get_reactor(), _run_purge_cleanups, steps)
+            )
+        return failed
 
-    async def _drain_purge_mirror_cleanups(self, purge_id: str | None = None) -> None:
+    async def _retry_room_purge_cleanups(self, room_id: str) -> None:
+        """Retry this room's original deletions while the caller holds its purge lock."""
+        if not getattr(self, "_embedded_event_json_enabled", False):
+            return
+
+        def has_unowned_cleanup(txn: LoggingTransaction) -> bool:
+            txn.execute(
+                "SELECT 1 FROM embedded_purge_cleanup WHERE room_id IS NULL LIMIT 1"
+            )
+            return txn.fetchone() is not None
+
+        if await self.db_pool.runInteraction(
+            "check_unowned_purge_cleanup", has_unowned_cleanup
+        ):
+            raise RuntimeError(
+                "Pending purge cleanup has no recorded room. Stop all Synapse "
+                "processes and restart the writer to finish it before retrying the purge."
+            )
+        await self._drain_purge_mirror_cleanups(room_id=room_id)
+
+    async def _drain_purge_mirror_cleanups(
+        self, purge_id: str | None = None, *, room_id: str | None = None
+    ) -> None:
         """Delete purged events and redactions from mtxdb, as queued in SQL by
         the purge transaction.
 
@@ -326,36 +366,58 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         saved in the meantime is not lost. All of it can be repeated.
 
         Args:
-            purge_id: Only drain this purge's row. If None, drain every row; only
-                safe before serving traffic, as an old row may name events that
-                are being persisted again.
+            purge_id: Only drain this purge's row.
+            room_id: Only drain this room's rows, with its purge lock held.
+                Without either filter, drain every row; this is only safe before
+                serving traffic, as events may otherwise be persisted again.
         """
 
         def _pending_txn(
             txn: LoggingTransaction,
         ) -> list[
-            tuple[str, list[str], set[str], list[str], dict[str, list[str]], list[str]]
+            tuple[
+                str,
+                list[str],
+                set[str],
+                list[str],
+                dict[str, list[str]],
+                list[str],
+                list[str],
+                list[tuple[str, str, int, int, int]],
+            ]
         ]:
             sql = (
-                "SELECT purge_id, redacted_event_ids, deleted_event_ids, retained_event_ids"
+                "SELECT purge_id, redacted_event_ids, deleted_event_ids, retained_event_ids,"
+                " mapping_event_ids, timeline_rows"
                 " FROM embedded_purge_cleanup"
             )
-            if purge_id is None:
-                txn.execute(sql)
-            else:
+            if purge_id is not None:
                 txn.execute(sql + " WHERE purge_id = ?", (purge_id,))
+            elif room_id is not None:
+                txn.execute(sql + " WHERE room_id = ?", (room_id,))
+            else:
+                txn.execute(sql)
             pending = [
                 (
                     row_id,
                     set(json.loads(redacted)),
                     set(json.loads(deleted)),
                     set(json.loads(retained)),
+                    set(json.loads(mappings)),
+                    [tuple(row) for row in json.loads(timeline)],
                 )
-                for row_id, redacted, deleted, retained in txn.fetchall()
+                for row_id, redacted, deleted, retained, mappings, timeline in txn.fetchall()
             ]
 
             result = []
-            for row_id, redacted_ids, purged_ids, retained_ids in pending:
+            for (
+                row_id,
+                redacted_ids,
+                purged_ids,
+                retained_ids,
+                mapping_ids,
+                timeline,
+            ) in pending:
                 rooms: dict[str, str] = {}
                 for batch in batch_iter(redacted_ids | purged_ids, 100):
                     clause, args = make_in_list_sql_clause(
@@ -380,6 +442,20 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                         f"SELECT event_id FROM events WHERE outlier AND {clause}", args
                     )
                     still_outliers.extend(row[0] for row in txn.fetchall())
+                # A later non-outlier event is live again. Its new mapping and
+                # timeline must survive a retry of the old purge.
+                normal_ids: set[str] = set()
+                for batch in batch_iter(
+                    mapping_ids | {row[1] for row in timeline}, 100
+                ):
+                    clause, args = make_in_list_sql_clause(
+                        txn.database_engine, "event_id", batch
+                    )
+                    txn.execute(
+                        f"SELECT event_id FROM events WHERE NOT outlier AND {clause}",
+                        args,
+                    )
+                    normal_ids.update(row[0] for row in txn.fetchall())
                 result.append(
                     (
                         row_id,
@@ -388,6 +464,8 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                         list(deleted_ids),
                         redacted_by_room,
                         still_outliers,
+                        list((mapping_ids - normal_ids) | deleted_ids),
+                        [row for row in timeline if row[1] not in normal_ids],
                     )
                 )
             return result
@@ -403,6 +481,8 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
             deleted_ids,
             by_room,
             retained_ids,
+            mapping_ids,
+            timeline_rows,
         ) in pending:
             try:
                 reactor = self.hs.get_reactor()
@@ -421,16 +501,18 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                     redacted_ids,
                     deleted_ids,
                 )
-                if deleted_ids:
+                if mapping_ids:
                     # Keep the IDs in the SQL queue until these mappings are gone.
                     # A room-purge retry cannot recover them from deleted SQL rows.
                     await defer_to_thread(
                         reactor,
                         delete_event_to_state_group_batch,
                         self._embedded_db_engine,
-                        deleted_ids,
+                        mapping_ids,
                     )
                     await defer_to_thread(reactor, sync_now, [Pool.STATE])
+                if timeline_rows:
+                    await defer_to_thread(reactor, remove_timeline_rows, timeline_rows)
                 remaining = await self.db_pool.runInteraction(
                     "get_remaining_redactions", get_sql_redactions_txn, redacted_ids
                 )
@@ -573,6 +655,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         txn.execute("SELECT event_id, should_delete FROM events_to_purge")
         event_rows = txn.fetchall()
 
+        mapping_event_ids: list[str] = []
         timeline_rows: list[tuple[str, str, int, int, int]] = []
         if getattr(self, "_embedded_db_engine", None) is not None:
             txn.execute(
@@ -746,16 +829,9 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 "[purge] found %i referenced state groups", len(referenced_state_groups)
             )
 
-            state_group_keys = list(event_id_to_state_group.keys())
-            post_commit.append(
-                (
-                    "event_to_state_group delete",
-                    lambda: delete_event_to_state_group_batch(
-                        self._embedded_db_engine, state_group_keys
-                    ),
-                )
-            )
-            post_commit.append(("state sync", lambda: sync_now(pools=[Pool.STATE])))
+            # The queued cleanup also deletes these mappings, so a failed
+            # purge can retry them after the SQL event rows are gone.
+            mapping_event_ids = list(event_id_to_state_group.keys())
         else:
             # Get all state groups that are referenced by events that are to be
             # deleted.
@@ -824,17 +900,16 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         ]
         if getattr(self, "_embedded_event_json_enabled", False):
             _enqueue_purge_mirror_cleanup_txn(
-                txn, purge_id, redacted_event_ids, deleted_ids, retained_ids
+                txn,
+                purge_id,
+                redacted_event_ids,
+                deleted_ids,
+                retained_ids,
+                room_id,
+                mapping_event_ids=mapping_event_ids,
+                timeline_rows=timeline_rows,
             )
-        if retained_ids and getattr(self, "_embedded_event_json_enabled", False):
-
-            def mark_outliers() -> None:
-                # Retained events become outliers, as in `events` above.
-                patch_event_statuses(retained_ids, outlier=True)
-                sync_now(pools=[Pool.EVENT_DAG])
-
-            cleanups.append(("event statuses", mark_outliers))
-        if timeline_rows:
+        if timeline_rows and not getattr(self, "_embedded_event_json_enabled", False):
             cleanups.append(
                 (
                     "event timeline index",
@@ -1021,6 +1096,8 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         # We then run the same purge a second time without this isolation level to
         # purge any of those rows which were added during the first.
 
+        await self._retry_room_purge_cleanups(room_id)
+
         logger.info("[purge] Starting initial main purge of [1/2]")
         purge_id = str(uuid.uuid4())
         post_commit: list[tuple[str, Callable[[], None]]] = []
@@ -1127,7 +1204,12 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
         # purge commits. The callbacks retry transient mtxdb contention.
         if room_event_ids and getattr(self, "_embedded_event_json_enabled", False):
             _enqueue_purge_mirror_cleanup_txn(
-                txn, purge_id, room_redacted_event_ids, room_event_ids
+                txn,
+                purge_id,
+                room_redacted_event_ids,
+                room_event_ids,
+                room_id=room_id,
+                mapping_event_ids=room_event_ids,
             )
         if getattr(self, "_embedded_db_engine", None) is not None:
             # The edges are keyed by room and may exist without any SQL event
@@ -1143,7 +1225,7 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 )
             )
         post_commit.extend(room_cleanups)
-        if room_event_ids:
+        if room_event_ids and not getattr(self, "_embedded_event_json_enabled", False):
             post_commit.append(
                 (
                     "event_to_state_group delete",

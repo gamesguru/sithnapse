@@ -199,6 +199,17 @@ was; `--check` counts it as "purged events still named by edges" and "state
 groups of deleted rooms". An event that only lost its body still has its edge
 record and locator, and either of them makes both commands fail.
 
+A purge task now fails if its mtxdb cleanup is incomplete, even though its SQL
+transaction has committed. Repeating the purge retries the original queued work
+for that room, including state mappings and timeline entries. Events fetched
+again and stored as non-outliers keep their new mappings and timeline entries.
+State-group cleanup is still attempted before a history purge reports failure.
+
+Older queued deletions have no recorded room. Stop all Synapse processes and
+start the writer first to finish those deletions before retrying a purge. Startup
+attempts every queued cleanup and refuses to serve if any fails; resolve the
+storage error and retry. Do not discard queue rows to bypass this check.
+
 ## Starting the server on a converted store
 
 The server starts on the format marker in the store. `migrate-synapse` writes it

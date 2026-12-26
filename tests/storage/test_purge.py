@@ -323,8 +323,7 @@ class PurgeTests(HomeserverTestCase):
         self._assert_mirrors(engine, target["event_id"], present=False)
 
     def test_failed_mirror_cleanup_is_kept_and_retried(self) -> None:
-        """If mtxdb is unavailable the purge still finishes, and the deletion
-        stays queued until a later drain completes it."""
+        """A failed purge reports unfinished deletion and keeps its retry targets."""
         self._enable_embedded_engine()
         store = self.store
         first = self.helper.send(self.room_id, body="first")["event_id"]
@@ -332,6 +331,8 @@ class PurgeTests(HomeserverTestCase):
         last = self.helper.send(self.room_id, body="last")["event_id"]
         token = self.get_success(store.get_topological_token_for_event(last))
         token_str = self.get_success(token.to_string(store))
+        second_group = mtxdb_engine.get_event_state_groups([second])[0]
+        self.assertIsNotNone(second_group)
 
         def queued() -> int:
             return len(
@@ -347,10 +348,11 @@ class PurgeTests(HomeserverTestCase):
             "_delete_purge_event_mirrors",
             side_effect=RuntimeError("mtxdb unavailable"),
         ):
-            self.get_success(
+            self.get_failure(
                 self._storage_controllers.purge_events.purge_history(
                     self.room_id, token_str, True
-                )
+                ),
+                RuntimeError,
             )
         self.assertEqual(queued(), 1)
 
@@ -376,6 +378,191 @@ class PurgeTests(HomeserverTestCase):
         self.assertEqual(queued(), 0)
         statuses = get_event_statuses([first, second])
         self.assertEqual(set(statuses), {second})
+        self.assertEqual(mtxdb_engine.get_event_state_groups([second])[0], second_group)
+
+    def test_room_purge_retry_deletes_original_event_mappings(self) -> None:
+        """Retry the original queued IDs even after their SQL rows are gone."""
+        self._enable_embedded_engine()
+        room_id = self.helper.create_room_as(self.user_id)
+        event_id = self.helper.send(room_id, body="purged")["event_id"]
+        self.assertIsNotNone(mtxdb_engine.get_event_state_groups([event_id])[0])
+        controller = self._storage_controllers.purge_events
+
+        with (
+            patch.object(
+                purge_events_module,
+                "delete_event_to_state_group_batch",
+                side_effect=RuntimeError("mapping deletion unavailable"),
+            ),
+            patch.object(
+                self.state_store,
+                "purge_room_state",
+                wraps=self.state_store.purge_room_state,
+            ) as purge_room_state,
+        ):
+            self.get_failure(controller.purge_room(room_id), RuntimeError)
+        purge_room_state.assert_called_once()
+        self.assertEqual(
+            self.get_success(
+                self.store.db_pool.simple_select_list(
+                    "events", {"event_id": event_id}, ["event_id"]
+                )
+            ),
+            [],
+        )
+        self.assertIsNotNone(mtxdb_engine.get_event_state_groups([event_id])[0])
+
+        # The second request cannot rediscover event_id from SQL. It must use
+        # the first request's durable cleanup row.
+        self.get_success(controller.purge_room(room_id))
+        self.assertIsNone(mtxdb_engine.get_event_state_groups([event_id])[0])
+        self.assertEqual(
+            self.get_success(
+                self.store.db_pool.simple_select_list(
+                    "embedded_purge_cleanup", {"room_id": room_id}, ["purge_id"]
+                )
+            ),
+            [],
+        )
+
+    def test_history_purge_retry_deletes_retained_event_mapping(self) -> None:
+        """Retained outliers must also lose their original state mappings."""
+        self._enable_embedded_engine()
+        retained = self.helper.send(self.room_id, body="retained")["event_id"]
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        token = self.get_success(self.store.get_topological_token_for_event(last))
+        token_str = self.get_success(token.to_string(self.store))
+        controller = self._storage_controllers.purge_events
+        self.assertIsNotNone(mtxdb_engine.get_event_state_groups([retained])[0])
+
+        with patch.object(
+            purge_events_module,
+            "delete_event_to_state_group_batch",
+            side_effect=RuntimeError("mapping deletion unavailable"),
+        ):
+            self.get_failure(
+                controller.purge_history(self.room_id, token_str, False), RuntimeError
+            )
+        self.assertTrue(
+            self.get_success(
+                self.store.db_pool.simple_select_one_onecol(
+                    "events", {"event_id": retained}, "outlier"
+                )
+            )
+        )
+        self.assertIsNotNone(mtxdb_engine.get_event_state_groups([retained])[0])
+
+        self.get_success(controller.purge_history(self.room_id, token_str, False))
+        self.assertIsNone(mtxdb_engine.get_event_state_groups([retained])[0])
+
+    def test_history_purge_retry_removes_original_timeline_rows(self) -> None:
+        """A retry uses saved timeline keys after SQL no longer has the event."""
+        from synapse.storage.databases.main.embedded_event_timeline import page_stream
+
+        self._enable_embedded_engine()
+        with patch.dict("os.environ", {"SYNAPSE_MTXDB_TIMELINE": "write"}):
+            first = self.helper.send(self.room_id, body="first")["event_id"]
+            last = self.helper.send(self.room_id, body="last")["event_id"]
+        token = self.get_success(self.store.get_topological_token_for_event(last))
+        token_str = self.get_success(token.to_string(self.store))
+        controller = self._storage_controllers.purge_events
+
+        with patch.object(
+            purge_events_module,
+            "remove_timeline_rows",
+            side_effect=RuntimeError("timeline deletion unavailable"),
+        ):
+            self.get_failure(
+                controller.purge_history(self.room_id, token_str, True), RuntimeError
+            )
+        self.assertIn(
+            first,
+            {row[0] for row in page_stream(self.room_id, None, None, True, 100) or []},
+        )
+        self.assertEqual(
+            self.get_success(
+                self.store.db_pool.simple_select_list(
+                    "events", {"event_id": first}, ["event_id"]
+                )
+            ),
+            [],
+        )
+
+        self.get_success(controller.purge_history(self.room_id, token_str, True))
+        self.assertNotIn(
+            first,
+            {row[0] for row in page_stream(self.room_id, None, None, True, 100) or []},
+        )
+
+    def test_history_purge_retry_is_limited_to_its_room(self) -> None:
+        """A live retry must leave another room's queued work alone."""
+        self._enable_embedded_engine()
+        other_room = self.helper.create_room_as(self.user_id)
+        for purge_id, room_id in (
+            ("this-room-cleanup", self.room_id),
+            ("other-room-cleanup", other_room),
+        ):
+            self.get_success(
+                self.store.db_pool.runInteraction(
+                    "queue_room_cleanup",
+                    purge_events_module._enqueue_purge_mirror_cleanup_txn,
+                    purge_id,
+                    [],
+                    ["$" + purge_id],
+                    [],
+                    room_id=room_id,
+                )
+            )
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        token = self.get_success(self.store.get_topological_token_for_event(last))
+        token_str = self.get_success(token.to_string(self.store))
+        self.get_success(
+            self._storage_controllers.purge_events.purge_history(
+                self.room_id, token_str, True
+            )
+        )
+        remaining = self.get_success(
+            self.store.db_pool.simple_select_list(
+                "embedded_purge_cleanup", None, ["purge_id"]
+            )
+        )
+        self.assertEqual(remaining, [("other-room-cleanup",)])
+
+    def test_legacy_cleanup_requires_startup_replay_before_live_purge(self) -> None:
+        """A queue row without a room cannot safely be retried during traffic."""
+        self._enable_embedded_engine()
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        token = self.get_success(self.store.get_topological_token_for_event(last))
+        token_str = self.get_success(token.to_string(self.store))
+        self.get_success(
+            self.store.db_pool.runInteraction(
+                "queue_legacy_cleanup",
+                purge_events_module._enqueue_purge_mirror_cleanup_txn,
+                "legacy-cleanup",
+                [],
+                ["$legacy-cleanup"],
+                [],
+            )
+        )
+        self.get_failure(
+            self._storage_controllers.purge_events.purge_history(
+                self.room_id, token_str, True
+            ),
+            RuntimeError,
+        )
+        remaining = self.get_success(
+            self.store.db_pool.simple_select_list(
+                "embedded_purge_cleanup", None, ["purge_id"]
+            )
+        )
+        self.assertEqual(remaining, [("legacy-cleanup",)])
+
+        self.get_success(self.store._drain_purge_mirror_cleanups())
+        self.get_success(
+            self._storage_controllers.purge_events.purge_history(
+                self.room_id, token_str, True
+            )
+        )
 
     def test_failed_purge_cleanup_does_not_skip_later_queued_rows(self) -> None:
         """A queued row that keeps failing must not prevent later rows from
@@ -854,10 +1041,11 @@ class PurgeTests(HomeserverTestCase):
                 wraps=self.state_deletion_store.mark_state_groups_as_pending_deletion,
             ) as mark_for_deletion,
         ):
-            self.get_success(
+            self.get_failure(
                 self._storage_controllers.purge_events.purge_history(
                     self.room_id, token_str, True
-                )
+                ),
+                RuntimeError,
             )
         mark_for_deletion.assert_called_once()
 

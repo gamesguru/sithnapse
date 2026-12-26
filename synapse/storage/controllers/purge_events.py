@@ -100,7 +100,7 @@ class PurgeEventsStorageController:
             async with self.hs.get_worker_locks_handler().acquire_read_write_lock(
                 NEW_EVENT_DURING_PURGE_LOCK_NAME, room_id, write=True
             ):
-                state_groups = await self.stores.main.purge_history(
+                state_groups, failed = await self.stores.main.purge_history(
                     room_id, token, delete_local_events
                 )
 
@@ -112,6 +112,13 @@ class PurgeEventsStorageController:
                 await self.stores.state_deletion.mark_state_groups_as_pending_deletion(
                     sg_to_delete
                 )
+
+                if failed:
+                    raise RuntimeError(
+                        "Could not delete all selected history from mtxdb; "
+                        "purge the room history again to retry. Failed cleanups: "
+                        + ", ".join(sorted(failed))
+                    )
 
     async def _find_unreferenced_groups(
         self,

@@ -19,6 +19,7 @@
 #
 #
 import logging
+import re
 from typing import TYPE_CHECKING, cast
 
 import attr
@@ -92,15 +93,11 @@ def _normalize_scheduled_purge_token(token: str) -> str:
     if not token.startswith("t") or "." in token:
         return token
 
-    parts = token[1:].split("-")
-    if len(parts) != 2:
+    match = re.fullmatch(r"t(-?\d+)-(-?\d+)", token)
+    if match is None:
         return token
 
-    try:
-        topological, stream = (int(part) for part in parts)
-    except ValueError:
-        return token
-
+    topological, stream = (int(part) for part in match.groups())
     return f"t{topological}.0.{stream}"
 
 
