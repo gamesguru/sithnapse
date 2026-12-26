@@ -178,8 +178,5 @@ unless those changes are recovered separately.
 - Rollback is rehearsed as a matched SQL and mtxdb backup restore, including the
   fact that traffic after the backup is lost unless separately recovered.
   Restoring the old mtxdb directory alone cannot undo the SQL schema upgrade.
-- Scheduled or active `purge_history` tasks created by the previous release are
-  completed before the upgrade, or recreated afterwards with equivalent cutoffs.
-  Their saved two-part historical token format is no longer accepted.
 - Server start/serve, room-state comparison, federation, rollback and outage
   duration are verified separately from the mtxdb-only conversion.
