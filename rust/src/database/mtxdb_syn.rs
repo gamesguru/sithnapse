@@ -1425,6 +1425,17 @@ mod room_index {
         Ok(())
     }
 
+    /// Remove part of a record left at the end by a crash or a failed write.
+    /// Records are found by their position, so it would hide all later ones.
+    fn remove_partial_record(file: &File) -> std::io::Result<()> {
+        let length = file.metadata()?.len();
+        let partial = length % RECORD_LEN as u64;
+        if partial != 0 {
+            file.set_len(length - partial)?;
+        }
+        Ok(())
+    }
+
     fn cached_handle(shard: u8, create: bool) -> PyResult<Option<std::sync::Arc<File>>> {
         let key = (shard, create);
         let mut guard = HANDLES
@@ -1453,6 +1464,13 @@ mod room_index {
             }
         };
         check_record_layout(&file, &path)?;
+        if create {
+            remove_partial_record(&file).map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "failed to repair room_index file: {e}"
+                ))
+            })?;
+        }
         let file = Arc::new(file);
         map.put(key, Arc::clone(&file));
         Ok(Some(file))
@@ -1478,9 +1496,16 @@ mod room_index {
             let prefix_start = group_start + 8;
             let n = std::cmp::min(room_prefix.len(), ROOM_PREFIX_LEN);
             record[prefix_start..prefix_start + n].copy_from_slice(&room_prefix[..n]);
-            file.write_all(&record).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("room_index write failed: {e}"))
-            })?;
+            if let Err(e) = file.write_all(&record) {
+                // Part of the record may have been written. Opening the file
+                // again removes it.
+                if let Ok(mut handles) = HANDLES.lock() {
+                    handles.as_mut().map(|handles| handles.pop(&(shard, true)));
+                }
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "room_index write failed: {e}"
+                )));
+            }
             DIRTY
                 .lock()
                 .map_err(|e| {
@@ -1737,8 +1762,6 @@ mod room_index {
 
         #[test]
         fn backward_scan_returns_newest_nonzero_prefix_across_chunks() {
-            use std::io::Write as _;
-
             super::super::test_store::ensure_open();
 
             // More records than one scan chunk in a single shard. Step by the
@@ -1754,17 +1777,16 @@ mod room_index {
             put(&[(group_at(7), b"NEWPREFX".to_vec())]).expect("overwrite");
             put(&[(group_at(8), b"KEEPPFX1".to_vec())]).expect("put");
             put(&[(group_at(8), Vec::new())]).expect("zero record");
-            // A torn trailing partial record is ignored. Truncate it back
-            // afterwards: shard 0 is shared with the other tests in this
-            // module, and a later append would otherwise land after the
-            // fragment and misalign every record that follows.
+            // A torn trailing partial record is ignored. Tear a copy: other
+            // tests append to the shared file.
             let path = index_path(shard_for(base), false).expect("path");
-            let clean_len = std::fs::metadata(&path).expect("metadata").len();
-            OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .and_then(|mut f| f.write_all(b"torn"))
-                .expect("append torn tail");
+            let mut torn = tempfile::tempfile().expect("temp file");
+            torn.write_all(&std::fs::read(&path).expect("read index"))
+                .and_then(|()| torn.write_all(b"torn"))
+                .expect("write torn copy");
+            let found = scan_latest_prefixes(&torn, &HashSet::from([group_at(0), group_at(7)]));
+            assert_eq!(found[&group_at(0)], *b"OLDPREFX");
+            assert_eq!(found[&group_at(7)], *b"NEWPREFX");
 
             *PREFIX_CACHE.lock().expect("no poison") = None;
             let got = get_many(&[
@@ -1780,12 +1802,28 @@ mod room_index {
             assert_eq!(got[2], Some(b"KEEPPFX1".to_vec()));
             assert_eq!(got[3], Some(b"OLDPREFX".to_vec()));
             assert_eq!(got[4], None, "never-written group is a miss");
+        }
 
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .and_then(|f| f.set_len(clean_len))
-                .expect("truncate torn tail");
+        /// A crash can leave part of a record at the end of an index file.
+        /// Records written after it must still be found.
+        #[test]
+        fn partial_last_record_is_removed() {
+            let record =
+                |group: i64| [&INDEX_MAGIC[..], &group.to_be_bytes(), b"ROOM6MNO"].concat();
+            let mut file = tempfile::tempfile().expect("temp file");
+            file.write_all(&[record(0), record(64), b"MTRI\0\0".to_vec()].concat())
+                .expect("write fixture");
+
+            remove_partial_record(&file).expect("repair");
+            assert_eq!(
+                file.metadata().expect("metadata").len(),
+                2 * RECORD_LEN as u64
+            );
+            // `put` appends.
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).expect("seek");
+            file.write_all(&record(128)).expect("append");
+            let found = scan_latest_prefixes(&file, &HashSet::from([0, 64, 128]));
+            assert_eq!(found.len(), 3);
         }
 
         fn layout_check_file(bytes: &[u8]) -> PyResult<()> {
