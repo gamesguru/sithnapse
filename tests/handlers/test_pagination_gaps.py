@@ -23,7 +23,7 @@ stand-in for `maybe_backfill` reveal them a batch at a time.
 
 import json
 from http import HTTPStatus
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import quote
 
 from twisted.internet.testing import MemoryReactor
@@ -76,7 +76,11 @@ class PaginationGapTestCase(unittest.HomeserverTestCase):
         remote_hosts = patch.object(
             self.store,
             "get_current_hosts_in_room",
-            AsyncMock(return_value={hs.hostname, "remote.example.com"}),
+            AsyncMock(
+                return_value={hs.hostname, "remote.example.com"},
+                # Membership changes clear the real method's cache.
+                invalidate_local=Mock(),
+            ),
         )
         remote_hosts.start()
         self.addCleanup(remote_hosts.stop)
@@ -159,13 +163,14 @@ class PaginationGapTestCase(unittest.HomeserverTestCase):
         from_token: str,
         limit: int = 5,
         event_filter: str | None = None,
+        access_token: str | None = None,
     ) -> dict:
         filter_param = f"&filter={quote(event_filter)}" if event_filter else ""
         channel = self.make_request(
             "GET",
             f"/rooms/{self.room_id}/messages?dir={direction}&from={from_token}"
             f"&limit={limit}{filter_param}",
-            access_token=self.token,
+            access_token=access_token or self.token,
         )
         retry_after = channel.headers.getRawHeaders("Retry-After")
         return {
@@ -377,8 +382,8 @@ class PaginationGapTestCase(unittest.HomeserverTestCase):
 
         self.assertGreater(self.backfill_calls, 0)
 
-    def test_forward_filtered_page_resumes_immediately_before_gap(self) -> None:
-        """An empty filtered page before a gap must not skip later matches."""
+    def test_forward_filtered_page_returns_matches_after_unfilled_gap(self) -> None:
+        """A gap we can't fill must not hide matching events which come after it."""
         handler = self.hs.get_federation_handler()
         matching_event_ids = [
             self.helper.send(
@@ -396,23 +401,80 @@ class PaginationGapTestCase(unittest.HomeserverTestCase):
         event_filter = json.dumps({"types": ["m.room.notice"]})
 
         with patch.object(handler, "maybe_backfill", self._unreachable_backfill):
-            first_page = self._messages(
+            page = self._messages(
                 "f", token, limit=TOTAL_MESSAGES + 2, event_filter=event_filter
             )
-            self.assertEqual(first_page["code"], HTTPStatus.OK, first_page["body"])
-            self.assertEqual(first_page["body"]["chunk"], [])
-            next_token = first_page["body"].get("end")
-            self.assertIsNotNone(next_token)
-            self.assertNotEqual(next_token, token)
 
-            second_page = self._messages(
-                "f", next_token, limit=TOTAL_MESSAGES + 2, event_filter=event_filter
+        self.assertEqual(page["code"], HTTPStatus.OK, page["body"])
+        self.assertEqual(
+            [event["event_id"] for event in page["body"]["chunk"]],
+            matching_event_ids,
+        )
+
+    def test_page_crosses_a_gap_in_history_the_reader_cannot_see(self) -> None:
+        """A gap in history which the reader may not see must not empty the page.
+
+        We don't ask other servers for history which nobody here may see, so such a
+        gap stays. If a page ended there, it could hold only events which the reader
+        may not see, and some clients stop when they get an empty page.
+        """
+
+        def set_visibility(visibility: str) -> None:
+            self.helper.send_state(
+                self.room_id,
+                "m.room.history_visibility",
+                {"history_visibility": visibility},
+                tok=self.token,
             )
-            self.assertEqual(second_page["code"], HTTPStatus.OK, second_page["body"])
-            self.assertEqual(
-                [event["event_id"] for event in second_page["body"]["chunk"]],
-                matching_event_ids,
-            )
+
+        def send(body: str) -> str:
+            return self.helper.send(self.room_id, body, tok=self.token)["event_id"]
+
+        # Remove the gap from `prepare`: this room has only the one made below.
+        self._set_outlier([self.event_ids[i] for i in HIDDEN], False)
+
+        before = send("before")
+        set_visibility("joined")
+        send("not visible, before the gap")
+        # Something which the filter leaves out, right before the gap.
+        self.helper.send_state(
+            self.room_id, "m.room.topic", {"topic": "topic"}, tok=self.token
+        )
+        missing = [send(f"missing {i}") for i in range(3)]
+        send("not visible, after the gap")
+        set_visibility("shared")
+        after = [send(f"after {i}") for i in range(3)]
+
+        reader = self.register_user("bob", "pass")
+        reader_token = self.login("bob", "pass")
+        self.helper.join(self.room_id, reader, tok=reader_token)
+
+        self._set_outlier(missing, True)
+        self._add_backward_extremity(missing[-1])
+
+        event_filter = json.dumps({"types": ["m.room.message"]})
+        handler = self.hs.get_federation_handler()
+
+        def get_page(direction: str, from_token: str) -> list[str]:
+            with patch.object(handler, "maybe_backfill", self._unreachable_backfill):
+                page = self._messages(
+                    direction,
+                    from_token,
+                    limit=8,
+                    event_filter=event_filter,
+                    access_token=reader_token,
+                )
+            self.assertEqual(page["code"], HTTPStatus.OK, page["body"])
+            return [event["event_id"] for event in page["body"]["chunk"]]
+
+        token = self.get_success(self.store.get_topological_token_for_event(before))
+        self.assertEqual(
+            get_page("f", self.get_success(token.to_string(self.store))), after
+        )
+        self.assertGreater(self.backfill_calls, 0)
+
+        backward_page = get_page("b", self._live_token())
+        self.assertEqual(backward_page[:4], [*reversed(after), before])
 
     def test_backward_pagination_attempts_the_gap_before_ending(self) -> None:
         """`/messages` must not end the timeline over a gap it has not tried to

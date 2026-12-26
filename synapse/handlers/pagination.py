@@ -1073,19 +1073,19 @@ class PaginationHandler:
             # event at a gap boundary: its missing predecessor may still be
             # backfilled, and events revealed behind the cursor would otherwise
             # never be returned by this run.
+            #
+            # Only do so while the fill is moving, as for a backward page. If
+            # nothing was fetched, return the page as it is: the reader may not
+            # be allowed to see any event before the gap, and cutting the page
+            # there would hide the later events which they can see.
             forward_gap_index = await find_gap_index(forward_unfiltered_events)
-            forward_cut_at_gap = False
             if (
                 forward_gap_index is not None
+                and backfill_progress
                 and await gap_can_be_filled()
                 and await has_retryable_gap(
                     forward_unfiltered_events[forward_gap_index].depth
                 )
-                # Cutting at the very first event hands back an empty page, which
-                # only makes sense while the fill is moving. Otherwise return the
-                # page as it is: cutting it and advancing the cursor would skip
-                # the events at the gap boundary.
-                and (forward_gap_index > 0 or backfill_progress)
             ):
                 events_before_gap = {
                     event.event_id
@@ -1097,11 +1097,10 @@ class PaginationHandler:
                 if events:
                     next_key = await gap_boundary_token(events[-1])
                     limited = True
-                    forward_cut_at_gap = True
-                elif backfill_progress:
-                    # The gap is the first event in the page and a fill is
-                    # moving. Returning the unchanged cursor as an empty 200
-                    # page makes clients spin; tell them this page is deferred.
+                else:
+                    # There is nothing to return before the gap. Returning the
+                    # unchanged cursor as an empty 200 page makes clients spin;
+                    # tell them this page is deferred.
                     raise SynapseError(
                         429,
                         "History is still being fetched, please retry",
@@ -1109,16 +1108,6 @@ class PaginationHandler:
                             "Retry-After": str(FORWARD_BACKFILL_RETRY_AFTER_SECONDS)
                         },
                     )
-                elif forward_gap_index > 0:
-                    # The filter hid every event before this gap, but may match
-                    # events after it. Resume after the last unfiltered event
-                    # before the gap so the next request can return those later
-                    # matches without skipping across the gap.
-                    next_key = await gap_boundary_token(
-                        forward_unfiltered_events[forward_gap_index - 1]
-                    )
-                    limited = True
-                    forward_cut_at_gap = True
 
             if page_hits_a_gap and not events:
                 # A failed or backed-off fill must not return an empty page with
@@ -1138,13 +1127,11 @@ class PaginationHandler:
                             "Retry-After": str(FORWARD_BACKFILL_RETRY_AFTER_SECONDS)
                         },
                     )
-                if not forward_cut_at_gap:
-                    limited = False
-                    if not backfill_progress:
-                        # With the gap at the start of the range, an empty
-                        # filtered page contains no matching events to skip.
-                        next_key = forward_unfiltered_next_key
-                        limited = forward_unfiltered_limited
+                limited = False
+                if not backfill_progress:
+                    # An empty filtered page contains no matching events to skip.
+                    next_key = forward_unfiltered_next_key
+                    limited = forward_unfiltered_limited
             elif not events and forward_unfiltered_events:
                 # A filter may remove the whole page. Keep pagination moving
                 # using the unfiltered range's cursor so later matching events
