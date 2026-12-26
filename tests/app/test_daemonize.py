@@ -23,7 +23,7 @@ from tests import unittest
 # main process and the workers use. The child's output goes to /dev/null, so it
 # leaves its results in a file.
 _SCRIPT = """
-import json, logging, os, signal, sys
+import json, logging, os, signal, sys, time
 
 from synapse.app._base import start_reactor
 from synapse.logging.context import LoggingContext
@@ -32,19 +32,29 @@ from synapse.synapse_rust import mtxdb_engine
 
 role, path, result_file = sys.argv[1:]
 
-def threads():
-    names = []
-    for thread in os.listdir("/proc/self/task"):
-        with open(f"/proc/self/task/{thread}/comm") as f:
-            names.append(f.read().strip())
-    return names
+def count_commits():
+    stats = mtxdb_engine.stats()
+    return sum(
+        stats[name]["durability"]["commits"]
+        for name in ("state", "event_dag", "server_info")
+    )
+
+def committer_is_running():
+    # Nothing waits for this commit, so only the group committer can make it.
+    before = count_commits()
+    mtxdb_engine.batch_put([(b"last", b"value")])
+    embedded_common.request_durable()
+    deadline = time.monotonic() + 10
+    while count_commits() == before and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return count_commits() > before
 
 def use_mtxdb(result):
     if role == "writer":
         for i in range(200):
             mtxdb_engine.batch_put([(b"key%d" % i, b"value")])
             embedded_common.request_durable()
-        result["committer"] = any(name.startswith("mtxdb-journal") for name in threads())
+        result["committer"] = committer_is_running()
     result["read"] = len(mtxdb_engine.batch_get([b"before", b"key199"]))
 
 def child():
