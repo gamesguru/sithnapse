@@ -1349,6 +1349,9 @@ mod room_index {
 
     static PREFIX_CACHE: Mutex<Option<LruCache<i64, [u8; ROOM_PREFIX_LEN]>>> = Mutex::new(None);
 
+    // Reopening a shard must not truncate a record while it is being appended.
+    static APPEND_LOCK: Mutex<()> = Mutex::new(());
+
     /// Handles are cached by fixed shard and access mode only.
     /// A read-only lookup must never poison the writable handle used by `put`.
     /// This bounds the process to at most two descriptors per shard. Reset by
@@ -1428,6 +1431,9 @@ mod room_index {
     /// Remove part of a record left at the end by a crash or a failed write.
     /// Records are found by their position, so it would hide all later ones.
     fn remove_partial_record(file: &File) -> std::io::Result<()> {
+        let _append = APPEND_LOCK
+            .lock()
+            .map_err(|e| std::io::Error::other(format!("lock poison: {e}")))?;
         let length = file.metadata()?.len();
         let partial = length % RECORD_LEN as u64;
         if partial != 0 {
@@ -1496,7 +1502,15 @@ mod room_index {
             let prefix_start = group_start + 8;
             let n = std::cmp::min(room_prefix.len(), ROOM_PREFIX_LEN);
             record[prefix_start..prefix_start + n].copy_from_slice(&room_prefix[..n]);
-            if let Err(e) = file.write_all(&record) {
+            let result = {
+                let _append = APPEND_LOCK.lock().map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!("lock poison: {e}"))
+                })?;
+                file.write_all(&record)
+            };
+            // Release APPEND_LOCK before taking HANDLES: reopening a handle
+            // holds HANDLES while waiting to repair its tail.
+            if let Err(e) = result {
                 // Part of the record may have been written. Opening the file
                 // again removes it.
                 if let Ok(mut handles) = HANDLES.lock() {
@@ -1824,6 +1838,38 @@ mod room_index {
             file.write_all(&record(128)).expect("append");
             let found = scan_latest_prefixes(&file, &HashSet::from([0, 64, 128]));
             assert_eq!(found.len(), 3);
+        }
+
+        #[test]
+        fn tail_repair_waits_for_an_in_progress_append() {
+            let file = Arc::new(tempfile::tempfile().expect("temp file"));
+            let record = [&INDEX_MAGIC[..], &64i64.to_be_bytes(), b"ROOM6MNO"].concat();
+            let append = APPEND_LOCK.lock().expect("append lock");
+            let mut writer = &*file;
+            writer.write_all(&record[..6]).expect("short write");
+
+            let repair_file = Arc::clone(&file);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let repair = std::thread::spawn(move || {
+                started_tx.send(()).expect("started");
+                remove_partial_record(&repair_file).expect("repair");
+                done_tx.send(()).expect("done");
+            });
+            started_rx.recv().expect("repair started");
+            let blocked = done_rx.recv_timeout(std::time::Duration::from_millis(50));
+            writer.write_all(&record[6..]).expect("continue write");
+            drop(append);
+            repair.join().expect("repair thread");
+            assert!(matches!(
+                blocked,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert_eq!(file.metadata().expect("metadata").len(), RECORD_LEN as u64);
+            assert_eq!(
+                scan_latest_prefixes(&file, &HashSet::from([64]))[&64],
+                *b"ROOM6MNO"
+            );
         }
 
         fn layout_check_file(bytes: &[u8]) -> PyResult<()> {
