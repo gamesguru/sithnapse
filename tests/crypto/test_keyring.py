@@ -357,6 +357,107 @@ class KeyringTestCase(unittest.HomeserverTestCase):
         d = kr.verify_json_for_server(self.hs.hostname, json1, 0)
         self.get_success(d)
 
+    def test_unavailable_key_is_not_a_wrong_signature(self) -> None:
+        """A mismatching signature under one key does not prove the object is
+        forged when another supported key could have signed it but is unavailable."""
+        known = signedjson.key.generate_signing_key("known")
+        wrong = signedjson.key.generate_signing_key("known")
+        unavailable = signedjson.key.generate_signing_key("unavailable")
+        known_key_id = get_key_id(known)
+        unavailable_key_id = get_key_id(unavailable)
+
+        seen_key_ids: list[str] = []
+
+        async def get_keys(
+            server_name: str, key_ids: list[str], minimum_valid_until_ts: int
+        ) -> dict[str, FetchKeyResult]:
+            self.assertEqual(server_name, "server1")
+            seen_key_ids.extend(key_ids)
+            if known_key_id not in key_ids:
+                return {}
+            return {known_key_id: FetchKeyResult(get_verify_key(known), 1200)}
+
+        mock_fetcher = Mock()
+        mock_fetcher.get_keys = Mock(side_effect=get_keys)
+        kr = keyring.Keyring(self.hs, test_only_key_fetchers=[mock_fetcher])
+
+        signed: JsonDict = {}
+        signedjson.sign.sign_json(signed, "server1", wrong)
+        signedjson.sign.sign_json(signed, "server1", unavailable)
+
+        e = self.get_failure(
+            kr.verify_json_for_server("server1", signed, 500), SynapseError
+        ).value
+        self.assertCountEqual(seen_key_ids, [known_key_id, unavailable_key_id])
+        self.assertNotIsInstance(e, keyring.WrongSignatureError)
+        self.assertIn("Failed to find any key", e.msg)
+
+    def test_banned_key_is_not_an_unavailable_key(self) -> None:
+        """A mismatching signature under a banned key does not make an available
+        key mismatch look like a missing key."""
+        allowed = signedjson.key.generate_signing_key("allowed")
+        wrong_allowed = signedjson.key.generate_signing_key("allowed")
+        banned = signedjson.key.generate_signing_key("banned")
+        wrong_banned = signedjson.key.generate_signing_key("banned")
+        allowed_key_id = get_key_id(allowed)
+        banned_key_id = get_key_id(banned)
+
+        async def get_keys(
+            server_name: str, key_ids: list[str], minimum_valid_until_ts: int
+        ) -> dict[str, FetchKeyResult]:
+            self.assertEqual(server_name, "server1")
+            keys: dict[str, FetchKeyResult] = {}
+            if allowed_key_id in key_ids:
+                keys[allowed_key_id] = FetchKeyResult(get_verify_key(allowed), 1200)
+            if banned_key_id in key_ids:
+                keys[banned_key_id] = FetchKeyResult(get_verify_key(banned), 1200)
+            return keys
+
+        mock_fetcher = Mock()
+        mock_fetcher.get_keys = Mock(side_effect=get_keys)
+        kr = keyring.Keyring(self.hs, test_only_key_fetchers=[mock_fetcher])
+
+        signed: JsonDict = {}
+        signedjson.sign.sign_json(signed, "server1", wrong_allowed)
+        signedjson.sign.sign_json(signed, "server1", wrong_banned)
+
+        with patch.object(
+            keyring,
+            "BANNED_SERVER_SIGNING_KEYS",
+            (encode_verify_key_base64(get_verify_key(banned)),),
+        ):
+            self.get_failure(
+                kr.verify_json_for_server("server1", signed, 500),
+                keyring.WrongSignatureError,
+            )
+
+    def test_available_key_verifies_with_unavailable_other_key(self) -> None:
+        available = signedjson.key.generate_signing_key("available")
+        unavailable = signedjson.key.generate_signing_key("unavailable")
+        available_key_id = get_key_id(available)
+        unavailable_key_id = get_key_id(unavailable)
+        seen_key_ids: list[str] = []
+
+        async def get_keys(
+            server_name: str, key_ids: list[str], minimum_valid_until_ts: int
+        ) -> dict[str, FetchKeyResult]:
+            self.assertEqual(server_name, "server1")
+            seen_key_ids.extend(key_ids)
+            if available_key_id not in key_ids:
+                return {}
+            return {available_key_id: FetchKeyResult(get_verify_key(available), 1200)}
+
+        mock_fetcher = Mock()
+        mock_fetcher.get_keys = Mock(side_effect=get_keys)
+        kr = keyring.Keyring(self.hs, test_only_key_fetchers=[mock_fetcher])
+
+        signed: JsonDict = {}
+        signedjson.sign.sign_json(signed, "server1", unavailable)
+        signedjson.sign.sign_json(signed, "server1", available)
+
+        self.get_success(kr.verify_json_for_server("server1", signed, 500))
+        self.assertCountEqual(seen_key_ids, [available_key_id, unavailable_key_id])
+
     def test_retained_alternate_body_verifies_and_warns(self) -> None:
         """A body retained under a reused key ID verifies historical signatures,
         and the use is logged at warning level."""

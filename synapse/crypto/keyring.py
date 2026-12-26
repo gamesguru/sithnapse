@@ -620,7 +620,7 @@ class Keyring:
 
         async def try_verify(
             keys_by_id: dict[str, FetchKeyResult],
-        ) -> tuple[bool, str | None, VerifyKey | None, SynapseError | None]:
+        ) -> tuple[bool, str | None, VerifyKey | None, SynapseError | None, bool]:
             # Refuse any object with a valid signature made by a banned key,
             # even if another signature on it also verifies.
             for key_id in verify_request.key_ids:
@@ -651,14 +651,19 @@ class Keyring:
                     )
 
             last_signature_error: SynapseError | None = None
+            unresolved_key = False
             for key_id in verify_request.key_ids:
                 key_result = keys_by_id.get(key_id)
                 if not key_result:
+                    if is_signing_algorithm_supported(key_id):
+                        unresolved_key = True
                     continue
+                usable_candidate = False
                 for verify_key, valid_until_ts in key_result.candidates():
                     if valid_until_ts < verify_request.minimum_valid_until_ts:
                         continue
 
+                    usable_candidate = True
                     if (
                         encode_verify_key_base64(verify_key)
                         in BANNED_SERVER_SIGNING_KEYS
@@ -681,8 +686,10 @@ class Keyring:
                     except SynapseError as e:
                         last_signature_error = e
                         continue
-                    return True, key_id, verify_key, None
-            return False, None, None, last_signature_error
+                    return True, key_id, verify_key, None, False
+                if not usable_candidate and is_signing_algorithm_supported(key_id):
+                    unresolved_key = True
+            return False, None, None, last_signature_error, unresolved_key
 
         # Requests may only be authenticated by the server's live keys, not by
         # every body retained for old events.
@@ -704,6 +711,7 @@ class Keyring:
             verified_key_id,
             verified_verify_key,
             last_signature_error,
+            unresolved_key,
         ) = await try_verify(keys)
 
         # We know the key ID, but it isn't live. If we don't know it at all, we
@@ -754,10 +762,11 @@ class Keyring:
                         verified_key_id,
                         verified_verify_key,
                         last_signature_error,
+                        unresolved_key,
                     ) = await try_verify(await usable_keys())
 
         if not verified:
-            if last_signature_error is not None:
+            if last_signature_error is not None and not unresolved_key:
                 raise last_signature_error
             raise SynapseError(
                 401,

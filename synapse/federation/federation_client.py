@@ -496,7 +496,7 @@ class FederationClient(FederationBase):
         | None = None,
     ) -> EventBase:
         try:
-            return await super()._check_sigs_and_hash(
+            checked = await super()._check_sigs_and_hash(
                 room_version, pdu, record_failure_callback
             )
         except InvalidEventSignatureError as e:
@@ -506,7 +506,11 @@ class FederationClient(FederationBase):
                 and room_version.event_format != EventFormatVersions.ROOM_V1_V2
             ):
                 self._wrongly_signed_state[pdu.event_id] = (pdu.room_id, pdu.type)
+            else:
+                self._wrongly_signed_state.pop(pdu.event_id, None)
             raise
+        self._wrongly_signed_state.pop(pdu.event_id, None)
+        return checked
 
     def get_type_of_wrongly_signed_state(
         self, room_id: str, event_id: str

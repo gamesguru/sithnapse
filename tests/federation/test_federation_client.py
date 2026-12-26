@@ -19,13 +19,20 @@
 #
 #
 import urllib
+from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
 import twisted.web.client
 from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
 
+from synapse.api.room_versions import RoomVersions
 from synapse.events import EventBase
+from synapse.federation.federation_base import (
+    FederationBase,
+    InvalidEventSignatureError,
+)
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
@@ -59,6 +66,58 @@ class FederationClientTest(FederatingHomeserverTestCase):
 
         self.creator = f"@creator:{self.OTHER_SERVER_NAME}"
         self.room_version = self.hs.config.server.default_room_version
+
+    def test_wrong_signature_mark_cleared_on_later_check(self) -> None:
+        """Only a current, confirmed signature mismatch is remembered."""
+        client = self.hs.get_federation_client()
+        event = cast(
+            EventBase,
+            SimpleNamespace(
+                event_id="$wrongly-signed:test",
+                room_id="!room:test",
+                type="org.example.test",
+                is_state=lambda: True,
+            ),
+        )
+        wrong = InvalidEventSignatureError(
+            "wrong signature", event.event_id, wrong_signature=True
+        )
+        unknown = InvalidEventSignatureError("no usable key", event.event_id)
+        check = mock.AsyncMock(side_effect=[wrong, unknown, wrong, event])
+        with mock.patch.object(FederationBase, "_check_sigs_and_hash", check):
+            self.get_failure(
+                client._check_sigs_and_hash(RoomVersions.V10, event),
+                InvalidEventSignatureError,
+            )
+            self.assertEqual(
+                client.get_type_of_wrongly_signed_state(event.room_id, event.event_id),
+                event.type,
+            )
+
+            self.get_failure(
+                client._check_sigs_and_hash(RoomVersions.V10, event),
+                InvalidEventSignatureError,
+            )
+            self.assertIsNone(
+                client.get_type_of_wrongly_signed_state(event.room_id, event.event_id)
+            )
+
+            self.get_failure(
+                client._check_sigs_and_hash(RoomVersions.V10, event),
+                InvalidEventSignatureError,
+            )
+            self.assertEqual(
+                client.get_type_of_wrongly_signed_state(event.room_id, event.event_id),
+                event.type,
+            )
+
+            self.assertIs(
+                self.get_success(client._check_sigs_and_hash(RoomVersions.V10, event)),
+                event,
+            )
+            self.assertIsNone(
+                client.get_type_of_wrongly_signed_state(event.room_id, event.event_id)
+            )
 
     def test_get_room_state(self) -> None:
         # mock up some events to use in the response.
