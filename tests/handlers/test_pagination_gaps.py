@@ -181,6 +181,25 @@ class PaginationGapTestCase(unittest.HomeserverTestCase):
 
     # -- tests -------------------------------------------------------------
 
+    def test_gaps_are_looked_up_once_for_a_page(self) -> None:
+        """Not once for every event of the page."""
+        self._set_outlier([self.event_ids[i] for i in HIDDEN], False)
+        self.get_success(self._a_set_extremity(None))
+
+        with patch.object(
+            self.store,
+            "get_backward_extremities_among",
+            wraps=self.store.get_backward_extremities_among,
+        ) as get_extremities:
+            channel = self.make_request(
+                "GET",
+                f"/rooms/{self.room_id}/messages?dir=b&limit=10",
+                access_token=self.token,
+            )
+        self.assertEqual(channel.code, 200, channel.json_body)
+        self.assertEqual(len(channel.json_body["chunk"]), 10)
+        get_extremities.assert_called_once()
+
     def test_backward_pagination_returns_every_event_once_gap_is_filled(self) -> None:
         """Paging back across a hole must keep going until the hidden history
         has been revealed, and return every event exactly once, in order."""

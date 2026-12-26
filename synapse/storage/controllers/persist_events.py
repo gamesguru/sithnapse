@@ -397,6 +397,8 @@ class EventsPersistenceStorageController:
         async with self.hs.get_worker_locks_handler().acquire_read_write_lock(
             NEW_EVENT_DURING_PURGE_LOCK_NAME, room_id, write=False
         ):
+            self.main_store.check_room_purge_is_finished(room_id)
+
             if isinstance(task, _PersistEventsTask):
                 batch_started = time.monotonic()
                 try:

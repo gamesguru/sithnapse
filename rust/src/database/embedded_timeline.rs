@@ -248,46 +248,46 @@ pub fn event_timeline_put(py: Python<'_>, rows: Vec<TimelineRow>) -> PyResult<()
     })
 }
 
-/// Remove event rows from both ordered indexes and their per-room ID maps.
+/// Remove events of a room from both ordered indexes, and their id records.
 ///
-/// With the shared WAL, all removals publish atomically. Without it, remove
-/// the ID mappings first so any concurrent page that sees an index entry
-/// falls back to SQL while the two index orders are being updated.
+/// An event's id record says where it is in the indexes, so an event without one
+/// is not in them. With the shared WAL, all removals publish atomically. Without
+/// it the id records go last, so that a removal which was cut short can be
+/// repeated.
 #[pyfunction]
-pub fn timeline_remove_rows(py: Python<'_>, rows: Vec<TimelineRow>) -> PyResult<()> {
+pub fn timeline_remove_events(
+    py: Python<'_>,
+    room_id: String,
+    event_ids: Vec<String>,
+) -> PyResult<()> {
     assert_writable()?;
-    validate_rows(&rows)?;
-    if rows.is_empty() {
-        return Ok(());
-    }
     let database = shared_database()?;
     let engine = event_dag_db()?;
     py.detach(|| {
-        let write_error = |error: StorageError| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("timeline removal error: {error}"))
+        let remove_error = |e: StorageError| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("timeline removal error: {e}"))
         };
         let _guard = STAGE_LOCK.lock().map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err("timeline stage lock poisoned")
         })?;
-        let mut entries = Vec::with_capacity(rows.len());
-        let mut ids_by_collection: std::collections::HashMap<[u8; 16], Vec<NodeId>> =
-            std::collections::HashMap::new();
-        for (room_id, event_id, topological, origin_server_ts, stream) in &rows {
-            let node = event_node_id(event_id);
-            entries.push(EventTimelineEntry::new(
-                event_dag_room_id(room_id),
-                *topological,
-                *origin_server_ts,
-                *stream,
-                node,
-            ));
-            ids_by_collection
-                .entry(event_id_collection(room_id))
-                .or_default()
-                .push(node);
+        let collection = event_id_collection(&room_id);
+        let nodes: Vec<_> = event_ids.iter().map(|id| event_node_id(id)).collect();
+        let records = engine
+            .get_read_committed(&collection, &nodes)
+            .map_err(map_read_storage_error)?;
+        let room = event_dag_room_id(&room_id);
+        let (recorded, entries): (Vec<NodeId>, Vec<EventTimelineEntry>) = nodes
+            .into_iter()
+            .zip(records)
+            .filter_map(|(node, record)| {
+                let (_, topological, ts, stream) = decode_timeline_id_record(&record?.bytes)?;
+                let entry = EventTimelineEntry::new(room, topological, ts, stream, node);
+                Some((node, entry))
+            })
+            .unzip();
+        if entries.is_empty() {
+            return Ok(());
         }
-        let topo_keys: Vec<_> = entries.iter().map(|entry| entry.topo_key()).collect();
-        let stream_keys: Vec<_> = entries.iter().map(|entry| entry.stream_key()).collect();
         match &database {
             Some(database) => {
                 let pool = database.pool(ShardType::EventDag);
@@ -300,27 +300,25 @@ pub fn timeline_remove_rows(py: Python<'_>, rows: Vec<TimelineRow>) -> PyResult<
                     &stream,
                     &entries,
                 )
-                .map_err(write_error)?;
-                for (collection, node_ids) in ids_by_collection {
-                    transaction
-                        .remove_many(ShardType::EventDag, collection, &node_ids)
-                        .map_err(io_error)
-                        .map_err(write_error)?;
-                }
-                transaction.commit().map_err(write_error)
+                .map_err(remove_error)?;
+                transaction
+                    .remove_many(ShardType::EventDag, collection, &recorded)
+                    .map_err(io_error)
+                    .map_err(remove_error)?;
+                transaction.commit().map_err(remove_error)
             }
             None => {
+                let topo_keys: Vec<_> = entries.iter().map(|e| e.topo_key()).collect();
+                let stream_keys: Vec<_> = entries.iter().map(|e| e.stream_key()).collect();
                 let (topo, stream) = open_event_timeline_indexes(engine.as_ref());
-                for (collection, node_ids) in ids_by_collection {
-                    for node_id in node_ids {
-                        let _ = engine.remove(&collection, &node_id).map_err(write_error)?;
-                    }
-                }
                 topo.remove_untransactional(&topo_keys)
-                    .map_err(write_error)?;
+                    .map_err(remove_error)?;
                 stream
                     .remove_untransactional(&stream_keys)
-                    .map_err(write_error)?;
+                    .map_err(remove_error)?;
+                for node in recorded {
+                    engine.remove(&collection, &node).map_err(remove_error)?;
+                }
                 Ok(())
             }
         }
@@ -652,7 +650,7 @@ pub fn timeline_purge_room(py: Python<'_>, room_id: String) -> PyResult<()> {
 
 pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(event_timeline_put, m)?)?;
-    m.add_function(wrap_pyfunction!(timeline_remove_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(timeline_remove_events, m)?)?;
     m.add_function(wrap_pyfunction!(timeline_page_topological, m)?)?;
     m.add_function(wrap_pyfunction!(timeline_page_stream, m)?)?;
     m.add_function(wrap_pyfunction!(timeline_purge_room, m)?)?;
@@ -814,6 +812,27 @@ mod tests {
             let after = timeline_page_stream(py, room.into(), None, None, false, 10).unwrap();
             assert_eq!(ids(&after), Vec::<String>::new());
             // Purging a room with no entries is a no-op.
+            timeline_purge_room(py, room.into()).unwrap();
+        });
+    }
+
+    #[test]
+    fn removed_events_leave_both_orders() {
+        ensure_open();
+        let room = "!timeline-remove:example.org";
+        let rows = (1..=4).map(|n| row(room, n, n, 100 * n, n)).collect();
+        Python::attach(|py| {
+            event_timeline_put(py, rows).unwrap();
+            let e = |n: i64| format!("$event-{room}-{n}");
+            // An event which is not indexed is ignored, and so is repeating it.
+            for _ in 0..2 {
+                timeline_remove_events(py, room.into(), vec![e(2), e(3), e(9)]).unwrap();
+                let topo = timeline_page_topological(py, room.into(), None, None, false, 10, 1000)
+                    .unwrap();
+                assert_eq!(ids(&topo), [e(1), e(4)]);
+                let stream = timeline_page_stream(py, room.into(), None, None, false, 10).unwrap();
+                assert_eq!(ids(&stream), [e(1), e(4)]);
+            }
             timeline_purge_room(py, room.into()).unwrap();
         });
     }

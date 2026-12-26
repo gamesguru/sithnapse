@@ -175,8 +175,9 @@ reader. The first such redaction is kept.
   and prints how many redactions did not apply and why.
 - Reads still decide from SQL `redactions`. `mtxdb flags --flag redacted` lists
   the tag.
-- `have_censored` stays in the `redaction:` record: it says whether the body has
-  been pruned yet, which the tag does not.
+- `have_censored` is only in SQL `redactions`: it says whether the body has been
+  pruned yet, which the tag does not. The server no longer reads or writes the
+  `redaction:` records, which were a copy of that table.
 - If a purge removes the redaction but keeps the event, the tag is cleared, and
   set again if SQL still has another redaction that applies.
 - Known limits: if a redaction is rejected after it was accepted (a faster join
@@ -199,16 +200,20 @@ was; `--check` counts it as "purged events still named by edges" and "state
 groups of deleted rooms". An event that only lost its body still has its edge
 record and locator, and either of them makes both commands fail.
 
-A purge task now fails if its mtxdb cleanup is incomplete, even though its SQL
-transaction has committed. Repeating the purge retries the original queued work
-for that room, including state mappings and timeline entries. Events fetched
-again and stored as non-outliers keep their new mappings and timeline entries.
-State-group cleanup is still attempted before a history purge reports failure.
+A purge first deletes from SQL. In the same transaction it adds a row to
+`embedded_purge_cleanup` which says what must still be deleted from mtxdb: the
+listed events, or everything of the room (`whole_room`). The row goes once that
+is done, so a crash or an error in between loses nothing.
 
-Older queued deletions have no recorded room. Stop all Synapse processes and
-start the writer first to finish those deletions before retrying a purge.
-Startup attempts every queued cleanup and refuses to serve if any fails; resolve
-the storage error and retry. Do not discard queue rows to bypass this check.
+A purge task fails if mtxdb could not be cleaned up, even though its SQL
+transaction has committed. Purging the room again retries it. Until a failed
+room purge is finished, no events can be stored in that room. After a failed
+history purge the room stays in use, and events which are fetched again in the
+meantime are kept.
+
+Startup finishes every purge in the queue and refuses to serve if one fails;
+resolve the storage error and retry. Do not discard queue rows to bypass this
+check.
 
 ## Starting the server on a converted store
 

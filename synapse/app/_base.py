@@ -717,15 +717,13 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
     except EventFormatMigrationRequiredError as e:
         quit_with_error(str(e))
 
-    # Purge mirror deletes are recorded in SQL before commit. Finish any work
-    # left by a prior crash before accepting traffic, so a reported purge is
-    # never the only path that can complete deletion from mtxdb. Only the mtxdb
-    # writer can delete; every other instance has the store open read-only.
+    # A purge deletes from SQL first and then from mtxdb. Finish any which were cut
+    # short before accepting traffic. Only the mtxdb writer can delete; every other
+    # instance has the store open read-only.
     if hs.get_datastores().state._embedded_db_is_writer:
-        # Failing here is intentional: the queue is the only durable record of
-        # these mirror deletes, and serving traffic with them still pending can
+        # Failing here is intentional: serving traffic with a purge half done can
         # expose purged data or race events being stored again.
-        await hs.get_datastores().main._drain_purge_mirror_cleanups()
+        await hs.get_datastores().main.finish_purges()
 
     # We want to use a separate thread pool for the resolver so that large
     # numbers of DNS requests don't starve out other users of the threadpool.

@@ -179,7 +179,9 @@ class EmbeddedEventTimelineTestCase(HomeserverTestCase):
         )
         cutoff_str = self.get_success(cutoff.to_string(self.store))
         self.get_success(
-            self.store.purge_history(self.room_id, cutoff_str, delete_local_events=True)
+            self.hs.get_storage_controllers().purge_events.purge_history(
+                self.room_id, cutoff_str, delete_local_events=True
+            )
         )
 
         rows = embedded_event_timeline.page_stream(self.room_id, None, None, True, 100)
@@ -193,9 +195,7 @@ class EmbeddedEventTimelineTestCase(HomeserverTestCase):
         """Otherwise a crash could bring back rows of a purge already reported
         as complete."""
         with mock.patch.object(embedded_event_timeline, "sync_now") as sync:
-            embedded_event_timeline.remove_timeline_rows(
-                [(self.room_id, self.sent[0], 1, 1, 1)]
-            )
+            embedded_event_timeline.remove_timeline_events(self.room_id, [self.sent[0]])
             sync.assert_called_once_with(pools=[Pool.EVENT_DAG])
             sync.reset_mock()
             embedded_event_timeline.purge_room_timeline(self.room_id)
@@ -208,7 +208,9 @@ class EmbeddedEventTimelineTestCase(HomeserverTestCase):
         # Cleanup must run even when indexing is currently disabled: otherwise
         # switching back to read mode could resurrect the purged room's rows.
         with mock.patch.dict(os.environ, {"SYNAPSE_MTXDB_TIMELINE": "off"}):
-            self.get_success(self.store.purge_room(self.room_id))
+            self.get_success(
+                self.hs.get_storage_controllers().purge_events.purge_room(self.room_id)
+            )
         self.assertEqual(
             embedded_event_timeline.page_stream(self.room_id, None, None, True, 5), []
         )

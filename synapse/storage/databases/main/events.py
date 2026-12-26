@@ -109,10 +109,6 @@ from synapse.storage.databases.main.embedded_event_timeline import (
 from synapse.storage.databases.main.embedded_event_to_state_group import (
     put_event_to_state_group_batch,
 )
-from synapse.storage.databases.main.embedded_redactions import (
-    put_redaction_batch,
-    set_have_censored_batch,
-)
 from synapse.storage.databases.main.events_worker import EventCacheEntry
 from synapse.storage.databases.main.search import SearchEntry
 from synapse.storage.engines import PostgresEngine
@@ -3364,18 +3360,6 @@ class PersistEventsStore:
         )
         txn.execute(sql + clause, args)
 
-        # Mirror the same reset into the embedded engine if configured. This
-        # is the "original event re-persisted unredacted after its redaction"
-        # path, so an existing mirror record (which may have been flipped to
-        # True by censoring) must be rewritten back to False; ids with no
-        # mirror record are skipped by set_have_censored_batch.
-        if unredacted_events and getattr(self, "_embedded_event_json_enabled", False):
-            set_have_censored_batch(
-                self._embedded_db_engine,
-                unredacted_events,
-                False,
-            )
-
         self.db_pool.simple_insert_many_txn(
             txn,
             table="state_events",
@@ -3609,18 +3593,6 @@ class PersistEventsStore:
         # The `redactions` emptiness cache is only ever invalidated by writes,
         # so make sure this one is reported once the transaction commits.
         self.db_pool.note_table_write_after(txn, "redactions")
-
-        # Mirror the new redaction into the embedded engine if configured.
-        # Keyed by the *redacted* event id so `have_censored_event` stays a
-        # point lookup -- see embedded_redactions.py's module docstring.
-        # `have_censored` starts False (matching the SQL column default); the
-        # censoring background job later flips it via
-        # set_have_censored_batch.
-        if getattr(self, "_embedded_event_json_enabled", False):
-            put_redaction_batch(
-                self._embedded_db_engine,
-                [(event.redacts, event.event_id, False)],
-            )
 
     def insert_labels_for_event_txn(
         self,

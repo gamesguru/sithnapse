@@ -113,18 +113,19 @@ def put_timeline_rows(
     event_timeline_put(rows)
 
 
-def remove_timeline_rows(rows: Sequence[tuple[str, str, int, int, int]]) -> None:
-    """Remove timeline keys and ID mappings for SQL-purged events.
+def remove_timeline_events(room_id: str, event_ids: Sequence[str]) -> None:
+    """Remove purged events of a room from the index.
 
     They are gone from disk when this returns, as the caller then forgets which
     ones it had to remove.
     """
-    if not rows:
+    if not event_ids:
         return
-    from synapse.synapse_rust.mtxdb_engine import timeline_remove_rows
+    from synapse.synapse_rust.mtxdb_engine import timeline_remove_events
 
     retry_on_contention(
-        lambda: timeline_remove_rows(list(rows)), label="timeline_remove"
+        lambda: timeline_remove_events(room_id, list(event_ids)),
+        label="timeline_remove",
     )
     sync_now(pools=[Pool.EVENT_DAG])
 

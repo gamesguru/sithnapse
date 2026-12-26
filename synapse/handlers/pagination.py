@@ -677,15 +677,21 @@ class PaginationHandler:
             page_events: list[EventBase] | None = None,
         ) -> int | None:
             """Return the first event in this page which is next to an open gap."""
-            for i, event in enumerate(events if page_events is None else page_events):
-                if event.internal_metadata.is_outlier():
-                    # Outliers have no backward extremity bookkeeping. The page
-                    # only holds non-outliers, so this can only be a copy that
-                    # went stale after the reload above.
-                    continue
-                if await self.store.is_event_next_to_backward_gap(event):
-                    return i
-            return None
+            # An event is next to a gap if it or one of its previous events is a
+            # backward extremity. Outliers have no backward extremity bookkeeping.
+            # The page only holds non-outliers, so one can only be a copy that went
+            # stale after the reload above.
+            nearby_ids = {
+                i: {event.event_id, *event.prev_event_ids()}
+                for i, event in enumerate(
+                    events if page_events is None else page_events
+                )
+                if not event.internal_metadata.is_outlier()
+            }
+            extremities = await self.store.get_backward_extremities_among(
+                room_id, set().union(*nearby_ids.values())
+            )
+            return next((i for i, ids in nearby_ids.items() if ids & extremities), None)
 
         async def gap_boundary_token(event: EventBase) -> RoomStreamToken:
             """Build a token at an event without advancing a live stream bound."""

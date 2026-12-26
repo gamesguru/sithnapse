@@ -18,6 +18,8 @@
 #
 #
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import patch
 
@@ -34,6 +36,7 @@ from synapse.api.room_versions import (
     RoomVersions,
 )
 from synapse.events import EventBase
+from synapse.events.snapshot import EventContext
 from synapse.handlers.worker_lock import NEW_EVENT_DURING_PURGE_LOCK_NAME
 from synapse.rest.client import room
 from synapse.server import HomeServer
@@ -44,14 +47,19 @@ from synapse.storage.databases.main.embedded_event_auth_chains import (
     resolve_event_ids_to_short_ids,
     resolve_short_ids_to_event_ids,
 )
+from synapse.storage.databases.main.embedded_event_edges import (
+    get_event_edges_backward_batch,
+    put_event_edges_batch,
+)
 from synapse.storage.databases.main.embedded_event_json import (
     _TAG_REDACTED_BY,
     _parse_event_json_record,
 )
 from synapse.storage.databases.main.embedded_event_status import get_event_statuses
-from synapse.storage.databases.main.embedded_redactions import (
-    get_redactions_batch,
-    put_redaction_batch,
+from synapse.storage.databases.main.embedded_event_timeline import page_stream
+from synapse.storage.databases.main.embedded_event_to_state_group import (
+    delete_event_to_state_group_batch,
+    get_state_group_for_events_batch,
 )
 from synapse.synapse_rust import mtxdb_engine
 from synapse.types.state import StateFilter
@@ -77,66 +85,34 @@ class PurgeTests(HomeserverTestCase):
         self.state_deletion_store = hs.get_datastores().state_deletion
         self._storage_controllers = self.hs.get_storage_controllers()
 
-    def _enable_embedded_engine(self) -> str:
-        """Force-enable the embedded mtxdb path for a single test.
+    def _token_before(self, event_id: str) -> str:
+        """The token to purge everything before this event."""
+        token = self.get_success(self.store.get_topological_token_for_event(event_id))
+        return self.get_success(token.to_string(self.store))
 
-        Enables both the main and persister stores *before* the room under
-        test is created: the room's create event must be persisted through
-        the mirror, or events_worker.py's unconditional
-        `_embedded_event_json_enabled` read check (events_worker.py:1666)
-        routes its auth-chain lookup through a mirror that never saw it,
-        403ing with "No create event in auth events".
-
-        The test homeserver already has a fresh mtxdb root. Reuse it rather
-        than closing the process-global client while the homeserver is live.
-
-        Returns the configured engine.
-        """
-
-        persist_store = self.hs.get_datastores().persist_events
-        assert persist_store is not None
-        for store in (self.store, persist_store):
-            store._embedded_event_json_enabled = True
-            store._embedded_db_engine = "mtxdb"
-
-        engine = self.store._embedded_db_engine
-        assert engine is not None
-        return engine
-
-    def _seed_redaction_and_rejection_mirror(
-        self, engine: str, target_id: str, redaction_id: str
-    ) -> None:
-        """Seed the SQL rows and matching mirror entries for a redaction
-        (keyed by its target) and a rejection (keyed by the event id)."""
-        self.get_success(
-            self.store.db_pool.simple_insert(
-                table="redactions",
-                values={
-                    "event_id": redaction_id,
-                    "redacts": target_id,
-                    "received_ts": 1,
-                    "recheck": False,
-                },
+    def _queued_purges(self) -> list[str]:
+        """The rooms with a purge which has not been finished."""
+        return self.get_success(
+            self.store.db_pool.simple_select_onecol(
+                "embedded_purge_cleanup", None, "room_id"
             )
         )
+
+    def _queue_purge(self, room_id: str, **kwargs: Any) -> None:
         self.get_success(
-            self.store.db_pool.simple_insert(
-                table="rejections",
-                values={
-                    "event_id": target_id,
-                    "reason": "test rejection",
-                    "last_check": "1",
-                },
+            self.store.db_pool.runInteraction(
+                "queue_purge",
+                lambda txn: self.store._queue_purge_txn(txn, room_id, **kwargs),
             )
         )
-        put_redaction_batch(engine, [(target_id, redaction_id, True)])
 
-    def _assert_mirrors(self, engine: str, target_id: str, present: bool) -> None:
-        redactions = get_redactions_batch(engine, [target_id])
-        if present:
-            self.assertIn(target_id, redactions)
-        else:
-            self.assertNotIn(target_id, redactions)
+    def _has_edges(self, event_id: str) -> bool:
+        return bool(get_event_edges_backward_batch([event_id]).get(event_id))
+
+    def _timeline(self, room_id: str) -> list[str]:
+        rows = page_stream(room_id, None, None, backwards=False, limit=100)
+        assert rows is not None
+        return [row[0] for row in rows]
 
     def test_purge_history(self) -> None:
         """
@@ -198,38 +174,28 @@ class PurgeTests(HomeserverTestCase):
             )
         )
 
-    def test_embedded_purge_mirror_deletion_retries_contention(self) -> None:
-        redaction_calls = 0
-        event_json_calls = 0
+    def test_purge_retries_contention(self) -> None:
+        """All of the deletes are run again if mtxdb was busy for one of them."""
+        event_id = self.helper.send(self.room_id, body="purged")["event_id"]
+        last = self.helper.send(self.room_id, body="last")["event_id"]
 
-        def delete_redactions(engine_name: str | None, event_ids: list[str]) -> None:
-            nonlocal redaction_calls
-            redaction_calls += 1
-            if redaction_calls == 1:
-                raise BlockingIOError("temporary mtxdb contention")
-
-        def delete_event_json(engine_name: str | None, event_ids: list[str]) -> None:
-            nonlocal event_json_calls
-            event_json_calls += 1
-
-        with (
-            patch.object(
-                purge_events_module, "delete_redactions_batch", delete_redactions
-            ),
-            patch.object(
-                purge_events_module, "delete_event_json_batch", delete_event_json
-            ),
-        ):
-            purge_events_module._delete_purge_event_mirrors(
-                "mtxdb", ["$redacted"], ["$event"]
+        with patch.object(
+            purge_events_module,
+            "delete_event_to_state_group_batch",
+            side_effect=[BlockingIOError("busy"), None],
+        ) as delete_mappings:
+            self.get_success(
+                self._storage_controllers.purge_events.purge_history(
+                    self.room_id, self._token_before(last), True
+                )
             )
 
-        self.assertEqual(redaction_calls, 2)
-        self.assertEqual(event_json_calls, 1)
+        self.assertEqual(delete_mappings.call_count, 2)
+        self.assertEqual(get_event_statuses([event_id]), {})
+        self.assertEqual(self._queued_purges(), [])
 
     def test_purged_redaction_is_replaced_by_the_next_one(self) -> None:
         """A purge keeps state events but may delete their redactions."""
-        engine = self._enable_embedded_engine()
         room_id = self.helper.create_room_as(self.user_id)
         topic = self.helper.send_state(room_id, "m.room.topic", {"topic": "t"})[
             "event_id"
@@ -252,53 +218,39 @@ class PurgeTests(HomeserverTestCase):
                 )
             )
 
-        def saved() -> tuple[str | None, str | None]:
-            """The redaction in the event's record and the one in the mirror."""
+        def saved() -> str | None:
+            """The redaction in the event's record."""
             [record] = mtxdb_engine.event_json_body_get([(room_id, topic)])
             assert record is not None
             tag = _parse_event_json_record(record)[2].get(_TAG_REDACTED_BY)
-            mirror = get_redactions_batch(engine, [topic]).get(topic)
-            return tag.decode() if tag else None, mirror[0] if mirror else None
+            return tag.decode() if tag else None
 
         first = redact()
         between = self.helper.send(room_id, body="between")["event_id"]
         second = redact()
         last = self.helper.send(room_id, body="last")["event_id"]
-        self.assertEqual(saved(), (first, first))
+        self.assertEqual(saved(), first)
 
         purge_before(between)
-        self.assertEqual(saved(), (second, second))
+        self.assertEqual(saved(), second)
 
         purge_before(last)
-        self.assertEqual(saved(), (None, None))
+        self.assertIsNone(saved())
 
-    def test_embedded_purge_mirrors_are_kept_when_the_purge_rolls_back(self) -> None:
-        """The mtxdb mirror deletes wait for the SQL commit.
-
-        They are not rolled back with the transaction, so running them inline
-        would lose the mirror for events whose SQL rows survive a failed purge.
-        """
-        engine = self._enable_embedded_engine()
-
+    def test_nothing_is_deleted_from_mtxdb_if_the_purge_rolls_back(self) -> None:
+        """mtxdb is not part of the SQL transaction, so it must wait for the commit."""
         room_id = self.helper.create_room_as(self.user_id)
-        target = self.helper.send(room_id, body="target")
-        redaction = self.helper.send(room_id, body="redaction event")
-        last = self.helper.send(room_id, body="last")
-        self._seed_redaction_and_rejection_mirror(
-            engine, target["event_id"], redaction["event_id"]
-        )
-        token = self.get_success(
-            self.store.get_topological_token_for_event(last["event_id"])
-        )
-        token_str = self.get_success(token.to_string(self.store))
+        event_id = self.helper.send(room_id, body="purged")["event_id"]
+        last = self.helper.send(room_id, body="last")["event_id"]
+        token_str = self._token_before(last)
 
         original_execute = LoggingTransaction.execute
 
         def failing_execute(
             txn: LoggingTransaction, sql: str, *args: Any, **kwargs: Any
         ) -> Any:
-            # The mirror deletes are registered well before this statement, and
-            # it runs before the temp-table drop that would commit on SQLite.
+            # This runs after the purge is queued, and before the temp-table drop
+            # that would commit on SQLite.
             if sql.startswith("UPDATE room_depth"):
                 raise RuntimeError("purge failed late")
             return original_execute(txn, sql, *args, **kwargs)
@@ -311,8 +263,8 @@ class PurgeTests(HomeserverTestCase):
                 RuntimeError,
             )
 
-        # The purge rolled back, so the mirror must still be there.
-        self._assert_mirrors(engine, target["event_id"], present=True)
+        self.assertEqual(set(get_event_statuses([event_id])), {event_id})
+        self.assertEqual(self._queued_purges(), [])
 
         # A purge that commits removes it.
         self.get_success(
@@ -320,45 +272,31 @@ class PurgeTests(HomeserverTestCase):
                 room_id, token_str, True
             )
         )
-        self._assert_mirrors(engine, target["event_id"], present=False)
+        self.assertEqual(get_event_statuses([event_id]), {})
 
-    def test_failed_mirror_cleanup_is_kept_and_retried(self) -> None:
-        """A failed purge reports unfinished deletion and keeps its retry targets."""
-        self._enable_embedded_engine()
-        store = self.store
+    def test_failed_purge_stays_queued_and_is_finished_later(self) -> None:
         first = self.helper.send(self.room_id, body="first")["event_id"]
         second = self.helper.send(self.room_id, body="second")["event_id"]
         last = self.helper.send(self.room_id, body="last")["event_id"]
-        token = self.get_success(store.get_topological_token_for_event(last))
-        token_str = self.get_success(token.to_string(store))
         second_group = mtxdb_engine.get_event_state_groups([second])[0]
         self.assertIsNotNone(second_group)
 
-        def queued() -> int:
-            return len(
-                self.get_success(
-                    store.db_pool.simple_select_list(
-                        "embedded_purge_cleanup", None, ["purge_id"]
-                    )
-                )
-            )
-
         with patch.object(
             purge_events_module,
-            "_delete_purge_event_mirrors",
+            "delete_event_json_batch",
             side_effect=RuntimeError("mtxdb unavailable"),
         ):
             self.get_failure(
                 self._storage_controllers.purge_events.purge_history(
-                    self.room_id, token_str, True
+                    self.room_id, self._token_before(last), True
                 ),
                 RuntimeError,
             )
-        self.assertEqual(queued(), 1)
+        self.assertEqual(self._queued_purges(), [self.room_id])
 
         # `second` comes back before the retry, so its records are live again.
         self.get_success(
-            store.db_pool.simple_insert(
+            self.store.db_pool.simple_insert(
                 "events",
                 {
                     "event_id": second,
@@ -374,15 +312,13 @@ class PurgeTests(HomeserverTestCase):
             )
         )
 
-        self.get_success(store._drain_purge_mirror_cleanups())
-        self.assertEqual(queued(), 0)
-        statuses = get_event_statuses([first, second])
-        self.assertEqual(set(statuses), {second})
+        self.get_success(self.store.finish_purges())
+        self.assertEqual(self._queued_purges(), [])
+        self.assertEqual(set(get_event_statuses([first, second])), {second})
         self.assertEqual(mtxdb_engine.get_event_state_groups([second])[0], second_group)
 
     def test_history_retry_schedules_original_state_groups(self) -> None:
         """A retry rechecks candidates after the original mappings are removed."""
-        self._enable_embedded_engine()
         # A state change gives the purged event a group not shared by the cutoff.
         event = self.helper.send_state(self.room_id, "m.room.topic", {"topic": "old"})
         event_id = event["event_id"]
@@ -409,9 +345,9 @@ class PurgeTests(HomeserverTestCase):
             "mark_state_groups_as_pending_deletion",
             side_effect=RuntimeError("cannot schedule deletion"),
         ):
-            self.get_failure(self.store._drain_purge_mirror_cleanups(), RuntimeError)
+            self.get_failure(self.store.finish_purges(), RuntimeError)
         self.assertIsNone(mtxdb_engine.get_event_state_groups([event_id])[0])
-        self.get_success(self.store._drain_purge_mirror_cleanups())
+        self.get_success(self.store.finish_purges())
         pending = self.get_success(
             self.state_deletion_store.db_pool.simple_select_list(
                 "state_groups_pending_deletion", {"state_group": group}, ["state_group"]
@@ -421,7 +357,6 @@ class PurgeTests(HomeserverTestCase):
 
     def test_room_purge_retry_deletes_original_event_mappings(self) -> None:
         """Retry the original queued IDs even after their SQL rows are gone."""
-        self._enable_embedded_engine()
         room_id = self.helper.create_room_as(self.user_id)
         event_id = self.helper.send(room_id, body="purged")["event_id"]
         self.assertIsNotNone(mtxdb_engine.get_event_state_groups([event_id])[0])
@@ -466,7 +401,6 @@ class PurgeTests(HomeserverTestCase):
 
     def test_history_purge_retry_deletes_retained_event_mapping(self) -> None:
         """Retained outliers must also lose their original state mappings."""
-        self._enable_embedded_engine()
         retained = self.helper.send(self.room_id, body="retained")["event_id"]
         last = self.helper.send(self.room_id, body="last")["event_id"]
         token = self.get_success(self.store.get_topological_token_for_event(last))
@@ -494,170 +428,61 @@ class PurgeTests(HomeserverTestCase):
         self.get_success(controller.purge_history(self.room_id, token_str, False))
         self.assertIsNone(mtxdb_engine.get_event_state_groups([retained])[0])
 
-    def test_history_purge_retry_removes_original_timeline_rows(self) -> None:
-        """A retry uses saved timeline keys after SQL no longer has the event."""
-        from synapse.storage.databases.main.embedded_event_timeline import page_stream
-
-        self._enable_embedded_engine()
-        with patch.dict("os.environ", {"SYNAPSE_MTXDB_TIMELINE": "write"}):
-            first = self.helper.send(self.room_id, body="first")["event_id"]
-            last = self.helper.send(self.room_id, body="last")["event_id"]
-        token = self.get_success(self.store.get_topological_token_for_event(last))
-        token_str = self.get_success(token.to_string(self.store))
-        controller = self._storage_controllers.purge_events
-
-        with patch.object(
-            purge_events_module,
-            "remove_timeline_rows",
-            side_effect=RuntimeError("timeline deletion unavailable"),
-        ):
-            self.get_failure(
-                controller.purge_history(self.room_id, token_str, True), RuntimeError
-            )
-        self.assertIn(
-            first,
-            {row[0] for row in page_stream(self.room_id, None, None, True, 100) or []},
-        )
-        self.assertEqual(
-            self.get_success(
-                self.store.db_pool.simple_select_list(
-                    "events", {"event_id": first}, ["event_id"]
-                )
-            ),
-            [],
-        )
-
-        self.get_success(controller.purge_history(self.room_id, token_str, True))
-        self.assertNotIn(
-            first,
-            {row[0] for row in page_stream(self.room_id, None, None, True, 100) or []},
-        )
-
-    def test_history_purge_retry_is_limited_to_its_room(self) -> None:
-        """A live retry must leave another room's queued work alone."""
-        self._enable_embedded_engine()
+    def test_purge_only_finishes_purges_of_its_room(self) -> None:
+        """Events may be being persisted in the other rooms."""
         other_room = self.helper.create_room_as(self.user_id)
-        for purge_id, room_id in (
-            ("this-room-cleanup", self.room_id),
-            ("other-room-cleanup", other_room),
-        ):
-            self.get_success(
-                self.store.db_pool.runInteraction(
-                    "queue_room_cleanup",
-                    purge_events_module._enqueue_purge_mirror_cleanup_txn,
-                    purge_id,
-                    [],
-                    ["$" + purge_id],
-                    [],
-                    room_id=room_id,
-                )
-            )
+        self._queue_purge(self.room_id, deleted_event_ids=["$this-room"])
+        self._queue_purge(other_room, deleted_event_ids=["$other-room"])
         last = self.helper.send(self.room_id, body="last")["event_id"]
-        token = self.get_success(self.store.get_topological_token_for_event(last))
-        token_str = self.get_success(token.to_string(self.store))
+
         self.get_success(
             self._storage_controllers.purge_events.purge_history(
-                self.room_id, token_str, True
+                self.room_id, self._token_before(last), True
             )
         )
-        remaining = self.get_success(
-            self.store.db_pool.simple_select_list(
-                "embedded_purge_cleanup", None, ["purge_id"]
-            )
-        )
-        self.assertEqual(remaining, [("other-room-cleanup",)])
+        self.assertEqual(self._queued_purges(), [other_room])
 
-    def test_legacy_cleanup_requires_startup_replay_before_live_purge(self) -> None:
-        """A queue row without a room cannot safely be retried during traffic."""
-        self._enable_embedded_engine()
-        last = self.helper.send(self.room_id, body="last")["event_id"]
-        token = self.get_success(self.store.get_topological_token_for_event(last))
-        token_str = self.get_success(token.to_string(self.store))
-        self.get_success(
-            self.store.db_pool.runInteraction(
-                "queue_legacy_cleanup",
-                purge_events_module._enqueue_purge_mirror_cleanup_txn,
-                "legacy-cleanup",
-                [],
-                ["$legacy-cleanup"],
-                [],
-            )
-        )
-        self.get_failure(
-            self._storage_controllers.purge_events.purge_history(
-                self.room_id, token_str, True
-            ),
-            RuntimeError,
-        )
-        remaining = self.get_success(
-            self.store.db_pool.simple_select_list(
-                "embedded_purge_cleanup", None, ["purge_id"]
-            )
-        )
-        self.assertEqual(remaining, [("legacy-cleanup",)])
+    def test_a_failing_purge_does_not_stop_the_others(self) -> None:
+        self._queue_purge("!failing:server", deleted_event_ids=["$failing"])
+        self._queue_purge("!working:server", deleted_event_ids=["$working"])
+        attempted: list[str] = []
 
-        self.get_success(self.store._drain_purge_mirror_cleanups())
-        self.get_success(
-            self._storage_controllers.purge_events.purge_history(
-                self.room_id, token_str, True
-            )
-        )
-
-    def test_failed_purge_cleanup_does_not_skip_later_queued_rows(self) -> None:
-        """A queued row that keeps failing must not prevent later rows from
-        being cleaned up in the same drain."""
-        self._enable_embedded_engine()
-        store = self.store
-        failed_purge_id = "failed-cleanup"
-        cleaned_purge_id = "cleaned-cleanup"
-        failed_event_id = "$failed-cleanup-event"
-        cleaned_event_id = "$cleaned-cleanup-event"
-        for purge_id, event_id in (
-            (failed_purge_id, failed_event_id),
-            (cleaned_purge_id, cleaned_event_id),
-        ):
-            self.get_success(
-                store.db_pool.runInteraction(
-                    "queue_purge_cleanup",
-                    purge_events_module._enqueue_purge_mirror_cleanup_txn,
-                    purge_id,
-                    [],
-                    [event_id],
-                    [],
-                )
-            )
-
-        attempted: list[set[str]] = []
-
-        def delete_mirrors(
-            engine_name: str | None,
-            redacted_event_ids: list[str],
-            deleted_event_ids: list[str],
-        ) -> None:
-            attempted.append(set(deleted_event_ids))
-            if failed_event_id in deleted_event_ids:
+        def delete(engine_name: str | None, event_ids: list[str]) -> None:
+            attempted.extend(event_ids)
+            if "$failing" in event_ids:
                 raise RuntimeError("mtxdb unavailable")
 
-        with patch.object(
-            purge_events_module,
-            "_delete_purge_event_mirrors",
-            side_effect=delete_mirrors,
-        ):
-            self.get_failure(store._drain_purge_mirror_cleanups(), RuntimeError)
+        with patch.object(purge_events_module, "delete_event_json_batch", delete):
+            self.get_failure(self.store.finish_purges(), RuntimeError)
 
-        self.assertCountEqual(
-            attempted,
-            [{failed_event_id}, {cleaned_event_id}],
+        self.assertCountEqual(attempted, ["$failing", "$working"])
+        self.assertEqual(self._queued_purges(), ["!failing:server"])
+
+    def test_cleanup_without_a_recorded_room_is_finished_at_startup(self) -> None:
+        """Queued rows from before the room was recorded are only drained by
+        the startup pass, which selects every row."""
+        first = self.helper.send(self.room_id, body="first")["event_id"]
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        self.get_success(
+            self.store.purge_history(self.room_id, self._token_before(last), True)
         )
-        remaining = self.get_success(
-            store.db_pool.simple_select_list(
-                "embedded_purge_cleanup", None, ["purge_id"]
+        self.get_success(
+            self.store.db_pool.simple_update_one(
+                "embedded_purge_cleanup",
+                keyvalues={"room_id": self.room_id},
+                updatevalues={"room_id": None},
+                desc="forget_room",
             )
         )
-        self.assertEqual([row[0] for row in remaining], [failed_purge_id])
+        self.assertEqual(self._queued_purges(), [None])
+        self.assertEqual(set(get_event_statuses([first])), {first})
+
+        # As at startup, before the writer serves traffic.
+        self.get_success(self.store.finish_purges())
+        self.assertEqual(self._queued_purges(), [])
+        self.assertEqual(get_event_statuses([first]), {})
 
     def test_retained_outlier_status_is_retried(self) -> None:
-        self._enable_embedded_engine()
         retained = self.helper.send(self.room_id, body="retained")["event_id"]
         restored = self.helper.send(self.room_id, body="restored")["event_id"]
         self.get_success(
@@ -665,58 +490,38 @@ class PurgeTests(HomeserverTestCase):
                 "events", {"event_id": retained}, {"outlier": True}, "mark_outlier"
             )
         )
-        self.get_success(
-            self.store.db_pool.runInteraction(
-                "queue_outliers",
-                purge_events_module._enqueue_purge_mirror_cleanup_txn,
-                "outliers-test",
-                [],
-                [],
-                [retained, restored],
-            )
-        )
+        self._queue_purge(self.room_id, retained_event_ids=[retained, restored])
         with patch.object(
             purge_events_module,
             "patch_event_statuses",
             side_effect=RuntimeError("unavailable"),
         ):
-            self.get_failure(self.store._drain_purge_mirror_cleanups(), RuntimeError)
+            self.get_failure(self.store.finish_purges(), RuntimeError)
         self.assertFalse(get_event_statuses([retained])[retained].outlier)
-        self.get_success(self.store._drain_purge_mirror_cleanups())
+        self.get_success(self.store.finish_purges())
         statuses = get_event_statuses([retained, restored])
         self.assertTrue(statuses[retained].outlier)
         self.assertFalse(statuses[restored].outlier)
 
     def test_deleted_event_state_mapping_is_retried(self) -> None:
-        self._enable_embedded_engine()
         existing = self.helper.send(self.room_id, body="existing")["event_id"]
         (group,) = mtxdb_engine.get_event_state_groups([existing])
         assert group is not None
         event_id = "$deleted-mapping-test"
         mtxdb_engine.set_event_state_groups([(event_id, group)])
-        self.get_success(
-            self.store.db_pool.runInteraction(
-                "queue_mapping",
-                purge_events_module._enqueue_purge_mirror_cleanup_txn,
-                "mapping-test",
-                [],
-                [event_id],
-                [],
-            )
-        )
+        self._queue_purge(self.room_id, deleted_event_ids=[event_id])
         with patch.object(
             purge_events_module,
             "delete_event_to_state_group_batch",
             side_effect=RuntimeError("unavailable"),
         ):
-            self.get_failure(self.store._drain_purge_mirror_cleanups(), RuntimeError)
+            self.get_failure(self.store.finish_purges(), RuntimeError)
         self.assertIsNotNone(mtxdb_engine.get_event_state_groups([event_id])[0])
-        self.get_success(self.store._drain_purge_mirror_cleanups())
+        self.get_success(self.store.finish_purges())
         self.assertIsNone(mtxdb_engine.get_event_state_groups([event_id])[0])
 
     def test_history_purge_waits_for_event_persistence(self) -> None:
-        """History purge holds the new-event lock across SQL and mirror cleanup."""
-        self._enable_embedded_engine()
+        """History purge holds the new-event lock across the SQL and mtxdb deletes."""
         store = self.store
         first = self.helper.send(self.room_id, body="first")["event_id"]
         second = self.helper.send(self.room_id, body="second")["event_id"]
@@ -732,7 +537,7 @@ class PurgeTests(HomeserverTestCase):
         self.get_success(persist_lock.__aenter__())
 
         deletes: list[None] = []
-        original_delete = purge_events_module._delete_purge_event_mirrors
+        original_delete = purge_events_module._delete_purged
 
         def delete(*args: Any) -> None:
             original_delete(*args)
@@ -752,7 +557,7 @@ class PurgeTests(HomeserverTestCase):
             await original_mark(state_groups)
 
         with (
-            patch.object(purge_events_module, "_delete_purge_event_mirrors", delete),
+            patch.object(purge_events_module, "_delete_purged", delete),
             patch.object(
                 self.state_deletion_store,
                 "mark_state_groups_as_pending_deletion",
@@ -799,54 +604,6 @@ class PurgeTests(HomeserverTestCase):
                 )
             )
         )
-
-    def test_purge_cleanup_steps_run_even_if_one_fails(self) -> None:
-        """One failing post-commit cleanup must not stop the others (the
-        callbacks run in a plain loop that a raised exception would break)."""
-        ran: list[str] = []
-
-        def failing() -> None:
-            raise RuntimeError("mirror delete failed")
-
-        with self.assertLogs(
-            "synapse.storage.databases.main.purge_events", level="ERROR"
-        ) as logs:
-            failed = purge_events_module._run_purge_cleanups(
-                [
-                    ("first", failing),
-                    ("second", lambda: ran.append("second")),
-                ]
-            )
-
-        self.assertEqual(failed, ["first"])
-        self.assertEqual(ran, ["second"])
-        self.assertTrue(any("first" in line for line in logs.output))
-
-    def test_redaction_mirror_delete_is_synced_before_event_json(self) -> None:
-        order: list[str] = []
-
-        with (
-            patch.object(
-                purge_events_module,
-                "delete_redactions_batch",
-                lambda *a: order.append("redactions"),
-            ),
-            patch.object(
-                purge_events_module,
-                "sync_now",
-                lambda pools=None: order.append("sync"),
-            ),
-            patch.object(
-                purge_events_module,
-                "delete_event_json_batch",
-                lambda *a: order.append("event_json"),
-            ),
-        ):
-            purge_events_module._delete_purge_event_mirrors(
-                "mtxdb", ["$redacted"], ["$event"]
-            )
-
-        self.assertEqual(order, ["redactions", "sync", "event_json"])
 
     def test_purge_history_writes_rotation_watermark_before_summary_adjustment(
         self,
@@ -970,24 +727,8 @@ class PurgeTests(HomeserverTestCase):
         self.get_failure(self.store.get_event(create_event.event_id), NotFoundError)
         self.get_failure(self.store.get_event(first["event_id"]), NotFoundError)
 
-    def test_purge_room_clears_embedded_redaction_and_rejection_mirrors(self) -> None:
-        engine = self._enable_embedded_engine()
-
-        room_id = self.helper.create_room_as(self.user_id)
-        target = self.helper.send(room_id, body="target")
-        redaction = self.helper.send(room_id, body="redaction event")
-
-        self._seed_redaction_and_rejection_mirror(
-            engine, target["event_id"], redaction["event_id"]
-        )
-        self._assert_mirrors(engine, target["event_id"], present=True)
-
-        self.get_success(self._storage_controllers.purge_events.purge_room(room_id))
-
-        self._assert_mirrors(engine, target["event_id"], present=False)
-
     def test_purge_room_clears_embedded_auth_chain(self) -> None:
-        engine = self._enable_embedded_engine()
+        engine = self.store._embedded_db_engine
 
         room_id = self.helper.create_room_as(self.user_id)
         event_id = self.helper.send(room_id, body="auth chain event")["event_id"]
@@ -1035,98 +776,249 @@ class PurgeTests(HomeserverTestCase):
             [None],
         )
 
-    @parameterized.expand([(1,), (2,)])
-    def test_purge_room_reports_failed_cleanup(self, failures: int) -> None:
-        """A purge fails if a cleanup never worked, but only after doing the rest."""
-        self._enable_embedded_engine()
+    @patch.dict("os.environ", {"SYNAPSE_MTXDB_TIMELINE": "write"})
+    def test_failed_room_purge_is_finished_at_startup(self) -> None:
+        """Nothing of the room may be left in mtxdb if the purge is cut short after
+        its SQL transactions have committed."""
         room_id = self.helper.create_room_as(self.user_id)
-        purge_events = self._storage_controllers.purge_events
+        event_id = self.helper.send(room_id, body="purged")["event_id"]
+        self.assertTrue(self._has_edges(event_id))
+        self.assertIn(event_id, self._timeline(room_id))
 
         with (
-            patch(
-                "synapse.storage.databases.main.purge_events.purge_event_edges_room",
-                side_effect=[RuntimeError("mtxdb unavailable")] * failures + [None],
-            ) as purge_edges,
+            patch.object(
+                purge_events_module,
+                "purge_event_edges_room",
+                side_effect=RuntimeError("mtxdb unavailable"),
+            ),
             patch.object(
                 self.state_store,
                 "purge_room_state",
                 wraps=self.state_store.purge_room_state,
             ) as purge_room_state,
         ):
-            if failures == 1:
-                # The second pass makes up for the first.
-                self.get_success(purge_events.purge_room(room_id))
-            else:
-                self.get_failure(purge_events.purge_room(room_id), RuntimeError)
-
-        self.assertEqual(purge_edges.call_count, 2)
+            self.get_failure(
+                self._storage_controllers.purge_events.purge_room(room_id),
+                RuntimeError,
+            )
+        # The rest of the purge has gone ahead.
         purge_room_state.assert_called_once()
+        self.assertTrue(self._has_edges(event_id))
+        self.assertIn(event_id, self._timeline(room_id))
+        self.assertEqual(set(self._queued_purges()), {room_id})
 
-    def test_failed_history_cleanup_still_deletes_state_groups(self) -> None:
-        self._enable_embedded_engine()
-        self.helper.send(self.room_id, body="old")
-        last = self.helper.send(self.room_id, body="last")["event_id"]
-        token = self.get_success(self.store.get_topological_token_for_event(last))
-        token_str = self.get_success(token.to_string(self.store))
+        # As at startup.
+        self.get_success(self.store.finish_purges())
+        self.assertFalse(self._has_edges(event_id))
+        self.assertEqual(self._timeline(room_id), [])
+        self.assertEqual(self._queued_purges(), [])
+        # Events can be stored in the room again.
+        self.store.check_room_purge_is_finished(room_id)
 
+    def test_no_events_are_stored_in_a_half_purged_room(self) -> None:
+        """Otherwise finishing the purge would have to keep the old edges, as it
+        could not tell them from the new ones."""
+        room_id = self.helper.create_room_as(self.user_id)
+        event_id = self.helper.send(room_id, body="purged")["event_id"]
+        event = self.get_success(self.store.get_event(event_id))
+        controllers = self._storage_controllers
+        assert controllers.persistence is not None
+        context = EventContext.for_outlier(controllers)
+        event.internal_metadata.outlier = True
+
+        with patch.object(
+            purge_events_module,
+            "purge_event_edges_room",
+            side_effect=RuntimeError("mtxdb unavailable"),
+        ):
+            self.get_failure(controllers.purge_events.purge_room(room_id), RuntimeError)
+        # Even if the first attempt to finish it fails as well.
+        with patch.object(
+            purge_events_module,
+            "delete_event_json_batch",
+            side_effect=RuntimeError("mtxdb unavailable"),
+        ):
+            self.get_failure(self.store.finish_purges(room_id), RuntimeError)
+
+        failure = self.get_failure(
+            controllers.persistence.persist_event(event, context), SynapseError
+        )
+        self.assertEqual(failure.value.code, 503)
+        self.assertEqual(get_event_statuses([event_id]), {})
+        # Other rooms are not affected.
+        self.helper.send(self.room_id, body="elsewhere")
+
+        self.get_success(controllers.purge_events.purge_room(room_id))
+        self.assertFalse(self._has_edges(event_id))
+        self.assertEqual(self._queued_purges(), [])
+        # As when the room is joined again.
+        self.get_success(
+            self.store.maybe_store_room_on_outlier_membership(
+                room_id, event.room_version
+            )
+        )
+        self.get_success(controllers.persistence.persist_event(event, context))
+        self.assertEqual(set(get_event_statuses([event_id])), {event_id})
+
+    @contextmanager
+    def _without_mtxdb(self, room_id: str) -> Iterator[None]:
+        """Purge as if mtxdb was not configured. The state groups of the room's
+        events are in SQL then."""
+        event_ids = self.get_success(
+            self.store.db_pool.simple_select_onecol(
+                "events", {"room_id": room_id}, "event_id"
+            )
+        )
+        state_groups = get_state_group_for_events_batch(
+            self.store._embedded_db_engine, event_ids
+        )
+        delete_event_to_state_group_batch(self.store._embedded_db_engine, event_ids)
+        self.get_success(
+            self.store.db_pool.simple_insert_many(
+                "event_to_state_groups",
+                keys=("event_id", "state_group"),
+                values=list(state_groups.items()),
+                desc="test_insert",
+            )
+        )
+        unavailable = RuntimeError("mtxdb is not configured")
         with (
+            patch.object(self.store, "_embedded_db_engine", None),
+            patch.object(self.store, "_embedded_event_json_enabled", False),
+            patch.object(self.state_store, "_embedded_db_engine", None),
             patch.object(
                 purge_events_module,
-                "remove_timeline_rows",
-                side_effect=RuntimeError("mtxdb unavailable"),
+                "get_state_group_for_events_batch",
+                side_effect=unavailable,
             ),
             patch.object(
-                self.state_deletion_store,
-                "mark_state_groups_as_pending_deletion",
-                wraps=self.state_deletion_store.mark_state_groups_as_pending_deletion,
-            ) as mark_for_deletion,
+                purge_events_module, "_delete_purged", side_effect=unavailable
+            ),
+        ):
+            yield
+
+    def test_purge_history_without_mtxdb(self) -> None:
+        """Nothing is queued, and the state groups are cleaned up in SQL.
+
+        This still reads the room's edges from mtxdb, as they are nowhere else: a
+        history purge cannot run without it, and the server does not start without
+        it. Only the rest of the purge is as if it was not configured."""
+        self.helper.send_state(self.room_id, "m.room.topic", {"topic": "old"})
+        first = self.helper.send(self.room_id, body="first")["event_id"]
+        self.helper.send_state(self.room_id, "m.room.topic", {"topic": "new"})
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        token = self._token_before(last)
+
+        with self._without_mtxdb(self.room_id):
+            [first_group, last_group] = [
+                self.get_success(self.store._get_state_group_for_event(event_id))
+                for event_id in (first, last)
+            ]
+            self.get_success(
+                self._storage_controllers.purge_events.purge_history(
+                    self.room_id, token, True
+                )
+            )
+            self.assertIsNone(
+                self.get_success(self.store._get_state_group_for_event(first))
+            )
+        self.get_failure(self.store.get_event(first), NotFoundError)
+        self.assertEqual(self._queued_purges(), [])
+
+        # The state groups which only the purged events used are to be deleted.
+        pending = self.get_success(
+            self.store.db_pool.simple_select_onecol(
+                "state_groups_pending_deletion", None, "state_group"
+            )
+        )
+        self.assertIn(first_group, pending)
+        self.assertNotIn(last_group, pending)
+
+    def test_purge_room_without_mtxdb(self) -> None:
+        room_id = self.helper.create_room_as(self.user_id)
+        event_id = self.helper.send(room_id, body="purged")["event_id"]
+
+        with self._without_mtxdb(room_id):
+            self.get_success(self._storage_controllers.purge_events.purge_room(room_id))
+        self.get_failure(self.store.get_event(event_id), NotFoundError)
+        self.assertEqual(self._queued_purges(), [])
+        # Nothing is left to finish, so events can be stored in the room again.
+        self.store.check_room_purge_is_finished(room_id)
+
+    def test_room_purge_deletes_edges_without_events(self) -> None:
+        room_id = "!edges-only:server"
+        put_event_edges_batch([(room_id, "$edges-only", ["$parent"], [])])
+        self.assertTrue(self._has_edges("$edges-only"))
+
+        self.get_success(self._storage_controllers.purge_events.purge_room(room_id))
+        self.assertFalse(self._has_edges("$edges-only"))
+
+    @patch.dict("os.environ", {"SYNAPSE_MTXDB_TIMELINE": "write"})
+    def test_finishing_a_purge_keeps_what_is_live_in_the_room(self) -> None:
+        """A history purge leaves the room in use, and events which were purged can
+        have been stored again since."""
+        old = self.helper.send(self.room_id, body="old")["event_id"]
+        live = self.helper.send(self.room_id, body="live")["event_id"]
+        self.assertEqual(self._timeline(self.room_id)[-2:], [old, live])
+        for table in ("events", "event_forward_extremities"):
+            self.get_success(
+                self.store.db_pool.simple_delete(
+                    table, {"event_id": old}, "test_delete"
+                )
+            )
+        self._queue_purge(self.room_id, deleted_event_ids=[old, live])
+
+        self.get_success(self.store.finish_purges())
+        self.assertEqual(self._queued_purges(), [])
+        self.assertEqual(self._timeline(self.room_id), [live])
+        self.assertTrue(self._has_edges(live))
+        self.assertEqual(set(get_event_statuses([old, live])), {live})
+
+    @patch.dict("os.environ", {"SYNAPSE_MTXDB_TIMELINE": "write"})
+    def test_history_purge_removes_events_from_the_timeline(self) -> None:
+        """Both the deleted events and those kept as outliers, also on a retry."""
+        room_id = self.helper.create_room_as(self.user_id)
+        self.helper.send(room_id, body="old")
+        last = self.helper.send(room_id, body="last")["event_id"]
+        self.assertGreater(len(self._timeline(room_id)), 2)
+
+        with patch.object(
+            purge_events_module,
+            "remove_timeline_events",
+            side_effect=RuntimeError("mtxdb unavailable"),
         ):
             self.get_failure(
                 self._storage_controllers.purge_events.purge_history(
-                    self.room_id, token_str, True
+                    room_id, self._token_before(last), True
                 ),
                 RuntimeError,
             )
-        mark_for_deletion.assert_called_once()
+        self.assertGreater(len(self._timeline(room_id)), 2)
 
-    def test_purge_history_clears_embedded_redaction_and_rejection_mirrors(
-        self,
-    ) -> None:
-        engine = self._enable_embedded_engine()
+        self.get_success(self.store.finish_purges())
+        self.assertEqual(self._timeline(room_id), [last])
 
-        room_id = self.helper.create_room_as(self.user_id)
-        target = self.helper.send(room_id, body="target")
-        redaction = self.helper.send(room_id, body="redaction event")
-        last = self.helper.send(room_id, body="last")
+    def test_history_purge_looks_for_unused_state_groups_once(self) -> None:
+        self.helper.send_state(self.room_id, "m.room.topic", {"topic": "old"})
+        last = self.helper.send(self.room_id, body="last")["event_id"]
+        controller = self._storage_controllers.purge_events
 
-        self._seed_redaction_and_rejection_mirror(
-            engine, target["event_id"], redaction["event_id"]
-        )
-        self._assert_mirrors(engine, target["event_id"], present=True)
-
-        token = self.get_success(
-            self.store.get_topological_token_for_event(last["event_id"])
-        )
-        token_str = self.get_success(token.to_string(self.hs.get_datastores().main))
-        self.get_success(
-            self._storage_controllers.purge_events.purge_history(
-                room_id, token_str, True
+        with patch.object(
+            controller,
+            "_find_unreferenced_groups",
+            wraps=controller._find_unreferenced_groups,
+        ) as find_groups:
+            self.get_success(
+                controller.purge_history(self.room_id, self._token_before(last), True)
             )
-        )
-
-        self._assert_mirrors(engine, target["event_id"], present=False)
+        find_groups.assert_called_once()
 
     def test_purge_history_deletes_unmigrated_sql_state_group_rows(self) -> None:
         """A purged event whose `event_to_state_groups` row is still SQL-only
         (the SQL -> mtxdb migration retains SQL rows and may not have reached
         it) must lose that row too, or the migration -- or turning the
         embedded engine off -- would resurrect the purged event's mapping."""
-        from synapse.storage.databases.main.embedded_event_to_state_group import (
-            delete_event_to_state_group_batch,
-            get_state_group_for_events_batch,
-        )
-
-        engine = self._enable_embedded_engine()
+        engine = self.store._embedded_db_engine
         room_id = self.helper.create_room_as(self.user_id)
         first = self.helper.send(room_id, body="unmigrated")
         last = self.helper.send(room_id, body="last")

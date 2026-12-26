@@ -223,8 +223,10 @@ Changes in SCHEMA_VERSION = 97
       the last direct listing.
     - Add `embedded_purge_cleanup`, the queue of purged events and redactions
       still to be deleted from mtxdb.
-    - Record the room, state mappings, and timeline keys in queued purge cleanup
-      so a repeated purge can finish the original deletion under the room lock.
+    - Record the room and state mappings in queued purge cleanup so a repeated purge
+      can finish the original deletion under the room lock.
+    - Record whether queued purge cleanup is for a whole room, so that the room's
+      edges and timeline are still deleted after a crash.
 """
 
 

@@ -116,6 +116,7 @@ BOOLEAN_COLUMNS = {
     "devices": ["hidden"],
     "e2e_fallback_keys_json": ["used"],
     "e2e_room_keys": ["is_verified"],
+    "embedded_purge_cleanup": ["whole_room"],
     "event_edges": ["is_state"],
     "events": ["processed", "outlier", "contains_url"],
     "local_media_repository": ["safe_from_quarantine", "authenticated"],
