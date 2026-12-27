@@ -109,3 +109,19 @@ class PeriodicPoolSyncTestCase(HomeserverTestCase):
 
     def test_not_needed_when_every_persist_syncs(self) -> None:
         self._run_one_interval(False).assert_not_called()
+
+    def test_shutdown_stops_the_periodic_loop_before_closing(self) -> None:
+        state = self.hs.get_datastores().state
+        coalescer = state._flush_coalescer
+        with (
+            mock.patch.object(coalescer, "close") as close,
+            mock.patch.object(coalescer, "sync_now") as sync_now,
+        ):
+            state._stop_embedded_pool_sync_and_close()
+            self.assertFalse(state._embedded_pool_sync_call.running)
+            self.reactor.advance(
+                state_store.EMBEDDED_POOL_SYNC_INTERVAL.as_secs() + 0.1
+            )
+            self.pump()
+        close.assert_called_once_with()
+        sync_now.assert_not_called()

@@ -285,7 +285,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                     hs.get_clock(), flush_delay_secs=flush_delay
                 )
                 _set_coalescer(self._flush_coalescer)
-                hs.get_clock().looping_call(
+                self._embedded_pool_sync_call = hs.get_clock().looping_call(
                     self._sync_embedded_pools, EMBEDDED_POOL_SYNC_INTERVAL
                 )
                 hs.register_sync_shutdown_handler(
@@ -296,7 +296,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 hs.register_sync_shutdown_handler(
                     phase="during",
                     eventType="shutdown",
-                    shutdown_func=self._flush_coalescer.close,
+                    shutdown_func=self._stop_embedded_pool_sync_and_close,
                 )
 
     def _assert_embedded_db_writer(self) -> None:
@@ -2352,8 +2352,19 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         """Flush outstanding coalescer dirty pools on shutdown."""
         stop_background_commit()
         if hasattr(self, "_flush_coalescer"):
-            self._flush_coalescer.close()
+            self._stop_embedded_pool_sync_and_close()
             _clear_coalescer(self._flush_coalescer)
+
+    def _stop_embedded_pool_sync(self) -> None:
+        """Stop the periodic pool-sync timer if it is still running."""
+        call = getattr(self, "_embedded_pool_sync_call", None)
+        if call is not None and call.running:
+            call.stop()
+
+    def _stop_embedded_pool_sync_and_close(self) -> None:
+        """Stop periodic syncing before closing the coalescer on shutdown."""
+        self._stop_embedded_pool_sync()
+        self._flush_coalescer.close()
 
     @wrap_as_background_process("sync_embedded_pools")
     async def _sync_embedded_pools(self) -> None:
