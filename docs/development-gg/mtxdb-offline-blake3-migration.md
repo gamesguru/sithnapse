@@ -190,7 +190,22 @@ writer and worker and any other client that can write either store is stopped.
 Keep an untouched, access-restricted backup; perform all checks and conversion
 on separate copies. Restore-test both halves together before production cutover.
 Restoring an old pair after serving traffic loses writes made after the
-snapshot.
+snapshot. Pause any host backup cron or systemd timer before capture so it
+cannot overwrite or refresh the snapshot, and do not use a backup refreshed
+while the old server was running in place of this capture.
+
+For a cutover capture, leave the old services stopped after verification:
+
+```sh
+sudo DB=<database> OUT=<new directory> KEEP_STOPPED=1 \
+    scripts-dev/gg/take_matched_snapshot.sh
+```
+
+Without `KEEP_STOPPED=1` the script restarts the stopped units after verifying
+the copy (suitable for rehearsals). With it, a verified snapshot stays down for
+migration; any failure before `COMPLETE` still restarts the old units. A
+successful snapshot contains `mtxdb/`, `postgres.dump`, `SHA256SUMS`, and
+`COMPLETE`.
 
 Record the exact sithnapse commit and verify that `Cargo.lock` pins mtxdb to
 `58ad3ebef5541d286192bd112bf6b3b7eb83508b`. On the chosen release checkout:
