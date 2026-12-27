@@ -63,7 +63,12 @@ class WalReclaimTestCase(TestCase):
                 [sys.executable, "-c", _SCRIPT, store, str(writes), str(pool_syncs)],
                 capture_output=True,
                 text=True,
-                env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
+                # Trial runs in its own directory, where `tests` may not import.
+                env=dict(
+                    os.environ,
+                    SYNAPSE_MTXDB_WAL="1",
+                    PYTHONPATH=os.pathsep.join(p for p in sys.path if p),
+                ),
                 timeout=120,
             )
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
