@@ -19,7 +19,6 @@ STORE=${STORE:-/var/lib/sithnapse/mtxdb}
 UNITS=${UNITS:-sithnapse*.service}
 PGUSER_OS=${PGUSER_OS:-postgres}
 KEEP_STOPPED=${KEEP_STOPPED:-0}
-KEEP_STOPPED=${KEEP_STOPPED:-0}
 : "${DB:?set DB to the database name in homeserver.yaml}"
 : "${OUT:?set OUT to a new directory with enough free space}"
 
@@ -27,7 +26,6 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 as_pg() { (cd / && runuser -u "$PGUSER_OS" -- "$@"); }
 
 # --- Checks, with the server still running -------------------------------
-case "$KEEP_STOPPED" in 0|1) ;; *) die "KEEP_STOPPED must be 0 or 1" ;; esac
 [ "$(id -u)" = 0 ] || die "run as root"
 case "$KEEP_STOPPED" in 0 | 1) ;; *) die "KEEP_STOPPED must be 0 or 1" ;; esac
 [ -d "$STORE" ] || die "no store at $STORE"
@@ -54,11 +52,7 @@ echo "output: $OUT"
 if [ "$KEEP_STOPPED" = 1 ]; then
     echo "will stop and LEAVE STOPPED: ${units[*]}"
 else
-    if [ "$KEEP_STOPPED" = 1 ]; then
-    echo "will stop and leave stopped after success: ${units[*]}"
-else
     echo "will stop, then start again: ${units[*]}"
-fi
 fi
 if [ "${YES:-}" != 1 ]; then
     read -rp "Type 'stop' to continue: " answer
@@ -107,14 +101,14 @@ for name in deleted.collections collection.generations; do
 done
 
 # --- The snapshot is good ---------------------------------------------------
+touch "$OUT/COMPLETE"
+sync -f "$OUT"
 if [ "$KEEP_STOPPED" = 1 ]; then
     trap - EXIT
-    touch "$OUT/COMPLETE" || die "could not write COMPLETE; services are still stopped"
     echo "LEFT STOPPED: ${units[*]}"
     echo "A reboot starts enabled units. To go back: systemctl start ${units[*]}"
 else
     restart
     echo "downtime: $((SECONDS - down_from)) s"
-    touch "$OUT/COMPLETE"
 fi
 echo "done: $OUT"
