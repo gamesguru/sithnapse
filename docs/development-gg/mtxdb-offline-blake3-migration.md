@@ -194,18 +194,51 @@ snapshot. Pause any host backup cron or systemd timer before capture so it
 cannot overwrite or refresh the snapshot, and do not use a backup refreshed
 while the old server was running in place of this capture.
 
-For a cutover capture, leave the old services stopped after verification:
+The server's operator takes this capture by hand, one step at a time, in a root
+shell inside tmux. No script or agent stops, copies, migrates or starts the
+production server. Stop at the first step that fails or prints something
+unexpected. If you give up before the migration, start the old units again and
+discard the capture: a restarted server writes, so the copy no longer matches.
 
 ```sh
-sudo DB=<database> OUT=<new directory> KEEP_STOPPED=1 \
-    scripts-dev/gg/take_matched_snapshot.sh
+STORE=/var/lib/sithnapse/mtxdb
+DB=<database name from homeserver.yaml>
+OUT=<new directory, outside the store>
+
+# 1. Free space: need more than the store plus the database.
+du -sh "$STORE"
+(cd / && runuser -u postgres -- psql -d "$DB" -XAtc \
+    'SELECT pg_size_pretty(pg_database_size(current_database()))')
+df -h "$(dirname "$OUT")"
+
+# 2. Write down the running units, then stop them all, workers included.
+systemctl list-units --type=service --state=active 'sithnapse*'
+systemctl stop 'sithnapse*.service'
+
+# 3. Nothing may still use the store or the database: no output, then 0.
+grep -lsF "$STORE/" /proc/[0-9]*/maps
+find /proc/[0-9]*/fd -lname "$STORE/*" 2>/dev/null
+(cd / && runuser -u postgres -- psql -d "$DB" -XAtc \
+    "SELECT count(*) FROM pg_stat_activity
+     WHERE datname = current_database() AND pid <> pg_backend_pid()
+       AND backend_type = 'client backend'")
+
+# 4. Copy both halves.
+umask 077
+mkdir "$OUT"
+cp -a --reflink=auto "$STORE" "$OUT/mtxdb"
+(cd / && runuser -u postgres -- pg_dump -Fc "$DB") >"$OUT/postgres.dump"; echo "pg_dump: $?"
+
+# 5. Check them: diff prints nothing, the dump lists its contents.
+diff -r --no-dereference "$STORE" "$OUT/mtxdb"; echo "diff: $?"
+(cd / && runuser -u postgres -- pg_restore -l) <"$OUT/postgres.dump" | tail -n 3
+(cd "$OUT" && find mtxdb postgres.dump -type f -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
+sync -f "$OUT"
 ```
 
-Without `KEEP_STOPPED=1` the script restarts the stopped units after verifying
-the copy (suitable for rehearsals). With it, a verified snapshot stays down for
-migration; any failure before `COMPLETE` still restarts the old units. A
-successful snapshot contains `mtxdb/`, `postgres.dump`, `SHA256SUMS`, and
-`COMPLETE`.
+Leave the units stopped until the migration is finished. A reboot starts enabled
+units, so do not reboot in between. For a rehearsal, start the units written
+down in step 2 again after step 5.
 
 Record the exact sithnapse commit and verify that `Cargo.lock` pins mtxdb to
 `58ad3ebef5541d286192bd112bf6b3b7eb83508b`. On the chosen release checkout:

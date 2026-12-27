@@ -162,6 +162,32 @@ def isolate() -> None:
 # ---------------------------------------------------------------------------
 
 
+def server_errors(log: str) -> list[str]:
+    """Error lines in a Synapse log that the test did not cause itself.
+
+    Stopping a server drops its Redis connection, and replication commands still
+    queued on it then fail. Leave those out, but only after a SIGTERM and before
+    the next start.
+    """
+    lines = log.splitlines()
+    errors = []
+    stopping = False
+    for i, line in enumerate(lines):
+        if "Received SIGTERM, shutting down" in line:
+            stopping = True
+        elif "Synapse now listening on" in line:
+            stopping = False
+        if " ERROR " not in line and " CRITICAL " not in line:
+            continue
+        if stopping and "Background process 'send-cmd' threw" in line:
+            # The exception is the first line after the traceback's indented ones.
+            rest = (x for x in lines[i + 2 :] if not x.startswith(" "))
+            if next(rest, "") == "txredisapi.ConnectionError: Lost connection":
+                continue
+        errors.append(line)
+    return errors
+
+
 class FakeRedis:
     """Enough of RESP for txredisapi pub/sub and Synapse's external cache."""
 
@@ -1756,9 +1782,10 @@ class Harness:
             for log_name in ("a-master.log", "a-worker1.log"):
                 path = self.work / log_name
                 if path.exists():
-                    for line in path.read_text(errors="replace").splitlines():
-                        if " ERROR " in line or " CRITICAL " in line:
-                            error_lines.append(f"{log_name}: {line}")
+                    error_lines += [
+                        f"{log_name}: {line}"
+                        for line in server_errors(path.read_text(errors="replace"))
+                    ]
             self.observations["server_log_errors"] = len(error_lines)
             if error_lines:
                 self.problem(f"server logged errors: {error_lines[:3]}")
