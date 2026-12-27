@@ -180,3 +180,140 @@ unless those changes are recovered separately.
   Restoring the old mtxdb directory alone cannot undo the SQL schema upgrade.
 - Server start/serve, room-state comparison, federation, rollback and outage
   duration are verified separately from the mtxdb-only conversion.
+
+## Matched-snapshot rehearsal and release-pair gate
+
+Do not run the converter against the live store. Capture a matched stopped-state
+PostgreSQL dump and the complete mtxdb root, including `wal.bin`, all three
+pools, `room_index`, lifecycle sidecars, and CSR files. Confirm every Synapse
+writer and worker and any other client that can write either store is stopped.
+Keep an untouched, access-restricted backup; perform all checks and conversion
+on separate copies. Restore-test both halves together before production cutover.
+Restoring an old pair after serving traffic loses writes made after the
+snapshot.
+
+Record the exact sithnapse commit and verify that `Cargo.lock` pins mtxdb to
+`58ad3ebef5541d286192bd112bf6b3b7eb83508b`. On the chosen release checkout:
+
+```sh
+git rev-parse HEAD
+python3 - <<'PY'
+import pathlib, tomllib
+lock = tomllib.loads(pathlib.Path('Cargo.lock').read_text())
+pkgs = [p for p in lock['package'] if p['name'] == 'mtxdb']
+assert len(pkgs) == 1, f'expected one mtxdb package, found {len(pkgs)}'
+source = pkgs[0].get('source', '')
+expected = '58ad3ebef5541d286192bd112bf6b3b7eb83508b'
+assert source.endswith('#' + expected), f'unexpected mtxdb source: {source}'
+print(source)
+PY
+cargo test --locked
+cargo clippy --locked --all-features -- -D warnings
+```
+
+The CI release gate must use that same sithnapse commit and lockfile; record the
+CI run URL, job results and actual resolved dependency. Run the existing Rust,
+Python and embedded-mtxdb CI jobs, plus the intended integration tests. Confirm
+the Python extension was built from this locked pair; an old installed extension
+is not evidence for the release. No branch-tip update or `cargo update` belongs
+in the rehearsal.
+
+On the copied source, inspect the three pool directories for both
+`deleted.collections` and `collection.generations`. A missing file is not proof
+that no deletion or recreation ever happened. Reconcile room-derived collections
+against the matched SQL snapshot as a read-only diagnostic only: non-room
+internal collections must never be classified as deleted by that comparison.
+Investigate discrepancies and authorize any empty ledger on the working copy
+explicitly; never initialize one on the backup or live store as a shortcut.
+
+Build the `mtxdb` CLI from revision `58ad3ebe` in an isolated checkout, and use
+its absolute path below. `SOURCE_COPY`, `DEST_FRESH`, and `SQL_PLAIN_DUMP` must
+refer to the matched rehearsal data, never production. `DEST_FRESH` must not be
+a populated destination. Save the output and exit status of each command:
+
+```sh
+"$MTXDB" migrate-synapse --check --from "$SOURCE_COPY" --server-name "$SERVER_NAME"
+"$MTXDB" migrate-synapse --from "$SOURCE_COPY" --to "$DEST_FRESH" --server-name "$SERVER_NAME"
+```
+
+Check the reported counts and digests and investigate all discrepancies. The
+converter rebuilds CSR adjacency and verifies its destination; it is not a
+substitute for the separate server, federation or rollback tests below.
+
+The converted destination has no legacy AUTH collection; check its CSR auth
+edges with:
+
+```sh
+"$MTXDB" --dir "$DEST_FRESH" room check "$ROOM_ID" --auth
+```
+
+`--legacy-auth` is only meaningful on an older pre-conversion store whose CSR
+auth rows may be empty and whose real edges remain only in the legacy AUTH
+collection; the converted destination has none, so use `--auth` there. On this
+snapshot `--legacy-auth` compared 0 IDs, so it provides no validation evidence
+and must not be recorded as a passed check.
+
+`room check` requires a room ID and usable shared WAL. Select and record the
+rooms tested and separately cover all intended rooms; it is not a generic store
+verifier.
+
+With a **scratch-only config** pointing to an isolated copy of the converted
+store and restored matched database, run the edge checker over all rooms in dry
+run mode twice; do not pass `--rooms` or `--allow-missing-bodies`:
+
+```sh
+.venv/bin/python scripts-dev/mtxdb/mtxdb_edges_rebuild.py --config "$SCRATCH_CONFIG" --dry-run
+.venv/bin/python scripts-dev/mtxdb/mtxdb_edges_rebuild.py --config "$SCRATCH_CONFIG" --dry-run
+```
+
+Both runs must exit successfully with `events_needing_rebuild`,
+`events_without_body`, and `rooms_not_rebuilt` all zero. If a rebuild is needed,
+stop and investigate; an actual rebuild mutates the scratch store and SQL and is
+a separate operation. Check its exit status, then repeat the all-room dry run.
+The config and database must not point at production.
+
+The existing isolated serving check accepts a **plain SQL dump**, not a custom
+`pg_dump -Fc` archive. If the matched backup is custom format, render it on the
+scratch machine with
+`pg_restore --no-owner --no-privileges --file "$SQL_PLAIN_DUMP" "$SQL_ARCHIVE"`,
+retaining the original archive. Then, from the chosen sithnapse checkout:
+
+```sh
+.venv/bin/python scripts-dev/gg/test_migrated_store.py "$DEST_FRESH" "$SQL_PLAIN_DUMP" --server-name "$SERVER_NAME"
+```
+
+Run the isolated worker, purge/crash/reclaim/rejoin and federation checks on the
+same copies (remove any `--keep` work directories afterwards; they contain
+private room data):
+
+```sh
+.venv/bin/python scripts-dev/gg/test_migrated_workers.py "$DEST_FRESH" "$SQL_PLAIN_DUMP" --server-name "$SERVER_NAME" --mtxdb "$MTXDB"
+.venv/bin/python scripts-dev/gg/test_migrated_federation.py "$DEST_FRESH" "$SQL_PLAIN_DUMP" --server-name "$SERVER_NAME" --mtxdb "$MTXDB"
+```
+
+The worker and federation scripts exercise representative workloads on copies;
+they do not cover every crash, purge or lifecycle path. Passing them is
+necessary but not sufficient evidence for cutover. A roughly 20-second
+conversion time on a rehearsal copy also does not by itself guarantee that
+production fits in a single downtime window: measure the production-sized copy,
+including backup, restore, startup, checks and rollback.
+
+The worker check also writes until the running server shrinks `wal.bin` by
+itself. This is a release gate. At sithnapse `1f2a44b4` the server never did,
+and once the file reached 256 MiB mtxdb refused every write until a restart. The
+currently deployed build has the same flush code, so until it is replaced, watch
+the size of its `wal.bin`:
+
+```sh
+stat -c '%s %y' "$MTXDB_ROOT/wal.bin"
+```
+
+An earlier rehearsal missed this because it stopped the server before
+reclaiming.
+
+Record state and event comparisons, largest-room status and cold auth timings,
+worker read latency during concurrent writes, status-read timings, deletion
+ledger sizes/delete counts, and crash/rejoin results. Restore the matched old
+pair and start the old release, and measure rollback and outage time. Update the
+deployment runbook with the evidence and obtain an explicit production go-ahead
+after all gates pass.

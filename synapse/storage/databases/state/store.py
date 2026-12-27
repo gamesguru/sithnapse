@@ -61,6 +61,7 @@ from synapse.storage.databases.main.embedded_common import (
     mark_dirty,
     mirror_timing,
     open_engine,
+    publishes_at_commit,
     stop_background_commit,
 )
 from synapse.storage.databases.state.bg_updates import (
@@ -85,6 +86,11 @@ if TYPE_CHECKING:
     from synapse.storage.databases.state.deletion import StateDeletionDataStore
 
 logger = logging.getLogger(__name__)
+
+# How often mtxdb's pools are synced so that its write-ahead log can shrink. The
+# log must not grow from 64 MiB to 256 MiB between two syncs, so this allows
+# about 19 MiB/s of writes.
+EMBEDDED_POOL_SYNC_INTERVAL = Duration(seconds=10)
 
 MAX_MIRROR_STATE_ENTRIES = 100_000
 
@@ -279,6 +285,9 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                     hs.get_clock(), flush_delay_secs=flush_delay
                 )
                 _set_coalescer(self._flush_coalescer)
+                hs.get_clock().looping_call(
+                    self._sync_embedded_pools, EMBEDDED_POOL_SYNC_INTERVAL
+                )
                 hs.register_sync_shutdown_handler(
                     phase="during",
                     eventType="shutdown",
@@ -2345,6 +2354,24 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         if hasattr(self, "_flush_coalescer"):
             self._flush_coalescer.close()
             _clear_coalescer(self._flush_coalescer)
+
+    @wrap_as_background_process("sync_embedded_pools")
+    async def _sync_embedded_pools(self) -> None:
+        """Sync mtxdb's pools, so that it can shrink its write-ahead log.
+
+        When writes are published at commit, a flush only fsyncs the log. mtxdb
+        drops records from the log once every pool has checkpointed them, which
+        it does in a pool sync if the log is over 64 MiB. Without one the log
+        reaches its 256 MiB cap and mtxdb refuses every write.
+        """
+        if publishes_at_commit():
+            # A sync that checkpoints can take a second, so keep it off the
+            # reactor. `close` waits for one that is still running.
+            await defer_to_thread(
+                self.hs.get_reactor(),
+                self._flush_coalescer.sync_now,
+                [Pool.STATE, Pool.EVENT_DAG],
+            )
 
     @wrap_as_background_process("drain_embedded_state_hamt_root_deletion_queue")
     async def _drain_embedded_state_hamt_root_deletion_queue(self) -> None:

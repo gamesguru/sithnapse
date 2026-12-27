@@ -1,0 +1,1 @@
+Fix mtxdb's write-ahead log never shrinking while the server runs, which made the server refuse all writes once the log reached 256 MiB.
