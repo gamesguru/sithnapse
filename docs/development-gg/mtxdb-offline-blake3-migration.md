@@ -241,7 +241,7 @@ units, so do not reboot in between. For a rehearsal, start the units written
 down in step 2 again after step 5.
 
 Record the exact sithnapse commit and verify that `Cargo.lock` pins mtxdb to
-`e63030cecf754bdccf54c37f6a579fdfbef50609`. On the chosen release checkout:
+`0b83318025ec5c55c8d62ff48a43436b4c19a2b0`. On the chosen release checkout:
 
 ```sh
 git rev-parse HEAD
@@ -251,7 +251,7 @@ lock = tomllib.loads(pathlib.Path('Cargo.lock').read_text())
 pkgs = [p for p in lock['package'] if p['name'] == 'mtxdb']
 assert len(pkgs) == 1, f'expected one mtxdb package, found {len(pkgs)}'
 source = pkgs[0].get('source', '')
-expected = 'e63030cecf754bdccf54c37f6a579fdfbef50609'
+expected = '0b83318025ec5c55c8d62ff48a43436b4c19a2b0'
 assert source.endswith('#' + expected), f'unexpected mtxdb source: {source}'
 print(source)
 PY
@@ -273,14 +273,13 @@ deployed store. A missing file is not proof that no deletion or recreation ever
 happened; a legacy store may predate them entirely. Reconcile room-derived
 collections against the matched SQL snapshot as a read-only diagnostic only:
 non-room internal collections must never be classified as deleted by that
-comparison. Investigate discrepancies and authorize any empty legacy ledger on
-the working copy explicitly, or pass `--allow-missing-source-ledger` to
-`migrate-synapse` only after that review; never initialize a file on the backup
-or live store as a shortcut, and never replace a missing `collection.lifecycle`
-with an empty table unless a matched backup is unavailable and the review is
-recorded.
+comparison. Investigate and record every discrepancy. Only after that review,
+pass `--allow-missing-source-ledger` to `migrate-synapse` for missing legacy
+ledgers. Never create a ledger file, on the working copy, the backup or the live
+store: the source must stay exactly as it was copied. Never replace a missing
+`collection.lifecycle` with an empty table; restore it from a matched backup.
 
-Build the `mtxdb` CLI from revision `e63030ce` in an isolated checkout, and use
+Build the `mtxdb` CLI from revision `0b833180` in an isolated checkout, and use
 its absolute path below. `SOURCE_COPY`, `DEST_FRESH`, and `SQL_PLAIN_DUMP` must
 refer to the matched rehearsal data, never production. `DEST_FRESH` must not be
 a populated destination. Save the output and exit status of each command:
@@ -305,9 +304,11 @@ Verify the converted destination read-only with the new whole-store check:
 "$MTXDB" verify --dir "$DEST_FRESH"
 ```
 
-It checks the destination's lifecycle tables, pack frames, indexes, run stores
-and shared WAL without modifying it. A healthy converted store ends with
-`verify: ok`.
+It checks the destination's lifecycle tables, pack frames, indexes, run stores,
+graph stores (the `mtgr-*` directories that hold the event edges) and shared WAL
+without modifying it. A healthy converted store ends with `verify: ok`. A
+`warning:` line does not fail the check; a rejected checkpoint means only that
+the next open scans every pack.
 
 The converted destination has no legacy AUTH collection; check its CSR auth
 edges with:
