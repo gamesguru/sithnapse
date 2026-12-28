@@ -62,14 +62,12 @@ class DatabaseConfigTestCase(unittest.TestCase):
         old_env = os.environ.copy()
         # These tests assert on the embedded-engine *environment* handling, so
         # start from a clean slate for every variable DatabaseConfig consults
-        # rather than inheriting whatever the runner exported. In particular
-        # tests/utils.py sets SYNAPSE_MTXDB_WAL whenever the engine is on.
+        # rather than inheriting whatever the runner exported.
         for var in (
             "SYNAPSE_EMBEDDED_DB_ENGINE",
             "SYNAPSE_EMBEDDED_DB_PATH",
             "SYNAPSE_MTXDB",
             "SYNAPSE_MTXDB_PATH",
-            "SYNAPSE_MTXDB_WAL",
             "SYNAPSE_MTXDB_NO_SYNC",
             "SYNAPSE_MTXDB_SYNC",
         ):
@@ -208,17 +206,11 @@ class EmbeddedDbWorkerGuardTestCase(unittest.TestCase):
         stream_writers: dict | None = None,
         run_background_tasks_on: str | None = None,
         embedded_db_engine: str | None = "mtxdb",
-        wal_env: str | None = "1",
         sync_mode: str = "interval",
         no_sync: bool = False,
         unsafe_off_env: str | None = None,
     ) -> None:
-        """Build a WorkerConfig and call read_config, triggering the guard.
-
-        `wal_env` defaults to a truthy value so every test exercising one of
-        the *other* guards isn't incidentally tripped by the WAL-required
-        check too; the WAL-specific tests below override it explicitly.
-        """
+        """Build a WorkerConfig and call read_config, triggering the guard."""
         from unittest.mock import Mock
 
         from synapse.config.workers import WorkerConfig
@@ -240,9 +232,6 @@ class EmbeddedDbWorkerGuardTestCase(unittest.TestCase):
             config["run_background_tasks_on"] = run_background_tasks_on
 
         old_env = os.environ.copy()
-        os.environ.pop("SYNAPSE_MTXDB_WAL", None)
-        if wal_env is not None:
-            os.environ["SYNAPSE_MTXDB_WAL"] = wal_env
         os.environ.pop("SYNAPSE_TEST_MTXDB_ALLOW_UNSAFE_OFF", None)
         if unsafe_off_env is not None:
             os.environ["SYNAPSE_TEST_MTXDB_ALLOW_UNSAFE_OFF"] = unsafe_off_env
@@ -384,46 +373,3 @@ class EmbeddedDbWorkerGuardTestCase(unittest.TestCase):
             stream_writers={"events": ["event_persister1", "event_persister2"]},
             embedded_db_engine=None,
         )
-
-    def test_single_process_wal_ok(self) -> None:
-        """A single process always sees what it has written itself."""
-        for wal in (None, "0", "1"):
-            self._make_worker_config(wal_env=wal)
-
-    def test_worker_deployment_wal_is_on_by_default(self) -> None:
-        for worker_app in ("synapse.app.generic_worker", None):
-            self._make_worker_config(
-                worker_app=worker_app,
-                instance_map={"main": {"host": "127.0.0.1", "port": 8008}},
-                wal_env=None,
-            )
-
-    def test_worker_deployment_wal_falsey_raises(self) -> None:
-        """embedded_db + a worker deployment + a falsey SYNAPSE_MTXDB_WAL
-        → ConfigError."""
-        for falsey in ("0", "false", "no", "off", " OFF "):
-            with self.assertRaises(ConfigError):
-                self._make_worker_config(
-                    worker_app="synapse.app.generic_worker",
-                    instance_map={"main": {"host": "127.0.0.1", "port": 8008}},
-                    wal_env=falsey,
-                )
-
-    def test_worker_deployment_wal_truthy_ok(self) -> None:
-        """embedded_db + a worker deployment + a truthy SYNAPSE_MTXDB_WAL
-        → no error. The accepted set must match mtxdb_syn.rs's
-        wal_enabled_from()."""
-        for truthy in ("", "1", "true", "yes", "on", "enabled", " TRUE "):
-            self._make_worker_config(
-                worker_app="synapse.app.generic_worker",
-                instance_map={"main": {"host": "127.0.0.1", "port": 8008}},
-                wal_env=truthy,
-            )
-
-    def test_instance_map_worker_deployment_wal_off_raises(self) -> None:
-        """Also in the main process, which has no worker_app."""
-        with self.assertRaises(ConfigError):
-            self._make_worker_config(
-                instance_map={"main": {"host": "127.0.0.1", "port": 8008}},
-                wal_env="0",
-            )

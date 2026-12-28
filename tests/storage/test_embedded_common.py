@@ -258,33 +258,22 @@ class SyncModeTestCase(TestCase):
             mode=embedded_common._sync_mode,
         )
 
-    def _publishes(self, mode: SyncMode | None, *, no_sync: bool, wal: str) -> bool:
+    def _publishes(self, mode: SyncMode | None, *, no_sync: bool) -> bool:
         embedded_common.configure_sync(no_sync=no_sync, mode=mode)
-        with mock.patch.dict(os.environ, {"SYNAPSE_MTXDB_WAL": wal}):
-            return embedded_common.publishes_at_commit()
+        return embedded_common.publishes_at_commit()
 
     def test_default_mode_syncs_per_persist(self) -> None:
-        """Unset/`always` keeps the per-persist barriers, with or without the WAL."""
-        for wal in ("0", "1"):
-            self.assertFalse(self._publishes(None, no_sync=False, wal=wal))
-            self.assertFalse(self._publishes(SyncMode.ALWAYS, no_sync=False, wal=wal))
+        """Unset/`always` keeps the per-persist barriers."""
+        self.assertFalse(self._publishes(None, no_sync=False))
+        self.assertFalse(self._publishes(SyncMode.ALWAYS, no_sync=False))
 
-    def test_interval_and_off_defer_durability_only_with_the_wal(self) -> None:
+    def test_interval_and_off_defer_durability(self) -> None:
         for mode in (SyncMode.INTERVAL, SyncMode.OFF):
-            self.assertTrue(self._publishes(mode, no_sync=False, wal="1"))
-            # No WAL, no journal to defer to: fall back to the barriers.
-            self.assertFalse(self._publishes(mode, no_sync=False, wal="0"))
-
-    def test_wal_is_on_when_unset(self) -> None:
-        embedded_common.configure_sync(no_sync=False, mode=SyncMode.INTERVAL)
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SYNAPSE_MTXDB_WAL", None)
-            self.assertTrue(embedded_common.wal_enabled())
-            self.assertTrue(embedded_common.publishes_at_commit())
+            self.assertTrue(self._publishes(mode, no_sync=False))
 
     def test_no_sync_means_off(self) -> None:
         """The older boolean switch still disables fsync, and defers like `off`."""
-        self.assertTrue(self._publishes(None, no_sync=True, wal="1"))
+        self.assertTrue(self._publishes(None, no_sync=True))
         self.assertTrue(embedded_common._sync_disabled)
         self.assertIs(embedded_common._sync_mode, SyncMode.OFF)
 

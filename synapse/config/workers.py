@@ -546,20 +546,6 @@ class WorkerConfig(Config):
                     "process), or remove embedded_db.engine."
                 )
 
-            # Workers read what the main process has just written from its write-ahead
-            # log, and there is no SQL copy to fall back to. Without the log they may
-            # not find a new event until much later, when it reaches the pack files.
-            # It is on by default. `wal_enabled` in embedded_common.py and in
-            # mtxdb_syn.rs use the same rule.
-            wal_env = os.environ.get("SYNAPSE_MTXDB_WAL", "").strip()
-            if wal_env.lower() in ("0", "false", "no", "off"):
-                raise ConfigError(
-                    f"SYNAPSE_MTXDB_WAL={wal_env} turns off the write-ahead log of "
-                    f"{embedded_db_engine!r}, which workers need to see what the main "
-                    "process writes. Unset it, or remove the workers "
-                    "(worker_app / instance_map)."
-                )
-
             database = self.root.database
             if (
                 database.embedded_db_sync_mode == "off" or database.embedded_db_no_sync

@@ -2060,23 +2060,6 @@ impl NodeStore for MtxdbStore {
 // PyO3 Bindings
 // -----------------------------------------------------------------------------
 
-/// Whether read-only workers read what the writer has committed to the write-ahead
-/// log. The writer always uses the log.
-///
-/// On unless `SYNAPSE_MTXDB_WAL` is 0, false, no or off. Without it a worker only
-/// sees what has reached the pack files, which can be much later.
-fn wal_enabled() -> bool {
-    wal_enabled_from(std::env::var("SYNAPSE_MTXDB_WAL").ok().as_deref())
-}
-
-/// Explicitly allow a read-only worker to use a durable snapshot when the
-/// database has a shared WAL. Without this override, a worker whose WAL mode
-/// differs from the writer fails closed instead of silently serving stale data.
-fn snapshot_workers_enabled() -> bool {
-    std::env::var("SYNAPSE_TEST_MTXDB_SNAPSHOT_WORKERS")
-        .is_ok_and(|value| !value.trim().is_empty() && wal_enabled_from(Some(&value)))
-}
-
 /// Optional read policy for batched event/state reads. Both policies are
 /// opt-in because advice on the shared mapping may carry over to later
 /// repack/compaction reads.
@@ -2096,32 +2079,9 @@ fn read_plan_policy_from_env() -> PyResult<Option<ReadPlanPolicy>> {
     Ok(Some(policy))
 }
 
-/// [`wal_enabled`] for a value which was already read. Empty is the same as unset.
-fn wal_enabled_from(wal: Option<&str>) -> bool {
-    !wal.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
-}
-
 #[cfg(test)]
-mod wal_env_tests {
+mod pool_policy_tests {
     use mtxdb::ShardType;
-
-    use super::wal_enabled_from;
-
-    #[test]
-    fn wal_is_on_unless_turned_off() {
-        assert!(wal_enabled_from(None));
-        for off in ["0", "false", "no", "off", " OFF "] {
-            assert!(!wal_enabled_from(Some(off)), "{off:?} must turn it off");
-        }
-        for on in ["", "1", "true", "yes", "on", "enabled"] {
-            assert!(wal_enabled_from(Some(on)), "{on:?} must leave it on");
-        }
-    }
 
     #[test]
     fn wal_matrix_pool_policies_disable_state_and_server_info_compression() {
@@ -2286,14 +2246,6 @@ pub fn open_client_read_only(py: Python<'_>, path: String) -> PyResult<()> {
         let layout = DatabaseLayout::open(std::path::PathBuf::from(&path)).map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("failed to open mtxdb layout: {e}"))
         })?;
-        if !wal_enabled()
-            && layout.shared_wal_path().is_file()
-            && !snapshot_workers_enabled()
-        {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "mtxdb WAL mode mismatch: shared wal.bin exists but this read-only worker has SYNAPSE_MTXDB_WAL disabled; set SYNAPSE_MTXDB_WAL=1 to use read-committed mode, or explicitly opt into a stale snapshot with SYNAPSE_TEST_MTXDB_SNAPSHOT_WORKERS=1",
-            ));
-        }
         let open_pool = |pool, name: &str| -> PyResult<Arc<PackfileStorage>> {
             let pool_dir = layout.pool_dir(pool).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -2301,33 +2253,12 @@ pub fn open_client_read_only(py: Python<'_>, path: String) -> PyResult<()> {
                 ))
             })?;
             let config = mtxdb::RuntimeConfig::default();
-            // Without WAL, workers read the durable pack/index snapshot.
-            // They intentionally do not observe uncheckpointed writer
-            // mutations; this keeps WAL-disabled operation independent of
-            // a root wal.bin file.
-            let store = match (pool == ShardType::State, wal_enabled()) {
-                (true, true) => PackfileStorage::open_read_committed_shared_with_run_collection(
-                    pool_dir,
-                    layout.shared_wal_path(),
-                    pool,
-                    &config,
-                    event_state_group_runs(),
-                ),
-                (true, false) => PackfileStorage::open_read_only_with_run_collection(
-                    pool_dir,
-                    &config,
-                    event_state_group_runs(),
-                ),
-                (false, true) => PackfileStorage::open_read_committed_shared(
-                    pool_dir,
-                    layout.shared_wal_path(),
-                    pool,
-                ),
-                (false, false) => {
-                    PackfileStorage::open_read_only(pool_dir).map_err(StorageError::Io)
-                }
+            let mut options = mtxdb::OpenOptions::read_committed(layout.shared_wal_path(), pool)
+                .config(config);
+            if pool == ShardType::State {
+                options = options.run_collection(event_state_group_runs());
             }
-            .map_err(|e| {
+            let store = PackfileStorage::open_with(pool_dir, options).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!(
                     "failed to open mtxdb {name} pool read-only: {e}{}",
                     old_format_hint(std::path::Path::new(&path))
@@ -2343,21 +2274,18 @@ pub fn open_client_read_only(py: Python<'_>, path: String) -> PyResult<()> {
         // otherwise unrelated workers fail startup. Keep its handle as a
         // durable snapshot until server-info reads are wired; the active
         // reader pools above retain the read-committed contract.
-        let server_info = if wal_enabled() {
+        let server_info = {
             let pool_dir = layout.pool_dir(ShardType::ServerInfo).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!(
                     "failed to resolve mtxdb server-info pool directory: {e}"
                 ))
             })?;
-            Arc::new(
-                PackfileStorage::open_read_only(pool_dir).map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "failed to open mtxdb server-info pool read-only: {e}"
-                    ))
-                })?,
-            )
-        } else {
-            open_pool(ShardType::ServerInfo, "server-info")?
+            let options = mtxdb::OpenOptions::read_only().config(mtxdb::RuntimeConfig::default());
+            Arc::new(PackfileStorage::open_with(pool_dir, options).map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "failed to open mtxdb server-info pool read-only: {e}"
+                ))
+            })?)
         };
         // A read-only worker performs the same scattered point reads (event
         // bodies, HAMT nodes, ordered-index entries) as the writer. Use the
@@ -2378,20 +2306,12 @@ pub fn open_client_read_only(py: Python<'_>, path: String) -> PyResult<()> {
         }
         // Deployment proof for the SQL-read-removal gate: every read-only
         // process role must log `true` here before SQL fallback reads can be
-        // removed. In snapshot mode (WAL off) no overlay is installed, so the
-        // flag is structurally false and says nothing about the gate -- keep it
-        // at info only in WAL mode, and demote it to debug otherwise.
+        // removed.
         let state_signal_active = state.read_journal_publish_signal_active();
         let event_dag_signal_active = event_dag.read_journal_publish_signal_active();
-        if wal_enabled() {
-            log::info!(
-                "mtxdb read-only worker opened: publish_signal_active state={state_signal_active} event_dag={event_dag_signal_active}",
-            );
-        } else {
-            log::debug!(
-                "mtxdb read-only worker opened (snapshot, no publish signal): state={state_signal_active} event_dag={event_dag_signal_active}",
-            );
-        }
+        log::info!(
+            "mtxdb read-only worker opened: publish_signal_active state={state_signal_active} event_dag={event_dag_signal_active}",
+        );
         let read_only_graph = ReadOnlyGraph::new(
             layout,
             [state.clone(), event_dag.clone(), server_info.clone()],

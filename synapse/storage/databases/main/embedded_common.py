@@ -1100,16 +1100,6 @@ class SyncMode(Enum):
 _sync_mode: SyncMode = SyncMode.ALWAYS
 
 
-def wal_enabled() -> bool:
-    """Whether workers read what the main process commits to the write-ahead log.
-
-    On unless ``SYNAPSE_MTXDB_WAL`` is ``0``, ``false``, ``no`` or ``off``. This is the
-    same rule as ``wal_enabled_from`` in ``mtxdb_syn.rs``.
-    """
-    value = os.environ.get("SYNAPSE_MTXDB_WAL", "").strip().lower()
-    return value not in ("0", "false", "no", "off")
-
-
 def configure_sync(*, no_sync: bool, mode: SyncMode | None = None) -> None:
     """Set the module-level sync mode.  Call once during init.
 
@@ -1160,8 +1150,7 @@ def open_engine(
     if is_writer:
         # Interval mode publishes committed writes and leaves the actual fsync to
         # mtxdb's shared group committer. Starting it once through the three-pool
-        # binding is idempotent for a shared WAL and also supports the legacy
-        # per-pool layout.
+        # binding is idempotent for the database's shared WAL.
         start_background_commit(flush_delay_secs)
 
     # A daemon changes its working directory, so keep the absolute path.
@@ -1194,13 +1183,8 @@ def engine_closed_for_fork() -> Iterator[None]:
 
 
 def publishes_at_commit() -> bool:
-    """Whether persists publish at the commit boundary instead of fsyncing.
-
-    Publishing only exists with the WAL: without it there is no journal to
-    publish and a read-only worker only sees the durable snapshot, so the
-    per-persist barriers stay the only way to make a write visible.
-    """
-    return _sync_mode is not SyncMode.ALWAYS and wal_enabled()
+    """Whether persists publish at the commit boundary instead of fsyncing."""
+    return _sync_mode is not SyncMode.ALWAYS
 
 
 def _set_engine_configured() -> None:
@@ -1354,8 +1338,7 @@ def begin_embedded_transaction() -> "MtxdbTransaction | None":
     """Begin an mtxdb transaction for one persist attempt, or `None`.
 
     Only where writes defer durability to the coalescer (`publishes_at_commit`):
-    `always` keeps its per-persist barrier on directly written records. `None`
-    also means the engine has no shared WAL to publish a group through, so
+    `always` keeps its per-persist barrier on directly written records, so
     callers write directly.
 
     The transaction is not tied to the SQL transaction: the caller commits it

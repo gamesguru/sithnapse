@@ -153,7 +153,27 @@ def _pack_order_key(pack: Path) -> tuple[int, bytes]:
 
 
 def deleted_collections(root: Path, directory: str) -> set[str]:
-    """Collection ids tombstoned in a pool's `deleted.collections` file."""
+    """Collection ids marked deleted in a pool's lifecycle table.
+
+    Falls back to the legacy `deleted.collections` file for a pre-lifecycle
+    store.
+    """
+    lifecycle = root / directory / "collection.lifecycle"
+    if lifecycle.exists():
+        data = lifecycle.read_bytes()
+        if len(data) < 16 or data[:8] != b"MTXLIFE1":
+            sys.exit(f"{lifecycle}: malformed collection lifecycle header")
+        count = struct.unpack("<I", data[8:12])[0]
+        if len(data) != 12 + count * 21 + 4:
+            sys.exit(f"{lifecycle}: malformed collection lifecycle length")
+        if zlib.crc32(data[:-4]) & 0xFFFFFFFF != struct.unpack("<I", data[-4:])[0]:
+            sys.exit(f"{lifecycle}: bad collection lifecycle checksum")
+        results = set()
+        for index in range(count):
+            offset = 12 + index * 21
+            if data[offset + 20] == 1:
+                results.add("0x" + data[offset : offset + 16].hex())
+        return results
     path = root / directory / "deleted.collections"
     if not path.exists():
         return set()

@@ -203,21 +203,6 @@ if EMBEDDED_DB_NO_SYNC:
     # thrown away, so opt in explicitly, exactly as a test-only run must.
     os.environ.setdefault("SYNAPSE_TEST_MTXDB_ALLOW_UNSAFE_OFF", "1")
 
-# The write-ahead log is on by default. SYNAPSE_TEST_MTXDB_WAL=0 turns it off for a
-# test run, whatever SYNAPSE_MTXDB_WAL is in the shell.
-_wal_env = os.environ.get("SYNAPSE_TEST_MTXDB_WAL")
-_wal_off = _wal_env is not None and _wal_env.strip().lower() in (
-    "",
-    "0",
-    "false",
-    "no",
-    "off",
-)
-if _wal_off:
-    os.environ["SYNAPSE_MTXDB_WAL"] = "0"
-elif EMBEDDED_DB_ENGINE:
-    os.environ["SYNAPSE_MTXDB_WAL"] = "1"
-
 if EMBEDDED_DB_ENGINE:
     print(
         f"Embedded DB engine: {EMBEDDED_DB_ENGINE} at {EMBEDDED_DB_PATH}"

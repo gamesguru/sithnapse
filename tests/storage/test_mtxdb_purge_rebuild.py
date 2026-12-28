@@ -79,7 +79,7 @@ class MtxdbPurgeRebuildTestCase(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-1000:])
         return result.stdout
 
-    def _rebuild_after_purge(self, drop_generation_fences: bool) -> dict[str, Any]:
+    def _rebuild_after_purge(self) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="test-mtxdb-purge-rebuild-") as store:
             self._engine(_WRITE, store)
 
@@ -94,12 +94,6 @@ class MtxdbPurgeRebuildTestCase(unittest.TestCase):
             for path in derived:
                 path.unlink()
 
-            if drop_generation_fences:
-                fences = list(Path(store).rglob("collection.generations"))
-                self.assertTrue(fences, "the purge recorded no deletion")
-                for path in fences:
-                    path.unlink()
-
             out: dict[str, Any] = json.loads(
                 self._engine(_READ, store).strip().splitlines()[-1]
             )
@@ -107,7 +101,7 @@ class MtxdbPurgeRebuildTestCase(unittest.TestCase):
 
     def test_purged_records_stay_gone_after_rebuild(self) -> None:
         self.assertEqual(
-            self._rebuild_after_purge(drop_generation_fences=False),
+            self._rebuild_after_purge(),
             {
                 "old_body": None,
                 "new_body": "new body",
@@ -116,7 +110,28 @@ class MtxdbPurgeRebuildTestCase(unittest.TestCase):
             },
         )
 
-    def test_rebuild_would_resurrect_without_generation_fences(self) -> None:
-        """Control: proves the rebuild above really does see the old records."""
-        out = self._rebuild_after_purge(drop_generation_fences=True)
-        self.assertEqual((out["old_body"], out["old_edges"]), ("old body", True))
+    def test_rebuild_refuses_a_missing_collection_lifecycle(self) -> None:
+        """The lifecycle file is required; losing it must not resurrect old data."""
+        with tempfile.TemporaryDirectory(prefix="test-mtxdb-purge-rebuild-") as store:
+            self._engine(_WRITE, store)
+            derived = [
+                path
+                for pattern in ("index.checkpoint", "index.delta*", "shard_coll*")
+                for path in Path(store).rglob(pattern)
+            ]
+            for path in derived:
+                path.unlink()
+            lifecycles = list(Path(store).rglob("collection.lifecycle"))
+            self.assertTrue(lifecycles, "the purge recorded no lifecycle file")
+            for path in lifecycles:
+                path.unlink()
+            result = subprocess.run(
+                [sys.executable, "-c", _READ, store],
+                capture_output=True,
+                text=True,
+                env=dict(os.environ),
+                timeout=120,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("collection.lifecycle", result.stderr)
+            self.assertIn("missing", result.stderr)

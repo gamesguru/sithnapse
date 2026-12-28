@@ -290,17 +290,6 @@ class DatabaseConfig(Config):
         # startup also lets `config read`/generation work on a config before
         # its embedded store path exists.
 
-        # Whether the write-ahead log may be turned off (SYNAPSE_MTXDB_WAL=0) is a *worker-deployment* question, not a
-        # database-section one: WAL only buys a read-only worker's
-        # get_many_with_refresh gate a visibility path (get_read_committed's
-        # overlay) that closes independently of a deferred checkpoint
-        # rewrite -- it is not a durability improvement (the coalescer's sync
-        # cadence is unchanged either way) and it does nothing for a single
-        # process, which never goes through that cross-process gate at all.
-        # So that check lives in synapse/config/workers.py, gated on the same
-        # "is this a multi-process deployment" predicate as the other
-        # embedded_db_engine worker guards there, not here.
-
         if multi_database_config and database_config:
             raise ConfigError("Can't specify both 'database' and 'databases' in config")
 

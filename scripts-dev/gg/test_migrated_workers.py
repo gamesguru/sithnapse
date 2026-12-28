@@ -40,6 +40,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 from statistics import mean
 from typing import Any
@@ -527,32 +528,56 @@ def login_as(base: str, admin_token: str, user_id: str) -> str:
     )["access_token"]
 
 
+def parse_collection_lifecycle(path: Path) -> dict[str, Any]:
+    raw = path.read_bytes()
+    if len(raw) < 16 or raw[:8] != b"MTXLIFE1":
+        return {"entries": {}, "deleted": [], "error": "bad lifecycle header"}
+    if zlib.crc32(raw[:-4]) & 0xFFFFFFFF != int.from_bytes(raw[-4:], "little"):
+        return {"entries": {}, "deleted": [], "error": "bad lifecycle checksum"}
+    count = int.from_bytes(raw[8:12], "little")
+    if len(raw) != 12 + count * 21 + 4:
+        return {"entries": {}, "deleted": [], "error": "bad lifecycle length"}
+    entries: dict[str, Any] = {}
+    for i in range(count):
+        offset = 12 + i * 21
+        collection = raw[offset : offset + 16].hex()
+        floor = int.from_bytes(raw[offset + 16 : offset + 20], "little")
+        state_byte = raw[offset + 20]
+        entries[collection] = {
+            "floor": floor,
+            "state": "deleted" if state_byte == 1 else "live",
+        }
+    return {
+        "entries": entries,
+        "deleted": sorted(
+            collection
+            for collection, entry in entries.items()
+            if entry["state"] == "deleted"
+        ),
+    }
+
+
 def ledger_state(store: Path) -> dict[str, Any]:
     state: dict[str, Any] = {}
     for pool in ("mtpl-event", "mtpl-state", "mtpl-srvinfo"):
-        path = store / pool / "deleted.collections"
+        path = store / pool / "collection.lifecycle"
         if path.exists():
-            raw = path.read_bytes()
+            parsed = parse_collection_lifecycle(path)
             state[pool] = {
                 "exists": True,
-                "bytes": len(raw),
-                "ids": [
-                    raw[i : i + 16].hex()
-                    for i in range(0, len(raw), 16)
-                    if len(raw[i : i + 16]) == 16
-                ],
+                "bytes": path.stat().st_size,
+                "entries": parsed["entries"],
+                "deleted": parsed["deleted"],
             }
+            if "error" in parsed:
+                state[pool]["error"] = parsed["error"]
         else:
-            state[pool] = {"exists": False, "bytes": None, "ids": []}
-        generations = store / pool / "collection.generations"
-        state[f"{pool}.generations"] = (
-            {
-                "exists": True,
-                "bytes": generations.stat().st_size,
+            state[pool] = {
+                "exists": False,
+                "bytes": None,
+                "entries": {},
+                "deleted": [],
             }
-            if generations.exists()
-            else {"exists": False, "bytes": 0}
-        )
     wal = store / "wal.bin"
     state["wal_bytes"] = wal.stat().st_size if wal.exists() else None
     return state
@@ -1251,10 +1276,10 @@ class Harness:
         self.observations["ledger"] = {"before": ledger_before}
         print(f"ledger before: {json.dumps(ledger_before)}", flush=True)
         if any(
-            ledger_before[pool]["bytes"] not in (0, None)
+            ledger_before[pool]["deleted"]
             for pool in ("mtpl-event", "mtpl-state", "mtpl-srvinfo")
         ):
-            self.problem("converted store unexpectedly has non-empty deletion ledgers")
+            self.problem("converted store unexpectedly has deleted collections")
 
         # Create a local room and write old messages before B joins, so B can
         # never hand those messages back later.
@@ -1418,10 +1443,11 @@ class Harness:
             flush=True,
         )
         if not any(
-            ledger_after_purge[pool]["bytes"] > ledger_before[pool]["bytes"]
+            set(ledger_after_purge[pool]["deleted"])
+            - set(ledger_before[pool]["deleted"])
             for pool in ("mtpl-event", "mtpl-state")
         ):
-            self.problem("purge did not grow either deletion ledger")
+            self.problem("purge did not mark a collection deleted in either pool")
         self.observations["purge"] = {
             "sql_events_after": remaining,
             "embedded_purge_cleanup_after": queued,
@@ -1587,11 +1613,13 @@ class Harness:
         self.observations["ledger"]["after_rejoin"] = ledger_after_rejoin
         self.observations["rejoin"] = {"join_result": joined}
         print(f"ledger after rejoin: {json.dumps(ledger_after_rejoin)}", flush=True)
-        state_generation = ledger_after_rejoin["mtpl-state.generations"]
-        if state_generation["bytes"] <= 0:
-            self.problem("rejoin did not create collection.generations in State pool")
-        old_state_ids = set(ledger_after_purge["mtpl-state"]["ids"])
-        new_state_ids = set(ledger_after_rejoin["mtpl-state"]["ids"])
+        state_lifecycle = ledger_after_rejoin["mtpl-state"]
+        if not any(
+            entry["state"] == "live" for entry in state_lifecycle["entries"].values()
+        ):
+            self.problem("rejoin did not record a live lifecycle entry in State pool")
+        old_state_ids = set(ledger_after_purge["mtpl-state"]["deleted"])
+        new_state_ids = set(ledger_after_rejoin["mtpl-state"]["deleted"])
         self.observations["rejoin"]["state_tombstones_cleared"] = sorted(
             old_state_ids - new_state_ids
         )

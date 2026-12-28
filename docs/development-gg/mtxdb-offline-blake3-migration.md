@@ -241,7 +241,7 @@ units, so do not reboot in between. For a rehearsal, start the units written
 down in step 2 again after step 5.
 
 Record the exact sithnapse commit and verify that `Cargo.lock` pins mtxdb to
-`58ad3ebef5541d286192bd112bf6b3b7eb83508b`. On the chosen release checkout:
+`a75d6e36f9f7239634a40981334bfbdabb1befc0`. On the chosen release checkout:
 
 ```sh
 git rev-parse HEAD
@@ -251,7 +251,7 @@ lock = tomllib.loads(pathlib.Path('Cargo.lock').read_text())
 pkgs = [p for p in lock['package'] if p['name'] == 'mtxdb']
 assert len(pkgs) == 1, f'expected one mtxdb package, found {len(pkgs)}'
 source = pkgs[0].get('source', '')
-expected = '58ad3ebef5541d286192bd112bf6b3b7eb83508b'
+expected = 'a75d6e36f9f7239634a40981334bfbdabb1befc0'
 assert source.endswith('#' + expected), f'unexpected mtxdb source: {source}'
 print(source)
 PY
@@ -266,15 +266,21 @@ the Python extension was built from this locked pair; an old installed extension
 is not evidence for the release. No branch-tip update or `cargo update` belongs
 in the rehearsal.
 
-On the copied source, inspect the three pool directories for both
-`deleted.collections` and `collection.generations`. A missing file is not proof
-that no deletion or recreation ever happened. Reconcile room-derived collections
-against the matched SQL snapshot as a read-only diagnostic only: non-room
-internal collections must never be classified as deleted by that comparison.
-Investigate discrepancies and authorize any empty ledger on the working copy
-explicitly; never initialize one on the backup or live store as a shortcut.
+On the copied source, inspect the three pool directories for their lifecycle
+authority: a `collection.lifecycle` file on a store written by this revision, or
+the legacy `deleted.collections` and `collection.generations` files on the
+deployed store. A missing file is not proof that no deletion or recreation ever
+happened; a legacy store may predate them entirely. Reconcile room-derived
+collections against the matched SQL snapshot as a read-only diagnostic only:
+non-room internal collections must never be classified as deleted by that
+comparison. Investigate discrepancies and authorize any empty legacy ledger on
+the working copy explicitly, or pass `--allow-missing-source-ledger` to
+`migrate-synapse` only after that review; never initialize a file on the backup
+or live store as a shortcut, and never replace a missing `collection.lifecycle`
+with an empty table unless a matched backup is unavailable and the review is
+recorded.
 
-Build the `mtxdb` CLI from revision `58ad3ebe` in an isolated checkout, and use
+Build the `mtxdb` CLI from revision `a75d6e36` in an isolated checkout, and use
 its absolute path below. `SOURCE_COPY`, `DEST_FRESH`, and `SQL_PLAIN_DUMP` must
 refer to the matched rehearsal data, never production. `DEST_FRESH` must not be
 a populated destination. Save the output and exit status of each command:
@@ -284,9 +290,24 @@ a populated destination. Save the output and exit status of each command:
 "$MTXDB" migrate-synapse --from "$SOURCE_COPY" --to "$DEST_FRESH" --server-name "$SERVER_NAME"
 ```
 
+If the source is the legacy two-sidecar layout and operator review authorized
+missing `deleted.collections` or `collection.generations` files, add
+`--allow-missing-source-ledger` to both commands. The converted destination
+writes an empty `collection.lifecycle` into every pool.
+
 Check the reported counts and digests and investigate all discrepancies. The
 converter rebuilds CSR adjacency and verifies its destination; it is not a
 substitute for the separate server, federation or rollback tests below.
+
+Verify the converted destination read-only with the new whole-store check:
+
+```sh
+"$MTXDB" verify --dir "$DEST_FRESH"
+```
+
+It checks the destination's lifecycle tables, pack frames, indexes, run stores
+and shared WAL without modifying it. A healthy converted store ends with
+`verify: ok`.
 
 The converted destination has no legacy AUTH collection; check its CSR auth
 edges with:
