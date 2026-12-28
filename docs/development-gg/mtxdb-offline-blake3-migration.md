@@ -241,7 +241,7 @@ units, so do not reboot in between. For a rehearsal, start the units written
 down in step 2 again after step 5.
 
 Record the exact sithnapse commit and verify that `Cargo.lock` pins mtxdb to
-`0b83318025ec5c55c8d62ff48a43436b4c19a2b0`. On the chosen release checkout:
+`8f352ea23a0c7f3fdc4caf4b581ce126b5da7c5f`. On the chosen release checkout:
 
 ```sh
 git rev-parse HEAD
@@ -251,7 +251,7 @@ lock = tomllib.loads(pathlib.Path('Cargo.lock').read_text())
 pkgs = [p for p in lock['package'] if p['name'] == 'mtxdb']
 assert len(pkgs) == 1, f'expected one mtxdb package, found {len(pkgs)}'
 source = pkgs[0].get('source', '')
-expected = '0b83318025ec5c55c8d62ff48a43436b4c19a2b0'
+expected = '8f352ea23a0c7f3fdc4caf4b581ce126b5da7c5f'
 assert source.endswith('#' + expected), f'unexpected mtxdb source: {source}'
 print(source)
 PY
@@ -279,7 +279,7 @@ ledgers. Never create a ledger file, on the working copy, the backup or the live
 store: the source must stay exactly as it was copied. Never replace a missing
 `collection.lifecycle` with an empty table; restore it from a matched backup.
 
-Build the `mtxdb` CLI from revision `0b833180` in an isolated checkout, and use
+Build the `mtxdb` CLI from revision `8f352ea2` in an isolated checkout, and use
 its absolute path below. `SOURCE_COPY`, `DEST_FRESH`, and `SQL_PLAIN_DUMP` must
 refer to the matched rehearsal data, never production. `DEST_FRESH` must not be
 a populated destination. Save the output and exit status of each command:
