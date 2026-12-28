@@ -69,4 +69,3 @@ class MigrationRehearsalToolTests(unittest.TestCase):
             env = popen.call_args.kwargs["env"]
             self.assertNotIn("SYNAPSE_EMBEDDED_DB_PATH", env)
             self.assertNotIn("SYNAPSE_MTXDB_PATH", env)
-            self.assertEqual(env["SYNAPSE_MTXDB_WAL"], "1")

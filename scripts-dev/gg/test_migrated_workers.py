@@ -618,7 +618,6 @@ def summarize_ms(values: list[float]) -> dict[str, Any]:
 
 def status_helper_main(argv: list[str]) -> None:
     store, ids_path, iterations = argv[0], Path(argv[1]), int(argv[2])
-    os.environ["SYNAPSE_MTXDB_WAL"] = "1"
     ids = json.loads(ids_path.read_text())
     from synapse.storage.databases.main.embedded_event_status import (
         get_event_statuses,
@@ -648,7 +647,6 @@ def status_helper_main(argv: list[str]) -> None:
 
 
 def sync_helper_main(argv: list[str]) -> None:
-    os.environ["SYNAPSE_MTXDB_WAL"] = "1"
     store = argv[0]
     from synapse.synapse_rust import mtxdb_engine
 
@@ -665,7 +663,6 @@ def readonly_probe_main(argv: list[str]) -> None:
     It opens before the purge and keeps the same handle across the writer's
     sync/recheckpoint/WAL reclaim, then answers production read probes.
     """
-    os.environ["SYNAPSE_MTXDB_WAL"] = "1"
     store = argv[0]
     from synapse.storage.databases.main.embedded_event_edges import (
         get_event_edges_backward_batch,
@@ -937,7 +934,7 @@ class Harness:
                 },
             ],
         }
-        self.env = {**os.environ, "SYNAPSE_MTXDB_WAL": "1"}
+        self.env = dict(os.environ)
         self.base_a = f"http://127.0.0.1:{MASTER_PORT}"
         self.base_w = f"http://127.0.0.1:{WORKER_PORT}"
         self.base_b = f"http://127.0.0.1:{PEER_CLIENT_PORT}"

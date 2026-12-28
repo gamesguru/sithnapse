@@ -574,19 +574,6 @@ main() {
       ;;
   esac
 
-  # The write-ahead log is on by default. SYNAPSE_TEST_MTXDB_WAL=0 turns it off, which
-  # containers with workers refuse.
-  case "${SYNAPSE_TEST_MTXDB_WAL:-}" in
-    0 | false | False | no | No | off | Off)
-      export PASS_SYNAPSE_MTXDB_WAL=0
-      _mtxdb_wal_label=" (no-wal)"
-      ;;
-    *)
-      export PASS_SYNAPSE_MTXDB_WAL=1
-      _mtxdb_wal_label=" (wal)"
-      ;;
-  esac
-
   # THROWAWAY DIAGNOSTIC: force a synchronous EVENT_DAG fsync after every
   # event_json write (see embedded_event_json._FORCE_SYNC_EVENT_JSON). This is
   # the "forced sync" arm of the publication-timing experiment matrix; it
@@ -635,7 +622,7 @@ main() {
       mtxdb_location+=" (host: ${COMPLEMENT_MTXDB_HOST_DIR%/}/<container-hostname>)"
     fi
   fi
-  echo "Database: ${PASS_SYNAPSE_COMPLEMENT_DATABASE} (workers: ${PASS_SYNAPSE_COMPLEMENT_USE_WORKERS:-false}) | Embedded DB engine: ${PASS_SYNAPSE_EMBEDDED_DB_ENGINE:-<none>}${mtxdb_location}${PASS_SYNAPSE_MTXDB_NO_SYNC:+ (no_sync)}${PASS_SYNAPSE_MTXDB_SYNC:+ (sync=$PASS_SYNAPSE_MTXDB_SYNC)}${_mtxdb_wal_label}${PASS_SYNAPSE_MTXDB_STATS:+ (stats)}${PASS_SYNAPSE_MTXDB_READ_PLAN:+ (read-plan=$PASS_SYNAPSE_MTXDB_READ_PLAN)}${PASS_SYNAPSE_MTXDB_FORCE_SYNC_EVENT_JSON:+ (force-sync-event-json)}" >&2
+  echo "Database: ${PASS_SYNAPSE_COMPLEMENT_DATABASE} (workers: ${PASS_SYNAPSE_COMPLEMENT_USE_WORKERS:-false}) | Embedded DB engine: ${PASS_SYNAPSE_EMBEDDED_DB_ENGINE:-<none>}${mtxdb_location}${PASS_SYNAPSE_MTXDB_NO_SYNC:+ (no_sync)}${PASS_SYNAPSE_MTXDB_SYNC:+ (sync=$PASS_SYNAPSE_MTXDB_SYNC)}${PASS_SYNAPSE_MTXDB_STATS:+ (stats)}${PASS_SYNAPSE_MTXDB_READ_PLAN:+ (read-plan=$PASS_SYNAPSE_MTXDB_READ_PLAN)}${PASS_SYNAPSE_MTXDB_FORCE_SYNC_EVENT_JSON:+ (force-sync-event-json)}" >&2
 
   # Complement's Destroy() force-removes every homeserver container
   # unconditionally, pass or fail -- there is no "keep failed containers"

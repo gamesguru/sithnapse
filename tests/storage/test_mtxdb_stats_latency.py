@@ -11,7 +11,6 @@ subprocess rather than in the trial process.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -37,7 +36,6 @@ class MtxdbLatencyStatsTestCase(unittest.TestCase):
                 [sys.executable, "-c", _SCRIPT, store],
                 capture_output=True,
                 text=True,
-                env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
                 timeout=120,
             )
         self.assertEqual(result.returncode, 0, result.stderr[-500:])

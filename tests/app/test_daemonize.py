@@ -102,7 +102,7 @@ class DaemonizeTestCase(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="test-daemonize-")
         self.addCleanup(directory.cleanup)
         result_file = os.path.join(directory.name, "result.json")
-        environment = dict(os.environ, SYNAPSE_MTXDB_WAL="1")
+        environment = dict(os.environ)
         environment["PYTHONPATH"] = os.pathsep.join(sys.path)
         subprocess.run(
             # The path is relative, because a daemon changes its directory.

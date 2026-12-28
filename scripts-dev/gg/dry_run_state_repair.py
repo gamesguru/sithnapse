@@ -11,7 +11,6 @@ works, and what the columns mean, is described in `synapse/_scripts/event_states
 
 import argparse
 import logging
-import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -70,8 +69,6 @@ def load(store: Path, dump: Path) -> tuple[list[Room], dict[str, set[str]]]:
         print(
             f"left out: {len(tables['events']) - len(events)} events in partial-state rooms"
         )
-    # A store with a write-ahead log does not open without this.
-    os.environ["SYNAPSE_MTXDB_WAL"] = "1"
     mtxdb_engine.open_client_read_only(str(store))
     rooms, unsupported = load_rooms(
         [

@@ -180,7 +180,7 @@ class Server:
 
     def start(self) -> None:
         command = [sys.executable, "-m", "synapse.app.homeserver"]
-        env = {**os.environ, "SYNAPSE_MTXDB_WAL": "1"}
+        env = dict(os.environ)
         env.pop("SYNAPSE_EMBEDDED_DB_PATH", None)
         env.pop("SYNAPSE_MTXDB_PATH", None)
         with (self.work / "server.out").open("a") as out:

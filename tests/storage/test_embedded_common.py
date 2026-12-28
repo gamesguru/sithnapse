@@ -2,7 +2,6 @@
 # This file is licensed under the Affero General Public License (AGPL) version 3.
 #
 
-import os
 import threading
 import time
 from typing import cast
@@ -81,7 +80,6 @@ class SyncDisabledPublicationTestCase(TestCase):
         """
         engine = mock.Mock()
         with (
-            mock.patch.dict(os.environ, {"SYNAPSE_MTXDB_WAL": "1"}),
             mock.patch.object(embedded_common, "_engine_configured", True),
             mock.patch.object(embedded_common, "_sync_disabled", True),
             mock.patch(
@@ -99,7 +97,6 @@ class SyncDisabledPublicationTestCase(TestCase):
         """`sync_now` (the barrier most call sites use) must not become a no-op."""
         engine = mock.Mock()
         with (
-            mock.patch.dict(os.environ, {"SYNAPSE_MTXDB_WAL": "1"}),
             mock.patch.object(embedded_common, "_engine_configured", True),
             mock.patch.object(embedded_common, "_sync_disabled", True),
             mock.patch.object(embedded_common, "_coalescer", None),

@@ -40,7 +40,6 @@ _EVENT_DAG_KEY = "event_json:vis"
 
 class _Process:
     def __init__(self, role: str, store_dir: str, namespace: str = "vis") -> None:
-        env = dict(os.environ, SYNAPSE_MTXDB_WAL="1")
         self._proc = subprocess.Popen(
             [sys.executable, _WORKER, role, store_dir, namespace],
             stdin=subprocess.PIPE,
@@ -59,7 +58,6 @@ class _Process:
             # the protocol.
             stderr=subprocess.PIPE,
             text=True,
-            env=env,
         )
         self._role = role
 

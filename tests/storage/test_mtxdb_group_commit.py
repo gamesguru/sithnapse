@@ -10,7 +10,6 @@ The engine is opened in a subprocess: mtxdb's binding owns process-global pools.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -53,7 +52,6 @@ class MtxdbGroupCommitTestCase(unittest.TestCase):
                 [sys.executable, "-c", _SCRIPT, store],
                 capture_output=True,
                 text=True,
-                env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
                 timeout=120,
             )
         self.assertEqual(result.returncode, 0, result.stderr[-600:])

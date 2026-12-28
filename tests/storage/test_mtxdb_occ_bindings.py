@@ -14,7 +14,6 @@
 
 """End-to-end tests for mtxdb's collection OCC Python bindings."""
 
-import os
 import subprocess
 import sys
 import tempfile
@@ -161,7 +160,6 @@ class MtxdbOccBindingsTestCase(unittest.TestCase):
             [sys.executable, "-c", script, store],
             capture_output=True,
             text=True,
-            env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
             timeout=120,
         )
 

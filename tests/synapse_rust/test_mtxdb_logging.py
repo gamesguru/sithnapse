@@ -11,7 +11,6 @@ mtxdb's messages are queued and written by a separate thread (see
 check what happens to waiting messages when a process forks or exits.
 """
 
-import os
 import subprocess
 import sys
 import tempfile
@@ -47,7 +46,6 @@ class MtxdbLoggingTestCase(unittest.TestCase):
     def _run_script(self, script: str, *args: str, exit_code: int = 0) -> list[str]:
         result = subprocess.run(
             [sys.executable, "-c", _SETUP + script, *args],
-            env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

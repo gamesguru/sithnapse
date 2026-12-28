@@ -73,7 +73,6 @@ class MtxdbPurgeRebuildTestCase(unittest.TestCase):
             [sys.executable, "-c", script, store],
             capture_output=True,
             text=True,
-            env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
             timeout=120,
         )
         self.assertEqual(result.returncode, 0, result.stderr[-1000:])

@@ -52,9 +52,6 @@ from tests import unittest
 from tests.test_utils.event_injection import create_event
 
 
-@unittest.skip_unless(
-    os.environ.get("SYNAPSE_MTXDB_WAL") != "0", "requires the write-ahead log"
-)
 class EventStateRepairTestCase(unittest.HomeserverTestCase):
     servlets = [
         admin.register_servlets,

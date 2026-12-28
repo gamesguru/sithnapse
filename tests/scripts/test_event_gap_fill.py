@@ -92,9 +92,6 @@ class FakeServers:
         return parser.finish()
 
 
-@unittest.skip_unless(
-    os.environ.get("SYNAPSE_MTXDB_WAL") != "0", "requires the write-ahead log"
-)
 class EventGapFillTestCase(unittest.HomeserverTestCase):
     servlets = [
         admin.register_servlets,
