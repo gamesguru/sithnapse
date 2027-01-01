@@ -35,6 +35,7 @@ from synapse.http.server import (
 )
 from synapse.http.site import SynapseRequest, SynapseSite
 from synapse.logging.context import make_deferred_yieldable
+from synapse.synapse_rust import mtxdb_engine
 from synapse.types import JsonDict
 from synapse.util.cancellation import cancellable
 from synapse.util.clock import Clock
@@ -56,20 +57,24 @@ class RepeatedHomeserverSetupTests(unittest.TestCase):
 
     Each homeserver gets its own mtxdb root, but the engine client is
     process-global, so a homeserver left open by one test must not make the
-    next one's open fail.
+    next one's open fail, and two homeservers in one test must not end up
+    sharing a store by accident.
     """
 
-    def test_two_homeservers_in_one_test(self) -> None:
-        # Distinct names: homeservers sharing a name share metric labels, and the
-        # second shutdown would then fail removing a label that is already gone.
+    def test_second_store_in_one_test_is_refused(self) -> None:
         first = setup_test_homeserver(
             cleanup_func=self.addCleanup, server_name="first.test"
         )
-        second = setup_test_homeserver(
-            cleanup_func=self.addCleanup, server_name="second.test"
-        )
-        self.assertIsNot(first, second)
-        self.assertIsNotNone(second.get_datastores().state)
+        with self.assertRaisesRegex(RuntimeError, "already has a homeserver"):
+            setup_test_homeserver(
+                cleanup_func=self.addCleanup, server_name="second.test"
+            )
+
+        # The first homeserver's store is still the open one: opening it again is
+        # a no-op, where opening any other path would raise.
+        root = first.config.database.embedded_db_path
+        assert root is not None
+        mtxdb_engine.open_client(root)
 
 
 class JsonResourceTests(unittest.TestCase):
