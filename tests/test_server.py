@@ -19,8 +19,10 @@
 #
 
 import re
+import tempfile
 from http import HTTPStatus
 from typing import Awaitable, Callable, NoReturn
+from unittest import mock
 
 from twisted.internet.defer import Deferred
 from twisted.web.resource import Resource
@@ -41,7 +43,7 @@ from synapse.util.cancellation import cancellable
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
-from tests import unittest
+from tests import server as server_test_utils, unittest
 from tests.http.server._base import disconnect_and_assert
 from tests.server import (
     FakeChannel,
@@ -70,11 +72,42 @@ class RepeatedHomeserverSetupTests(unittest.TestCase):
                 cleanup_func=self.addCleanup, server_name="second.test"
             )
 
-        # The first homeserver's store is still the open one: opening it again is
-        # a no-op, where opening any other path would raise.
+        # A different root must fail before trying the original root: opening
+        # the original alone could silently reopen a client closed by setup.
+        with tempfile.TemporaryDirectory() as other_root:
+            with self.assertRaisesRegex(RuntimeError, "already open"):
+                mtxdb_engine.open_client(other_root)
         root = first.config.database.embedded_db_path
         assert root is not None
         mtxdb_engine.open_client(root)
+
+    def test_second_homeserver_with_same_store_is_refused(self) -> None:
+        first = setup_test_homeserver(
+            cleanup_func=self.addCleanup, server_name="first.test"
+        )
+        with self.assertRaisesRegex(RuntimeError, "already has a homeserver"):
+            setup_test_homeserver(cleanup_func=self.addCleanup, config=first.config)
+
+    def test_failed_close_keeps_the_live_root_guard(self) -> None:
+        cleanups: list[Callable[[], Deferred[None] | None]] = []
+
+        def register_cleanup(cleanup: Callable[[], Deferred[None] | None]) -> None:
+            cleanups.append(cleanup)
+            self.addCleanup(cleanup)
+
+        first = setup_test_homeserver(cleanup_func=register_cleanup)
+        close = next(c for c in cleanups if c.__name__ == "_close_embedded_client")
+        with mock.patch.object(
+            mtxdb_engine, "close_client", side_effect=RuntimeError("close failed")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "close failed"):
+                close()
+        self.assertEqual(
+            server_test_utils._live_embedded_root,
+            first.config.database.embedded_db_path,
+        )
+        with self.assertRaisesRegex(RuntimeError, "already has a homeserver"):
+            setup_test_homeserver(cleanup_func=self.addCleanup)
 
 
 class JsonResourceTests(unittest.TestCase):

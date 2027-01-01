@@ -2108,6 +2108,11 @@ properties:
       adjacency.
 
 
+      Event bodies, event-to-state-group mappings and room state are also read
+      only from mtxdb. The server refuses to start while any of them are still
+      held in the old SQL tables.
+
+
       Worker deployments have extra requirements: the sole events writer must be
       the main process, which is called `master` in `stream_writers` (and `main`
       only in `instance_map`), only one events writer is allowed, and

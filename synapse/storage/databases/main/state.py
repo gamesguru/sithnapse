@@ -858,11 +858,6 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
         self, txn: LoggingTransaction, event_id: str, state_group: int
     ) -> None:
         if getattr(self, "_embedded_event_json_enabled", False):
-            # Drop any not-yet-migrated SQL row first, for the same reason as in
-            # `_update_state_for_partial_state_event_txn`.
-            self.db_pool.simple_delete_txn(
-                txn, table="event_to_state_groups", keyvalues={"event_id": event_id}
-            )
             repoint_event_state_group(
                 self._embedded_db_engine,
                 event_id,
@@ -928,18 +923,6 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
             # double-count the old group's reference forever, since a
             # partial-state event's placeholder group is never otherwise
             # decremented).
-            #
-            # Drop any not-yet-migrated SQL row first. A migration batch holds
-            # a row lock on it (`FOR UPDATE` on Postgres) while it copies the
-            # row to mtxdb, so this waits for that batch to commit, or makes it
-            # skip the row: it can't overwrite the rewrite with the stale
-            # placeholder group. It must precede the mtxdb rewrite, which then
-            # sees the migrated mapping if the batch won.
-            self.db_pool.simple_delete_txn(
-                txn,
-                table="event_to_state_groups",
-                keyvalues={"event_id": event.event_id},
-            )
             repoint_event_state_group(
                 self._embedded_db_engine,
                 event.event_id,

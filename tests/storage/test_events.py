@@ -90,6 +90,9 @@ class EventsTestCase(HomeserverTestCase):
                 self.assertEqual(
                     self._store._fetch_event_json_for_ids_txn(txn, ["$x"]), {}
                 )
+                read_embedded.assert_called_once_with(
+                    self._store._embedded_db_engine, ["$x"]
+                )
                 txn.execute.assert_not_called()
 
             read_embedded.reset_mock()

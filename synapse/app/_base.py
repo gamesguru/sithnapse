@@ -702,11 +702,10 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
     if not hs.config.database.embedded_db_engine:
         quit_with_error(
             "embedded_db.engine must be set to 'mtxdb': event adjacency "
-            "lives only in mtxdb's CSR store, and new event bodies and "
-            "event-to-state-group mappings go to the embedded store. SQL "
-            "fallbacks for legacy event JSON and state-group rows remain, "
-            "but event adjacency has no SQL path. Set embedded_db.engine: "
-            "mtxdb and embedded_db.path to a persistent directory."
+            "lives only in mtxdb's CSR store, and event bodies, "
+            "event-to-state-group mappings and room state are read only from "
+            "mtxdb. Set embedded_db.engine: mtxdb and embedded_db.path to a "
+            "persistent directory."
         )
 
     from synapse.storage.databases.main.embedded_event_auth_chains import (
@@ -717,6 +716,10 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
         EventFormatMigrationRequiredError,
         check_backfill as check_event_status_backfill,
     )
+    from synapse.storage.databases.main.embedded_legacy_sql import (
+        LegacySqlDataError,
+        check_no_legacy_sql_data,
+    )
 
     try:
         await check_auth_chain_backend(hs)
@@ -726,6 +729,11 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
     try:
         await check_event_status_backfill(hs)
     except EventFormatMigrationRequiredError as e:
+        quit_with_error(str(e))
+
+    try:
+        await check_no_legacy_sql_data(hs)
+    except LegacySqlDataError as e:
         quit_with_error(str(e))
 
     # A purge deletes from SQL first and then from mtxdb. Finish any which were cut

@@ -711,25 +711,9 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 ")"
             )
 
-        # The mappings are in mtxdb, apart from SQL rows which have not been
-        # migrated yet (the migration deletes each row once copied). Delete those
-        # *before* consulting mtxdb: the delete takes the row locks the migration
-        # batch also takes, so the migration either finishes first (and the lookup
-        # below sees what it wrote) or can no longer select these rows. Otherwise it
-        # could re-insert a stale mapping for a purged event.
-        txn.execute(
-            "SELECT DISTINCT state_group FROM event_to_state_groups "
-            "WHERE event_id IN (%s)" % (unlink_sql,)
-        )
-        referenced_state_groups = {sg for (sg,) in txn}
-        logger.info("[purge] removing events from event_to_state_groups")
         # Events retained as outliers must also stop referencing their state
         # groups, even though their event rows are kept (see `unlink_sql`
         # for the exception).
-        txn.execute(
-            "DELETE FROM event_to_state_groups WHERE event_id IN (%s)" % (unlink_sql,)
-        )
-
         event_id_to_state_group: dict[str, int] = {}
         if self._embedded_db_engine:
             txn.execute(unlink_sql)
@@ -738,7 +722,18 @@ class PurgeEventsStore(StateGroupWorkerStore, CacheInvalidationWorkerStore):
                 [event_id for (event_id,) in txn],
                 purpose="purge_traversal",
             )
-            referenced_state_groups.update(event_id_to_state_group.values())
+            referenced_state_groups = set(event_id_to_state_group.values())
+        else:
+            txn.execute(
+                "SELECT DISTINCT state_group FROM event_to_state_groups "
+                "WHERE event_id IN (%s)" % (unlink_sql,)
+            )
+            referenced_state_groups = {sg for (sg,) in txn}
+            logger.info("[purge] removing events from event_to_state_groups")
+            txn.execute(
+                "DELETE FROM event_to_state_groups WHERE event_id IN (%s)"
+                % (unlink_sql,)
+            )
         logger.info(
             "[purge] found %i referenced state groups", len(referenced_state_groups)
         )

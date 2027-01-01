@@ -2093,9 +2093,10 @@ def setup_test_homeserver(
 
     Only one embedded mtxdb store can be open per process, and calls into it do
     not say which homeserver they are for. Setting up a second non-worker
-    homeserver with a different store while the first is still in use therefore
-    raises; give both the same `embedded_db` path if a test needs two. Worker
-    homeservers share the main homeserver's store and may be created freely.
+    homeserver while the first is still in use therefore raises, including
+    when both use the same path: their SQL databases can allocate overlapping
+    state-group IDs. Worker homeservers share the main homeserver's store and
+    may be created freely.
 
     Args:
         cleanup_func: The function used to register a cleanup routine for
@@ -2130,11 +2131,7 @@ def setup_test_homeserver(
 
     global _live_embedded_root
     embedded_root = config.database.embedded_db_path
-    if (
-        not config.worker.worker_app
-        and _live_embedded_root is not None
-        and embedded_root != _live_embedded_root
-    ):
+    if not config.worker.worker_app and _live_embedded_root is not None:
         raise RuntimeError(
             f"this test already has a homeserver using the embedded store at "
             f"{_live_embedded_root}; a second one cannot use {embedded_root}"
@@ -2443,10 +2440,9 @@ def setup_test_homeserver(
     from synapse.synapse_rust import mtxdb_engine
 
     def _close_embedded_client() -> None:
-        # Clear this first, so a failed close does not fail every later test.
         global _live_embedded_root
-        _live_embedded_root = None
         mtxdb_engine.close_client(durable=False)
+        _live_embedded_root = None
         # The homeserver is shut down and its client closed by now, so this
         # root is no longer in use. Releasing it here (rather than leaving it
         # for the process-wide atexit sweep) bounds a long-lived trial worker's
