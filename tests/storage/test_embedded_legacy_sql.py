@@ -55,11 +55,13 @@ class LegacySqlDataCheckTestCase(HomeserverTestCase):
             )
         )
 
-    def _assert_refused(self, expected: str) -> None:
+    def _assert_refused(self, expected: str) -> str:
         failure = self.get_failure(
             check_no_legacy_sql_data(self.hs), LegacySqlDataError
         )
-        self.assertIn(expected, str(failure.value))
+        message = str(failure.value)
+        self.assertIn(expected, message)
+        return message
 
     def test_server_with_rooms_may_start(self) -> None:
         self._create_room()
@@ -96,7 +98,11 @@ class LegacySqlDataCheckTestCase(HomeserverTestCase):
             with self.subTest(table):
                 pool = self.main.db_pool
                 self.get_success(pool.simple_insert(table, values))
-                self._assert_refused(table)
+                message = self._assert_refused(table)
+                # Only this table can hold copies left by an old purge.
+                self.assertEqual(
+                    "purged room history" in message, table == "state_groups_state"
+                )
                 # Workers refuse too.
                 with patch.object(self.state, "_embedded_db_is_writer", False):
                     self._assert_refused(table)

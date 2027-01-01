@@ -65,11 +65,19 @@ async def check_no_legacy_sql_data(hs: "HomeServer") -> None:
         "check_legacy_state_tables", non_empty_tables_txn, STATE_TABLES
     )
     if non_empty:
-        raise LegacySqlDataError(
+        message = (
             f"These SQL tables still have rows: {', '.join(non_empty)}. This version "
             "reads that data only from mtxdb. Refusing to start: move the data to "
             "mtxdb with an earlier version first."
         )
+        if "state_groups_state" in non_empty:
+            message += (
+                " Rows in state_groups_state may instead be copies left behind when "
+                "an earlier version purged room history. An earlier version will not "
+                "remove those. Delete them only after confirming that mtxdb has the "
+                "room state for every state group they belong to."
+            )
+        raise LegacySqlDataError(message)
 
     # A worker's view of mtxdb can be behind SQL, so only the process which
     # writes to mtxdb can tell whether a root is really missing.
