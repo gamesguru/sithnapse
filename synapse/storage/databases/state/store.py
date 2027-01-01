@@ -1182,7 +1182,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             still_missing = [
                 node_hash for node_hash in missing if node_hash not in found
             ]
-            if still_missing:
+            if still_missing and self._embedded_db_engine != "mtxdb":
                 _state_counter("state_node_child_sql_fallback", len(still_missing))
                 rows = self.db_pool.simple_select_many_txn(
                     txn,
