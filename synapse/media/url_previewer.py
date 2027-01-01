@@ -499,10 +499,13 @@ class UrlPreviewer:
                 headers={
                     b"Accept-Language": self.url_preview_accept_language,
                     # Use a custom user agent for the preview because some sites will only return
-                    # Open Graph metadata to crawler user agents. Omit the Synapse version
-                    # string to avoid leaking information.
+                    # Open Graph metadata to crawler user agents. Include the embedbot and
+                    # facebookexternalhit tokens, which sites like YouTube Music check before
+                    # serving full Open Graph metadata. Omit the Synapse version string to avoid
+                    # leaking information.
                     b"User-Agent": [
-                        "Synapse (bot; +https://github.com/matrix-org/synapse)"
+                        "Synapse (bot; embedbot; facebookexternalhit/1.1; "
+                        "+https://github.com/matrix-org/synapse)"
                     ],
                 },
                 is_allowed_content_type=_is_previewable,

@@ -312,3 +312,35 @@ class RetryLimiterTestCase(HomeserverTestCase):
             ),
             NotRetryingDestination,
         )
+
+    def test_deferred_success(self) -> None:
+        """While success is deferred, only failures change the backoff."""
+        store = self.hs.get_datastores().main
+        self.get_success(store.set_destination_retry_timings("test_dest", 1, 1, 1000))
+        self.reactor.advance(10)
+
+        def timings() -> tuple[int | None, int] | None:
+            self.pump()
+            result = self.get_success(store.get_destination_retry_timings("test_dest"))
+            if result is None:
+                return None
+            return result.failure_ts, result.retry_interval
+
+        limiter = self.get_success(
+            get_retry_limiter(
+                destination="test_dest",
+                our_server_name=self.hs.hostname,
+                hs=self.hs,
+                clock=self.clock,
+                store=store,
+            )
+        )
+        limiter.defer_success = True
+        with limiter:
+            pass
+        self.assertEqual(timings(), (1, 1000))
+
+        limiter.defer_success = False
+        with limiter:
+            pass
+        self.assertIsNone(timings())

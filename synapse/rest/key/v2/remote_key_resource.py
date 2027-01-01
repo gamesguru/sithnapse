@@ -23,11 +23,12 @@ import logging
 import re
 from typing import TYPE_CHECKING, Mapping
 
-from pydantic import ConfigDict, StrictInt, StrictStr
+from pydantic import ConfigDict, Field, StrictBool, StrictInt, StrictStr
 from signedjson.sign import sign_json
 
 from twisted.web.server import Request
 
+from synapse.api.errors import Codes, SynapseError
 from synapse.crypto.keyring import ServerKeyFetcher
 from synapse.http.server import HttpServer
 from synapse.http.servlet import (
@@ -50,7 +51,28 @@ logger = logging.getLogger(__name__)
 class _KeyQueryCriteriaDataModel(RequestBodyModel):
     model_config = ConfigDict(extra="allow")
 
-    minimum_valid_until_ts: StrictInt | None
+    minimum_valid_until_ts: StrictInt | None = None
+    include_historical: StrictBool | None = None
+    include_historical_unstable: StrictBool | None = Field(
+        default=None, alias="tk.nutra.msc4499.include_historical"
+    )
+
+    def wants_historical(self) -> bool:
+        if (
+            self.include_historical is not None
+            and self.include_historical_unstable is not None
+            and self.include_historical != self.include_historical_unstable
+        ):
+            raise SynapseError(
+                400,
+                "Conflicting include_historical query flags",
+                Codes.INVALID_PARAM,
+            )
+        if self.include_historical is not None:
+            return self.include_historical
+        if self.include_historical_unstable is not None:
+            return self.include_historical_unstable
+        return False
 
 
 class RemoteKey(RestServlet):
@@ -181,6 +203,12 @@ class RemoteKey(RestServlet):
     ) -> JsonDict:
         logger.info("Handling query for keys %r", query)
 
+        historical_ids: dict[str, list[str]] = {}
+        for server_name, key_ids in query.items():
+            for key_id, criteria in key_ids.items():
+                if criteria.wants_historical():
+                    historical_ids.setdefault(server_name, []).append(key_id)
+
         server_keys: dict[tuple[str, str], FetchKeyResultForRemote | None] = {}
         for server_name, key_ids in query.items():
             if key_ids:
@@ -199,6 +227,13 @@ class RemoteKey(RestServlet):
             )
 
         json_results: set[bytes] = set()
+        for server_name, hist_key_ids in historical_ids.items():
+            history = await self.store.get_server_keys_json_history_for_remote(
+                server_name, hist_key_ids
+            )
+            for entries in history.values():
+                for entry in entries:
+                    json_results.add(entry.key_json)
 
         time_now_ms = self.clock.time_msec()
 
@@ -214,6 +249,7 @@ class RemoteKey(RestServlet):
                 continue
 
             miss = False
+            req_valid_until: int | None = 0
             if key_result is None:
                 miss = True
             else:
@@ -275,7 +311,9 @@ class RemoteKey(RestServlet):
                     self.federation_domain_whitelist is None
                     or server_name in self.federation_domain_whitelist
                 ):
-                    cache_misses.setdefault(server_name, {})[key_id] = 0
+                    cache_misses.setdefault(server_name, {})[key_id] = (
+                        req_valid_until or 0
+                    )
 
         # If there is a cache miss, request the missing keys, then recurse (and
         # ensure the result is sent).
@@ -283,7 +321,7 @@ class RemoteKey(RestServlet):
             await yieldable_gather_results(
                 lambda t: self.fetcher.get_keys(*t),
                 (
-                    (server_name, list(keys), 0)
+                    (server_name, list(keys), max(keys.values()))
                     for server_name, keys in cache_misses.items()
                 ),
             )

@@ -19,13 +19,17 @@ from twisted.test.proto_helpers import MemoryReactor
 from synapse.api.constants import EventTypes
 from synapse.api.errors import SynapseError
 from synapse.api.room_versions import RoomVersions
-from synapse.events import EventBase
+from synapse.events import EventBase, make_event_from_dict
 from synapse.events.py_protocol import MSC4242Event
 from synapse.events.snapshot import EventContext
 from synapse.rest.client import room
 from synapse.server import HomeServer
+from synapse.storage.databases.main.embedded_event_auth_chains import (
+    get_auth_event_ids_batch,
+)
 from synapse.util.clock import Clock
 
+from tests.test_utils.event_injection import create_event
 from tests.unittest import HomeserverTestCase, override_config
 
 
@@ -111,6 +115,60 @@ class MSC4242StateDagsTests(HomeserverTestCase):
         self.assertIncludes(
             set(fourth_prev_state_events), {name_state_event_id}, exact=True
         )
+
+    def _copy_without_auth_events(self) -> tuple[EventBase, EventContext]:
+        """A new message event whose auth events have not been calculated."""
+        latest = self.get_success(self.store.get_latest_event_ids_in_room(self.room_id))
+        event, context = self.get_success(
+            create_event(
+                self.hs,
+                room_version=RoomVersions.MSC4242v12.identifier,
+                prev_event_ids=list(latest),
+                type=EventTypes.Message,
+                sender=self.user_id,
+                room_id=self.room_id,
+                content={"msgtype": "m.text", "body": "x"},
+            )
+        )
+        event = make_event_from_dict(event.get_dict(), RoomVersions.MSC4242v12, {})
+        event.internal_metadata.stream_ordering = None
+        return event, context
+
+    def _auth_edges(self, event_id: str) -> set[str] | None:
+        return get_auth_event_ids_batch(
+            self.store._embedded_db_engine, self.room_id, [event_id]
+        ).get(event_id)
+
+    def test_event_rejected_before_its_auth_events_are_calculated(self) -> None:
+        """It is stored, with no edges at all: its auth events are not known."""
+        event, context = self._copy_without_auth_events()
+        context.rejected = "test rejection"
+        persistence = self.hs.get_storage_controllers().persistence
+        assert persistence is not None
+        self.get_success(persistence.persist_event(event, context))
+
+        stored = self.get_success(
+            self.store.get_event(event.event_id, allow_rejected=True)
+        )
+        self.assertEqual(stored.rejected_reason, "test rejection")
+        self.assertIsNone(self._auth_edges(event.event_id))
+
+    def test_recalculated_auth_events_do_not_replace_the_first(self) -> None:
+        event_id = self.helper.send(self.room_id, body="test")["event_id"]
+        event = self.get_success(self.store.get_event(event_id))
+        first = set(event.auth_event_ids())
+        self.assertGreater(len(first), 1)
+        self.assertEqual(self._auth_edges(event_id), first)
+
+        persist_store = self.hs.get_datastores().persist_events
+        assert persist_store is not None
+        event.internal_metadata.calculated_auth_event_ids = [min(first)]
+        self.get_success(
+            self.store.db_pool.runInteraction(
+                "again", persist_store._persist_event_edges_txn, [event]
+            )
+        )
+        self.assertEqual(self._auth_edges(event_id), first)
 
 
 class MSC4242EventPersistenceStateDagsStoreTestCase(HomeserverTestCase):

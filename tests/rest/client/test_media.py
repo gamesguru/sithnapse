@@ -823,6 +823,14 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             server.data,
         )
 
+        # Check that the server received the bot user agent with the tokens
+        # needed for sites like YouTube Music to return Open Graph metadata.
+        self.assertIn(
+            b"User-Agent: Synapse (bot; embedbot; facebookexternalhit/1.1; "
+            b"+https://github.com/matrix-org/synapse)\r\n",
+            server.data,
+        )
+
     def test_image(self) -> None:
         """An image should be precached if mentioned in the HTML."""
         self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]

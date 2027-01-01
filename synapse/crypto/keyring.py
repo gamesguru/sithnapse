@@ -20,6 +20,7 @@
 #
 
 import abc
+import hashlib
 import logging
 import time
 from contextlib import ExitStack
@@ -47,15 +48,26 @@ from synapse.api.errors import (
 )
 from synapse.config.key import TrustedKeyServer
 from synapse.events import EventBase
-from synapse.http.matrixfederationclient import StrictJsonParser
-from synapse.logging.context import make_deferred_yieldable, run_in_background
-from synapse.storage.keys import FetchKeyResult
+from synapse.http.matrixfederationclient import NotaryKeysParser, StrictJsonParser
+from synapse.logging.context import (
+    PreserveLoggingContext,
+    make_deferred_yieldable,
+    run_in_background,
+)
+from synapse.storage.databases.main.keys import MAX_KEY_RESPONSE_LIFETIME_MS
+from synapse.storage.keys import FetchKeyResult, merge_fetch_key_results
 from synapse.synapse_rust.events import redact_event
 from synapse.types import JsonDict
 from synapse.util import unwrapFirstError
-from synapse.util.async_helpers import yieldable_gather_results
+from synapse.util.async_helpers import (
+    concurrently_execute,
+    stop_cancellation,
+    timeout_deferred,
+    yieldable_gather_results,
+)
 from synapse.util.batching_queue import BatchingQueue
 from synapse.util.clock import Clock
+from synapse.util.json import contains_duplicate_keys
 from synapse.util.retryutils import NotRetryingDestination
 
 if TYPE_CHECKING:
@@ -68,10 +80,17 @@ logger = logging.getLogger(__name__)
 MAX_ACTIVE_VERIFY_KEYS_PER_RESPONSE = 50
 MAX_OLD_VERIFY_KEYS_PER_RESPONSE = 3000
 
-# How far in the future an `old_verify_keys` entry's `expired_ts` may be before it
-# is treated as malformed, to allow for clock skew.
-MAX_EXPIRED_TS_SKEW_MS = 5 * 60 * 1000
+# `Keyring.prefetch_keys` tuning. These are starting points to be tuned by
+# benchmarking (see docs/development-gg/2026-11-20-join-key-prefetch-refactor.md):
+# at most this many origins are looked up at once (which also caps how many
+# origins end up in one notary query / are probed directly at the same time),
+# and we stop waiting for the prefetch after this long.
+PREFETCH_CONCURRENCY = 100
+PREFETCH_TIMEOUT_SECONDS = 30.0
 
+# How many key bodies we remember having marked as event-backed. Forgetting one
+# only means that we mark it again.
+MAX_EVENT_BACKED_MARKS = 10_000
 
 # List of Unpadded Base64 server signing keys that are known to be vulnerable to attack.
 # Incoming requests from homeservers using any of these keys should be refused.
@@ -100,18 +119,33 @@ class VerifyJsonRequest:
             be valid. (0 implies we don't care)
 
         key_ids: The set of key_ids to that could be used to verify the JSON object
+
+        event_id: The event being verified, when this request is for an event.
+            Only used for diagnostics.
+
+        room_id: The room of the event being verified, when known. Only used for
+            diagnostics.
+
+        allow_alternate_keys: Whether other retained key bodies for the same key
+            ID may be tried when the live binding does not verify the object.
+            Events and historical signed objects allow this; federation request
+            authentication must use the live body only.
     """
 
     server_name: str
     get_json_object: Callable[[], JsonDict]
     minimum_valid_until_ts: int
     key_ids: list[str]
+    event_id: str | None = None
+    room_id: str | None = None
+    allow_alternate_keys: bool = True
 
     @staticmethod
     def from_json_object(
         server_name: str,
         json_object: JsonDict,
         minimum_valid_until_ms: int,
+        allow_alternate_keys: bool = True,
     ) -> "VerifyJsonRequest":
         """Create a VerifyJsonRequest to verify all signatures on a signed JSON
         object for the given server.
@@ -122,6 +156,7 @@ class VerifyJsonRequest:
             lambda: json_object,
             minimum_valid_until_ms,
             key_ids=key_ids,
+            allow_alternate_keys=allow_alternate_keys,
         )
 
     @staticmethod
@@ -151,11 +186,52 @@ class VerifyJsonRequest:
             lambda: redact_event(event).get_pdu_json(),
             minimum_valid_until_ms,
             key_ids=key_ids,
+            event_id=event.event_id,
+            room_id=event.room_id,
         )
 
 
 class KeyLookupError(ValueError):
     pass
+
+
+class WrongSignatureError(SynapseError):
+    """The signature does not match the server's key, rather than us having no key."""
+
+
+class KeyRefreshLimiter:
+    """Bounds the direct key fetches prompted by signatures which don't verify.
+
+    Anyone can send us a bad signature in another server's name, so without a
+    limit each one would become a request to that server. A small burst is
+    allowed, so that a stray bad signature doesn't stop us from noticing that the
+    server really has changed its key.
+    """
+
+    BURST = 10
+    MAX_SERVERS = 10_000
+
+    def __init__(self, clock: Clock, refill_interval_ms: int):
+        self._clock = clock
+        self._refill_interval_ms = max(1, refill_interval_ms)
+        # server_name -> when its allowance will be full again. Servers with a
+        # full allowance have no entry.
+        self._full_at_ms: dict[str, int] = {}
+
+    def try_acquire(self, server_name: str) -> bool:
+        """Use up one refresh for this server, if it has any left."""
+        now = self._clock.time_msec()
+        full_at = max(now, self._full_at_ms.get(server_name, 0))
+        full_at += self._refill_interval_ms
+        if full_at - now > self.BURST * self._refill_interval_ms:
+            return False
+
+        # Keep the most recently used servers last, and forget the oldest.
+        self._full_at_ms.pop(server_name, None)
+        if len(self._full_at_ms) >= self.MAX_SERVERS:
+            self._full_at_ms.pop(next(iter(self._full_at_ms)))
+        self._full_at_ms[server_name] = full_at
+        return True
 
 
 class KeyFetchBackoffCache:
@@ -282,6 +358,7 @@ class Keyring:
         # Clean-up to avoid partial initialization leaving behind references.
         with ExitStack() as exit:
             self.server_name = hs.hostname
+            self._clock = hs.get_clock()
 
             self._key_fetchers: list[KeyFetcher] = []
             if test_only_key_fetchers is None:
@@ -316,6 +393,12 @@ class Keyring:
             exit.callback(self._fetch_keys_queue.shutdown)
 
             self._is_mine_server_name = hs.is_mine_server_name
+            self._store = hs.get_datastores().main
+            # (server_name, key_id, key hash), least recently used first.
+            self._event_backed_marked: dict[tuple[str, str, str], None] = {}
+            self._refresh_limiter = KeyRefreshLimiter(
+                hs.get_clock(), hs.config.key.key_fetch_backoff_floor_ms
+            )
 
             # build a FetchKeyResult for each of our own keys, to shortcircuit the
             # fetcher.
@@ -350,6 +433,7 @@ class Keyring:
         server_name: str,
         json_object: JsonDict,
         validity_time: int,
+        allow_alternate_keys: bool = True,
     ) -> None:
         """Verify that a JSON object has been signed by a given server
 
@@ -368,6 +452,7 @@ class Keyring:
             server_name,
             json_object,
             validity_time,
+            allow_alternate_keys=allow_alternate_keys,
         )
         return await self.process_request(request)
 
@@ -416,6 +501,83 @@ class Keyring:
             )
         )
 
+    async def prefetch_keys(
+        self, requests: Iterable[tuple[str, Iterable[str], int]]
+    ) -> None:
+        """Best-effort warm-up of the key cache for a known batch of verifications.
+
+        Callers that are about to verify many signed objects (e.g. the state and
+        auth chain of a `/send_join` response) can pass the whole set of needed
+        keys up front. We de-duplicate them, look each origin up through the
+        normal fetcher chain (store, then notaries, then the origin itself) with
+        bounded concurrency, and let the fetchers persist what they find. The
+        verifications that follow then hit the store instead of the network.
+
+        This never changes what is trusted: it only fills the store, and
+        verification still goes through `process_request`. Failures and
+        timeouts are swallowed (the later verification will report them), and a
+        failed direct fetch is recorded once by the existing negative cache, so
+        the later verification fails fast rather than counting it again.
+
+        Args:
+            requests: (server_name, key_ids, minimum_valid_until_ts) triples, as
+                would be used for `VerifyJsonRequest`.
+        """
+        # The maximum validity requirement is tracked per (server, key id), so one
+        # key's stricter requirement doesn't raise another key's.
+        wanted: dict[str, dict[str, int]] = {}
+        for server_name, key_ids, minimum_valid_until_ts in requests:
+            if self._is_mine_server_name(server_name):
+                continue
+            by_key = wanted.setdefault(server_name, {})
+            for key_id in key_ids:
+                by_key[key_id] = max(by_key.get(key_id, 0), minimum_valid_until_ts)
+
+        items = [(name, by_key) for name, by_key in wanted.items() if by_key]
+        if not items:
+            return
+
+        async def _prefetch_one(item: tuple[str, dict[str, int]]) -> None:
+            server_name, by_key = item
+            # One request per distinct validity requirement for this origin.
+            by_ts: dict[int, list[str]] = {}
+            for key_id, ts in by_key.items():
+                by_ts.setdefault(ts, []).append(key_id)
+
+            async def _queue(ts: int) -> None:
+                try:
+                    await self._fetch_keys_queue.add_to_queue(
+                        _FetchKeyRequest(
+                            server_name=server_name,
+                            minimum_valid_until_ts=ts,
+                            key_ids=sorted(by_ts[ts]),
+                        ),
+                        key=server_name,
+                    )
+                except Exception as e:
+                    logger.debug("Key prefetch for %s failed: %s", server_name, e)
+
+            await yieldable_gather_results(_queue, list(by_ts))
+
+        logger.info("Prefetching signing keys for %d servers", len(items))
+        done = run_in_background(
+            concurrently_execute, _prefetch_one, items, PREFETCH_CONCURRENCY
+        )
+        try:
+            with PreserveLoggingContext():
+                await timeout_deferred(
+                    deferred=stop_cancellation(done),
+                    timeout=PREFETCH_TIMEOUT_SECONDS,
+                    clock=self._clock,
+                )
+        except defer.TimeoutError:
+            # Don't cancel: the lookups keep warming the cache in the background.
+            logger.info(
+                "Key prefetch for %d servers still running after %.0fs; continuing",
+                len(items),
+                PREFETCH_TIMEOUT_SECONDS,
+            )
+
     async def process_request(self, verify_request: VerifyJsonRequest) -> None:
         """Processes the `VerifyJsonRequest`. Raises if the object is not signed
         by the server, the signatures don't match or we failed to fetch the
@@ -456,39 +618,192 @@ class Keyring:
             # from other servers, so we pull out only the ones we care about.
             found_keys.update(found_keys_by_server.get(verify_request.server_name, {}))
 
-        # Verify each signature we got valid keys for, raising if we can't
-        # verify any of them.
-        verified = False
-        for key_id in verify_request.key_ids:
-            key_result = found_keys.get(key_id)
-            if not key_result:
-                continue
+        async def try_verify(
+            keys_by_id: dict[str, FetchKeyResult],
+        ) -> tuple[bool, str | None, VerifyKey | None, SynapseError | None, bool]:
+            # Refuse any object with a valid signature made by a banned key,
+            # even if another signature on it also verifies.
+            for key_id in verify_request.key_ids:
+                key_result = keys_by_id.get(key_id)
+                if not key_result:
+                    continue
+                for verify_key, valid_until_ts in key_result.candidates():
+                    if valid_until_ts < verify_request.minimum_valid_until_ts:
+                        continue
+                    if (
+                        encode_verify_key_base64(verify_key)
+                        not in BANNED_SERVER_SIGNING_KEYS
+                    ):
+                        continue
+                    try:
+                        await self.process_json(verify_key, verify_request)
+                    except SynapseError:
+                        continue
+                    raise SynapseError(
+                        HTTPStatus.UNAUTHORIZED,
+                        "Server signing key %s:%s for server %s has been banned by this server"
+                        % (
+                            verify_key.alg,
+                            verify_key.version,
+                            verify_request.server_name,
+                        ),
+                        Codes.UNAUTHORIZED,
+                    )
 
-            if key_result.valid_until_ts < verify_request.minimum_valid_until_ts:
-                continue
+            last_signature_error: SynapseError | None = None
+            unresolved_key = False
+            for key_id in verify_request.key_ids:
+                key_result = keys_by_id.get(key_id)
+                if not key_result:
+                    if is_signing_algorithm_supported(key_id):
+                        unresolved_key = True
+                    continue
+                usable_candidate = False
+                for verify_key, valid_until_ts in key_result.candidates():
+                    if valid_until_ts < verify_request.minimum_valid_until_ts:
+                        continue
 
-            key = encode_verify_key_base64(key_result.verify_key)
-            if key in BANNED_SERVER_SIGNING_KEYS:
-                raise SynapseError(
-                    HTTPStatus.UNAUTHORIZED,
-                    "Server signing key %s:%s for server %s has been banned by this server"
-                    % (
-                        key_result.verify_key.alg,
-                        key_result.verify_key.version,
-                        verify_request.server_name,
-                    ),
-                    Codes.UNAUTHORIZED,
+                    usable_candidate = True
+                    if (
+                        encode_verify_key_base64(verify_key)
+                        in BANNED_SERVER_SIGNING_KEYS
+                    ):
+                        continue
+
+                    if verify_key.encode() != key_result.verify_key.encode():
+                        logger.warning(
+                            "MSC4499: verifying %s in %s from %s with a retained "
+                            "alternate key body for %s (sha256 %s)",
+                            verify_request.event_id or "a signed object",
+                            verify_request.room_id or "an unknown room",
+                            verify_request.server_name,
+                            key_id,
+                            hashlib.sha256(verify_key.encode()).hexdigest(),
+                        )
+
+                    try:
+                        await self.process_json(verify_key, verify_request)
+                    except SynapseError as e:
+                        last_signature_error = e
+                        continue
+                    return True, key_id, verify_key, None, False
+                if not usable_candidate and is_signing_algorithm_supported(key_id):
+                    unresolved_key = True
+            return False, None, None, last_signature_error, unresolved_key
+
+        # Requests may only be authenticated by the server's live keys, not by
+        # every body retained for old events.
+        live_keys_only = (
+            not verify_request.allow_alternate_keys
+            and not self._is_mine_server_name(verify_request.server_name)
+        )
+
+        async def usable_keys() -> dict[str, FetchKeyResult]:
+            if live_keys_only:
+                return await self._store.get_live_server_keys(
+                    verify_request.server_name, self._clock.time_msec()
                 )
+            return found_keys
 
-            await self.process_json(key_result.verify_key, verify_request)
-            verified = True
+        keys = await usable_keys()
+        (
+            verified,
+            verified_key_id,
+            verified_verify_key,
+            last_signature_error,
+            unresolved_key,
+        ) = await try_verify(keys)
+
+        # We know the key ID, but it isn't live. If we don't know it at all, we
+        # have already just asked for it.
+        only_known_as_stale = live_keys_only and any(
+            key_id in found_keys and key_id not in keys
+            for key_id in verify_request.key_ids
+        )
+
+        # A failed signature under a known key ID may mean the origin rotated a
+        # colliding key body without our cache expiring yet. Try a direct fetch
+        # once before giving up.
+        if (
+            not verified
+            and (last_signature_error is not None or only_known_as_stale)
+            and not self._is_mine_server_name(verify_request.server_name)
+        ):
+            server_fetcher = next(
+                (
+                    fetcher
+                    for fetcher in self._key_fetchers
+                    if isinstance(fetcher, ServerKeyFetcher)
+                ),
+                None,
+            )
+            if server_fetcher is not None and self._refresh_limiter.try_acquire(
+                verify_request.server_name
+            ):
+                try:
+                    refreshed = await server_fetcher.get_keys(
+                        verify_request.server_name,
+                        verify_request.key_ids,
+                        verify_request.minimum_valid_until_ts,
+                    )
+                except Exception as e:
+                    logger.debug(
+                        "Direct key refresh after failed signature for %s failed: %s",
+                        verify_request.server_name,
+                        e,
+                    )
+                    refreshed = {}
+                if refreshed:
+                    for key_id, key_result in refreshed.items():
+                        if key_result is not None:
+                            found_keys[key_id] = key_result
+                    (
+                        verified,
+                        verified_key_id,
+                        verified_verify_key,
+                        last_signature_error,
+                        unresolved_key,
+                    ) = await try_verify(await usable_keys())
 
         if not verified:
+            if last_signature_error is not None and not unresolved_key:
+                raise last_signature_error
             raise SynapseError(
                 401,
-                f"Failed to find any key to satisfy: {key_request}",
+                "Failed to find any key to satisfy signature from %s"
+                % verify_request.server_name,
                 Codes.UNAUTHORIZED,
             )
+
+        if (
+            verify_request.event_id is not None
+            and verified_key_id is not None
+            and verified_verify_key is not None
+            and not self._is_mine_server_name(verify_request.server_name)
+        ):
+            mark_key = (
+                verify_request.server_name,
+                verified_key_id,
+                hashlib.sha256(verified_verify_key.encode()).hexdigest(),
+            )
+            if mark_key in self._event_backed_marked:
+                # Keep the most recently used last.
+                del self._event_backed_marked[mark_key]
+                self._event_backed_marked[mark_key] = None
+            else:
+                try:
+                    if await self._store.mark_server_key_event_backed(
+                        verify_request.server_name,
+                        verified_key_id,
+                        verified_verify_key,
+                    ):
+                        self._event_backed_marked[mark_key] = None
+                        if len(self._event_backed_marked) > MAX_EVENT_BACKED_MARKS:
+                            del self._event_backed_marked[
+                                next(iter(self._event_backed_marked))
+                            ]
+                except Exception as e:
+                    logger.debug("Failed to mark event-backed signing key: %s", e)
 
     async def process_json(
         self, verify_key: VerifyKey, verify_request: VerifyJsonRequest
@@ -511,7 +826,7 @@ class Keyring:
                 encode_verify_key_base64(verify_key),
                 str(e),
             )
-            raise SynapseError(
+            raise WrongSignatureError(
                 401,
                 "Invalid signature for server %s with key %s:%s: %s"
                 % (
@@ -573,8 +888,11 @@ class Keyring:
             to_return_by_server = to_return.setdefault(request.server_name, {})
             for key_id, key_result in results.items():
                 existing = to_return_by_server.get(key_id)
-                if not existing or existing.valid_until_ts < key_result.valid_until_ts:
-                    to_return_by_server[key_id] = key_result
+                to_return_by_server[key_id] = (
+                    merge_fetch_key_results(existing, key_result)
+                    if existing is not None
+                    else key_result
+                )
 
         return to_return
 
@@ -622,11 +940,14 @@ class Keyring:
                 # If we already have a result for the given key ID, we keep the
                 # one with the highest `valid_until_ts`.
                 existing_key = found_keys.get(key_id)
-                if existing_key and existing_key.valid_until_ts > key.valid_until_ts:
-                    continue
+                if existing_key is not None:
+                    key = merge_fetch_key_results(existing_key, key)
 
-                # Check if this key's expiry timestamp is valid for the verify request.
-                if key.valid_until_ts >= verify_request.minimum_valid_until_ts:
+                # Check if any retained body covers the validity requirement.
+                if any(
+                    candidate_valid_until_ts >= verify_request.minimum_valid_until_ts
+                    for _, candidate_valid_until_ts in key.candidates()
+                ):
                     # Stop looking for this key from subsequent fetchers.
                     missing_key_ids.discard(key_id)
 
@@ -736,10 +1057,9 @@ class BaseV2KeyFetcher(KeyFetcher):
         GET /_matrix/key/v2/server, or a single entry from the list returned by
         POST /_matrix/key/v2/query.
 
-        Validates an origin-server signature using a supported active key.
+        Checks that every active key with a supported algorithm signed the response.
         Rejects responses with more than 50 active or 3,000 retired keys, or
-        different active and retired key bodies for the same ID. Ignores retired
-        entries whose expiry is more than five minutes after time_added_ms.
+        different active and retired key bodies for the same ID.
 
         Stores the json in server_keys_json so that it can be used for future responses
         to /_matrix/key/v2/query.
@@ -759,12 +1079,18 @@ class BaseV2KeyFetcher(KeyFetcher):
 
         Raises:
             KeyLookupError: If key-count limits are exceeded, active and retired
-                key bodies conflict, or no usable origin signature is present.
-            SignatureVerifyException: If the selected origin signature is invalid.
-                Key decoding and storage errors also propagate.
+                key bodies conflict, there are no supported active keys, or any
+                of them did not validly sign the response.
+            Exception: Errors from malformed fields, key decoding and storage also
+                propagate.
         """
         processing_started = time.perf_counter()
-        ts_valid_until_ms = response_json["valid_until_ts"]
+        # MSC4499: cap how long we rely on this response. The response itself is
+        # signed, so it is stored and served with its original `valid_until_ts`.
+        ts_valid_until_ms = min(
+            response_json["valid_until_ts"],
+            time_added_ms + MAX_KEY_RESPONSE_LIFETIME_MS,
+        )
 
         # MSC4499: reject a response that is oversized, or that gives two different
         # key bodies for one key ID, as malformed before looking at any of it.
@@ -810,39 +1136,26 @@ class BaseV2KeyFetcher(KeyFetcher):
                 )
 
         server_name = response_json["server_name"]
-        verified = False
-        for key_id in response_json["signatures"].get(server_name, {}):
-            key = verify_keys.get(key_id)
-            if not key:
-                # the key may not be present in verify_keys if:
-                #  * we got the key from the notary server, and:
-                #  * the key belongs to the notary server, and:
-                #  * the notary server is using a different key to sign notary
-                #    responses.
-                continue
-
-            verify_signed_json(response_json, server_name, key.verify_key)
-            verified = True
-            break
-
-        if not verified:
+        if not verify_keys:
             raise KeyLookupError(
-                "Key response for %s is not signed by the origin server"
-                % (server_name,)
+                "Key response for %s has no active keys we support" % (server_name,)
             )
 
-        max_expired_ts_ms = time_added_ms + MAX_EXPIRED_TS_SKEW_MS
+        # MSC4499: every active key must sign the response, to prove that the origin
+        # holds its private key. We can't check keys whose algorithm we don't
+        # support, but nor do we use them, so they don't invalidate the others.
+        #
+        # Signatures by keys which aren't in `verify_keys` are ignored.
+        for key_id, key in verify_keys.items():
+            try:
+                verify_signed_json(response_json, server_name, key.verify_key)
+            except SignatureVerifyException as e:
+                raise KeyLookupError(
+                    "Key response for %s is not validly signed by its active key %s: %s"
+                    % (server_name, key_id, e)
+                ) from e
+
         for key_id, key_data in response_json.get("old_verify_keys", {}).items():
-            if key_data["expired_ts"] > max_expired_ts_ms:
-                # MSC4499: a retired key claiming to expire in the future is
-                # malformed. Ignore just that entry, not the rest of the response.
-                logger.warning(
-                    "Ignoring old key %s for %s with expired_ts %s in the future",
-                    key_id,
-                    server_name,
-                    key_data["expired_ts"],
-                )
-                continue
             if is_signing_algorithm_supported(key_id):
                 key_base64 = key_data["key"]
                 key_bytes = decode_base64(key_base64)
@@ -851,12 +1164,8 @@ class BaseV2KeyFetcher(KeyFetcher):
                     verify_key=verify_key, valid_until_ts=key_data["expired_ts"]
                 )
 
-        # MSC4499 First Seen Wins: a key ID (algorithm:key_id) is a permanent
-        # 1:1 binding to a key body once observed. `store_server_keys_response`
-        # enforces this atomically inside the database transaction: if a colliding
-        # key ID has already been persisted (either previously or concurrently),
-        # the original binding is retained, the colliding candidate is dropped,
-        # and the authoritative keys are returned to the caller.
+        # MSC4499: `store_server_keys_response` retains every body seen for a key
+        # ID, merges the windows with those already stored, and returns them all.
         validation_seconds = time.perf_counter() - processing_started
         store_started = time.perf_counter()
         result = await self.store.store_server_keys_response(
@@ -897,25 +1206,88 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
         self, keys_to_fetch: list[_FetchKeyRequest]
     ) -> dict[str, dict[str, FetchKeyResult]]:
         """see KeyFetcher._fetch_keys"""
+        # Size of this batch, for the latency logging below. This is the number
+        # of (origin server, key id) pairs being asked of every notary at once.
+        requested_key_count = sum(len(request.key_ids) for request in keys_to_fetch)
+        fanout_started = time.perf_counter()
+        notary_elapsed: dict[str, float] = {}
+        notary_failures: set[str] = set()
+        # notary -> (origin server, key id) -> valid_until_ts, for diagnosing a
+        # fan-out where no notary returned a key that covers the requested event.
+        notary_windows: dict[str, dict[tuple[str, str], int]] = {}
 
         async def get_key(key_server: TrustedKeyServer) -> dict:
+            notary_started = time.perf_counter()
             try:
-                return await self.get_server_verify_key_v2_indirect(
+                result = await self.get_server_verify_key_v2_indirect(
                     keys_to_fetch, key_server
                 )
             except KeyLookupError as e:
+                elapsed = time.perf_counter() - notary_started
+                notary_elapsed[key_server.server_name] = elapsed
+                notary_failures.add(key_server.server_name)
                 logger.warning(
-                    "Key lookup failed from %r: %s", key_server.server_name, e
-                )
-            except Exception as e:
-                logger.exception(
-                    "Unable to get key from %r: %s %s",
+                    "Key lookup failed from %r after %.3fs: %s",
                     key_server.server_name,
+                    elapsed,
+                    e,
+                )
+                return {}
+            except Exception as e:
+                elapsed = time.perf_counter() - notary_started
+                notary_elapsed[key_server.server_name] = elapsed
+                notary_failures.add(key_server.server_name)
+                logger.exception(
+                    "Unable to get key from %r after %.3fs: %s %s",
+                    key_server.server_name,
+                    elapsed,
                     type(e).__name__,
                     str(e),
                 )
+                return {}
 
-            return {}
+            elapsed = time.perf_counter() - notary_started
+            notary_elapsed[key_server.server_name] = elapsed
+            returned_key_count = sum(len(keys) for keys in result.values())
+            windows = {
+                (server_name, key_id): key.valid_until_ts
+                for server_name, server_keys in result.items()
+                for key_id, key in server_keys.items()
+            }
+            notary_windows[key_server.server_name] = windows
+            window_parts = sorted(
+                f"{server_name}/{key_id}={valid_until_ts}"
+                for (server_name, key_id), valid_until_ts in windows.items()
+            )
+            windows_text = ", ".join(window_parts[:20])
+            if len(window_parts) > 20:
+                windows_text += f", … ({len(window_parts) - 20} more)"
+
+            # Per-notary latency. A slow notary gates the whole fan-out
+            # (we wait for all of them so the most lenient answer wins), so
+            # surface the slow ones at INFO; the rest are debug-only.
+            if elapsed >= 0.5:
+                logger.info(
+                    "Slow notary key response from %r: %.3fs for %d requested "
+                    "key(s), returned %d; candidate windows: %s",
+                    key_server.server_name,
+                    elapsed,
+                    requested_key_count,
+                    returned_key_count,
+                    windows_text or "none",
+                )
+            else:
+                logger.debug(
+                    "Notary key response from %r: %.3fs for %d requested "
+                    "key(s), returned %d; candidate windows: %s",
+                    key_server.server_name,
+                    elapsed,
+                    requested_key_count,
+                    returned_key_count,
+                    windows_text or "none",
+                )
+
+            return result
 
         results = await make_deferred_yieldable(
             defer.gatherResults(
@@ -927,7 +1299,108 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
         union_of_keys: dict[str, dict[str, FetchKeyResult]] = {}
         for result in results:
             for server_name, keys in result.items():
-                union_of_keys.setdefault(server_name, {}).update(keys)
+                merged = union_of_keys.setdefault(server_name, {})
+                for key_id, key in keys.items():
+                    existing = merged.get(key_id)
+                    if existing is None:
+                        merged[key_id] = key
+                    else:
+                        # Notaries may return different bodies for a reused
+                        # ID. Preserve each body and its validity window.
+                        logger.debug(
+                            "Merging notary key candidates for %s %s: %d vs %d",
+                            server_name,
+                            key_id,
+                            existing.valid_until_ts,
+                            key.valid_until_ts,
+                        )
+                        merged[key_id] = merge_fetch_key_results(existing, key)
+
+        fanout_elapsed = time.perf_counter() - fanout_started
+        if notary_elapsed:
+            slowest_notary, slowest_elapsed = max(
+                notary_elapsed.items(), key=lambda item: item[1]
+            )
+        else:
+            slowest_notary, slowest_elapsed = None, 0.0
+
+        def _format_windows(
+            windows: dict[tuple[str, str], int],
+            only: tuple[str, str] | None = None,
+        ) -> str:
+            parts = sorted(
+                f"{server_name}/{key_id}={valid_until_ts}"
+                for (server_name, key_id), valid_until_ts in windows.items()
+                if only is None or (server_name, key_id) == only
+            )
+            text = ", ".join(parts[:20])
+            if len(parts) > 20:
+                text += f", … ({len(parts) - 20} more)"
+            return text
+
+        # A key that no notary can satisfy is the failure mode that used to be
+        # silent: the fan-out succeeds as a request, but verification later
+        # fails because every candidate window ends before the event. Report
+        # the per-notary windows for exactly those keys so the disagreement is
+        # visible in the log even when every notary answered 200.
+        unsatisfied_count = 0
+        unsatisfied: list[str] = []
+        for request in keys_to_fetch:
+            for key_id in request.key_ids:
+                merged_key = union_of_keys.get(request.server_name, {}).get(key_id)
+                if merged_key is not None and any(
+                    valid_until_ts >= request.minimum_valid_until_ts
+                    for _, valid_until_ts in merged_key.candidates()
+                ):
+                    continue
+                unsatisfied_count += 1
+                if len(unsatisfied) >= 20:
+                    continue
+                best = (
+                    max(valid_until_ts for _, valid_until_ts in merged_key.candidates())
+                    if merged_key is not None
+                    else "none"
+                )
+                candidates = "; ".join(
+                    f"{notary}: "
+                    f"{_format_windows(windows, (request.server_name, key_id)) or 'missing'}"
+                    for notary, windows in sorted(notary_windows.items())
+                )
+                unsatisfied.append(
+                    f"{request.server_name}/{key_id} needs >= "
+                    f"{request.minimum_valid_until_ts}, best merged {best}; "
+                    f"candidates [{candidates}]"
+                )
+
+        if unsatisfied_count:
+            shown = " | ".join(unsatisfied)
+            if unsatisfied_count > len(unsatisfied):
+                shown += f" | … ({unsatisfied_count - len(unsatisfied)} more)"
+            logger.warning(
+                "Notary key fan-out could not satisfy %d requested key(s): %s",
+                unsatisfied_count,
+                shown,
+            )
+
+        # The fan-out cost is the *slowest* notary, not the sum, because the
+        # requests run concurrently. Logging both makes it obvious when one
+        # notary is inflating join/verification latency.
+        log = logger.info if fanout_elapsed >= 0.5 or notary_failures else logger.debug
+        log(
+            "Notary key fan-out for %d key(s) across %d notary(s) took %.3fs; "
+            "slowest %s at %.3fs; %d notary(s) failed; candidate windows: %s",
+            requested_key_count,
+            len(self.key_servers),
+            fanout_elapsed,
+            slowest_notary,
+            slowest_elapsed,
+            len(notary_failures),
+            "; ".join(
+                f"{notary}: {_format_windows(windows)}"
+                for notary, windows in sorted(notary_windows.items())
+            )
+            or "none",
+        )
 
         return union_of_keys
 
@@ -974,6 +1447,9 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
                 destination=perspective_name,
                 path="/_matrix/key/v2/query",
                 data={"server_keys": request},
+                # MSC4499: duplicate JSON object keys make a payload malformed,
+                # but must not affect the other payloads in the response.
+                parser=NotaryKeysParser(),
             )
         except (NotRetryingDestination, RequestSendFailed) as e:
             # these both have str() representations which we can't really improve upon
@@ -990,23 +1466,33 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
 
         time_now_ms = self.clock.time_msec()
 
-        assert isinstance(query_response, dict)
-        for response in query_response["server_keys"]:
-            # do this first, so that we can give useful errors thereafter
-            server_name = response.get("server_name")
-            if not isinstance(server_name, str):
-                raise KeyLookupError(
-                    "Malformed response from key notary server %s: invalid server_name"
-                    % (perspective_name,)
-                )
+        payloads = query_response.get("server_keys")
+        if not isinstance(payloads, list):
+            raise KeyLookupError(
+                "Malformed response from key notary server %s: invalid server_keys"
+                % (perspective_name,)
+            )
 
+        for response in payloads:
+            # MSC4499: a malformed payload must not prevent the others in the same
+            # response from being processed, so nothing may escape this block.
+            server_name = None
             try:
+                if not isinstance(response, dict):
+                    raise KeyLookupError("payload is not an object")
+                if contains_duplicate_keys(response):
+                    raise KeyLookupError("payload contains duplicate JSON keys")
+
+                server_name = response.get("server_name")
+                if not isinstance(server_name, str):
+                    raise KeyLookupError("invalid server_name")
+
                 self._validate_perspectives_response(key_server, response)
 
                 processed_response = await self.process_v2_response(
                     perspective_name, response, time_added_ms=time_now_ms
                 )
-            except KeyLookupError as e:
+            except (KeyLookupError, SignatureVerifyException) as e:
                 logger.warning(
                     "Error processing response from key notary server %s for origin "
                     "server %s: %s",
@@ -1014,7 +1500,16 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
                     server_name,
                     e,
                 )
-                # we continue to process the rest of the response
+                continue
+            except Exception:
+                # Either the payload is malformed in some other way, or we failed
+                # to store it.
+                logger.exception(
+                    "Unexpected error processing response from key notary server %s "
+                    "for origin server %s",
+                    perspective_name,
+                    server_name,
+                )
                 continue
 
             for key_id, key in processed_response.items():
@@ -1030,15 +1525,10 @@ class PerspectivesKeyFetcher(BaseV2KeyFetcher):
                         key,
                     )
 
-                    if already_present_key.valid_until_ts > key.valid_until_ts:
-                        # Favour the entry with the largest valid_until_ts,
-                        # as `old_verify_keys` are also collected from this
-                        # response.
-                        continue
+                    key = merge_fetch_key_results(already_present_key, key)
 
                 added_keys[dict_key] = key
-
-            keys.setdefault(server_name, {}).update(processed_response)
+                keys.setdefault(server_name, {})[key_id] = key
 
         return keys
 

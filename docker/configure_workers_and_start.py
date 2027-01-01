@@ -32,9 +32,11 @@
 #         worker types into a single worker. Add a name and a '=' to the front of a
 #         worker type to give this instance a name in logs and nginx.
 #         Examples:
-#         SYNAPSE_WORKER_TYPES='event_persister, federation_sender, client_reader'
-#         SYNAPSE_WORKER_TYPES='event_persister:2, federation_sender:2, client_reader'
+#         SYNAPSE_WORKER_TYPES='event_creator, federation_sender, client_reader'
+#         SYNAPSE_WORKER_TYPES='event_creator, federation_sender:2, client_reader'
 #         SYNAPSE_WORKER_TYPES='stream_writers=account_data+presence+typing'
+#         'event_persister' and 'background_worker' are refused: only the main process
+#         may write to mtxdb, so it must do that work itself.
 #   * SYNAPSE_AS_REGISTRATION_DIR: If specified, a directory in which .yaml and .yml files
 #         will be treated as Application Service registration files.
 #   * SYNAPSE_TLS_CERT: Path to a TLS certificate in PEM format.
@@ -821,6 +823,15 @@ def parse_worker_types(
                     f"'{worker_type_string}'. Please fix!"
                 )
 
+            # Synapse refuses to start with these too, but suggests turning mtxdb off,
+            # which isn't possible.
+            if worker_type in ("event_persister", "background_worker"):
+                error(
+                    f"{worker_type} can't be used: only the main process may write to "
+                    "mtxdb, so it must persist events and run background tasks itself. "
+                    f"Please remove it from '{worker_type_string}'."
+                )
+
             if worker_type in worker_type_shard_counter:
                 if not is_sharding_allowed_for_worker_type(worker_type):
                     error(
@@ -1237,29 +1248,6 @@ def generate_worker_files(
                 "host": MAIN_PROCESS_LOCALHOST_ADDRESS,
                 "port": MAIN_PROCESS_REPLICATION_PORT,
             }
-
-    # Support for an embedded DB engine (mtxdb) in Complement integration
-    # tests doesn't need anything here -- SYNAPSE_EMBEDDED_DB_ENGINE/
-    # SYNAPSE_EMBEDDED_DB_PATH are read directly as environment variables
-    # in synapse/config/database.py, independent of this generated
-    # shared_config. Just set them on the container.
-    #
-    # TODO: this generator has no awareness of embedded_db/mtxdb at all --
-    # it will happily emit a topology with an event_persister worker (or
-    # several) alongside SYNAPSE_EMBEDDED_DB_ENGINE=mtxdb. That invalid
-    # combination is caught today, but only downstream, as a hard ConfigError
-    # at Synapse startup (see synapse/config/workers.py's
-    # embedded_db_engine validation, which requires the sole events writer
-    # to be the main process itself -- not merely a single persister worker
-    # -- plus run_background_tasks_on to be main, which rules out a
-    # background_worker too; and docker/complement/conf/
-    # start_for_complement.sh, which omits both from the Complement
-    # blueprint's defaults under mtxdb for exactly that reason). Consider
-    # having this generator drop event_persister/background_worker workers
-    # (or refuse to start) when embedded_db.engine/
-    # SYNAPSE_EMBEDDED_DB_ENGINE is set, so real deployments get a clear
-    # error from the generator up front instead of failing later at
-    # Synapse's own config-validation step.
 
     # Shared homeserver config
     convert(

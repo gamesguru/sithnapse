@@ -23,18 +23,15 @@ beat Postgres 23x at batch=1, 3.8x at batch=100).
 Layout is room-aware (see `rust/src/database/mtxdb.rs`'s `event_json_*`
 functions for the exact derivations):
 
-- A sharded **locator** maps event_id -> its room's EventDag collection:
-  256 deterministic bucket collections derived from the event's 128-bit
-  identity hash, so no single index accumulates the server's whole event
-  history.
-- The room's `EventDag` collection holds two physically separate records per
-  event: the **body** (`format_version + json`, `event_node_id`) and
-  **`internal_metadata`** (`event_meta_node_id`) -- matching SQL's own
-  `event_json` table, which has always carried `internal_metadata` and
-  `json` as separate columns rather than one combined blob. Both coexist
-  safely because their node ids are derived from differently tagged keys,
-  and both resolve via the same locator, so no second lookup is needed to
-  find the metadata record.
+- A single sharded room-only **locator** in the State pool maps event_id ->
+  its room's EventDag collection (16-byte collection id): 256 deterministic
+  bucket collections derived from the event's 128-bit BLAKE3 identity, so no
+  single index accumulates the server's whole event history.
+- The room's `EventDag` collection holds one record per event
+  (`blake3(event_id)[..16]`): `format_version + metadata_len + metadata TLV +
+  json body` (see `_encode_event_json_record`). The TLV carries status flags,
+  the event id (for the offline migration), and the opaque application
+  metadata JSON.
 
 When the embedded engine is enabled it is the only store for new events'
 `event_json`: `_persist_events_txn` does not insert into the SQL `event_json`
@@ -67,8 +64,8 @@ Reuses the same `embedded_db_engine`/`embedded_db_path` config and mtxdb
 keyspace the state store already opens (one flat keyspace, prefixed keys --
 `hamt:node:...`, `hamt:root:...`, `event_json:...` -- rather than a second
 mtxdb directory/config knob), and is on whenever that is -- see
-`open_embedded_event_json_engine`. Namespacing via `embedded_db_namespace`
-keeps multiple homeservers sharing one mtxdb file from colliding on event_id.
+`open_embedded_event_json_engine`. Event ids are globally unique, so the
+keys are unsalted.
 """
 
 from __future__ import annotations
@@ -77,12 +74,13 @@ import logging
 import os
 import struct
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Mapping
 
 from synapse.storage.databases.main.embedded_common import (
     Pool,
     ffi_timing,
     mirror_timing,
+    retry_on_contention,
     sync_event_dag_now,
     sync_now,
 )
@@ -111,60 +109,159 @@ def open_embedded_event_json_engine(hs: "HomeServer") -> bool:
     on whenever the embedded engine itself is (`embedded_db_engine` +
     `embedded_db_path` configured), same as every other embedded mirror.
 
-    Keys are namespaced by `embedded_db_namespace` (see `_event_json_key`),
-    same scheme `embedded_event_to_state_group.py`/
-    `embedded_event_auth_chain_links.py` already use, so multiple
-    homeservers sharing one mtxdb file don't collide on event_id.
+    Event ids are globally unique, so the keys carry no namespace salt.
     """
     return bool(
         hs.config.database.embedded_db_engine and hs.config.database.embedded_db_path
     )
 
 
-def _encode_event_json_body(json: str, format_version: int | None) -> bytes:
-    """Encode the event_json body record: `format_version + json`. Stored as
-    its own physically separate mtxdb record from `internal_metadata` (see
-    `_encode_event_json_metadata`) -- matching SQL's own `event_json` table,
-    which has always carried `internal_metadata` and `json` as separate
-    columns (see `full_schemas/72/full.sql.sqlite`)."""
-    # format_version is nullable in the schema (older rows); encode as a
-    # signed int with -1 standing in for NULL rather than adding a presence
-    # flag byte.
-    return struct.pack(
-        ">i", -1 if format_version is None else format_version
-    ) + json.encode("utf-8")
+_EVENT_METADATA_VERSION = 1
+_TAG_REJECTION = 0x01
+_TAG_SOFT_FAIL = 0x02
+_TAG_REDACTED_BY = 0x03
+_TAG_OUTLIER = 0x04
+_TAG_ARRIVAL_ORDERING = 0x05
+_TAG_APPLICATION_METADATA = 0x10
+_TAG_EVENT_ID = 0x11
+# 0x12 is the auth closure of a state event, which only the engine reads and
+# writes (see `embedded_event_auth_chains`).
 
 
-def _decode_event_json_body(value: bytes) -> tuple[str, int | None]:
-    """Decode an event_json body payload returned by `event_json_get`."""
-    if len(value) < 4:
-        raise RuntimeError("truncated event_json body record")
-    (format_version_raw,) = struct.unpack(">i", value[0:4])
-    json_str = value[4:].decode("utf-8")
+def _encode_metadata_tlv(
+    internal_metadata: str,
+    event_id: str | None,
+    *,
+    outlier: bool,
+    rejected: bool,
+    soft_failed: bool,
+    redacted_by: str | None,
+) -> bytes:
+    entries: list[tuple[int, bytes]] = []
+    if rejected:
+        entries.append((_TAG_REJECTION, b"\x01"))
+    if soft_failed:
+        entries.append((_TAG_SOFT_FAIL, b"\x01"))
+    if redacted_by is not None:
+        entries.append((_TAG_REDACTED_BY, redacted_by.encode("utf-8")))
+    if outlier:
+        entries.append((_TAG_OUTLIER, b""))
+    entries.append((_TAG_APPLICATION_METADATA, internal_metadata.encode("utf-8")))
+    if event_id is not None:
+        entries.append((_TAG_EVENT_ID, event_id.encode("utf-8")))
+    entries.sort(key=lambda item: item[0])
+    out = bytearray([_EVENT_METADATA_VERSION])
+    for tag, value in entries:
+        out.append(tag)
+        out.extend(struct.pack(">I", len(value)))
+        out.extend(value)
+    return bytes(out)
+
+
+def _decode_metadata_tlv(block: bytes) -> tuple[str, dict[int, bytes]]:
+    if not block or block[0] != _EVENT_METADATA_VERSION:
+        raise RuntimeError("unsupported event record metadata version")
+    tags: dict[int, bytes] = {}
+    offset = 1
+    previous = -1
+    while offset < len(block):
+        if offset + 5 > len(block):
+            raise RuntimeError("truncated event record metadata TLV header")
+        tag = block[offset]
+        length = struct.unpack(">I", block[offset + 1 : offset + 5])[0]
+        offset += 5
+        if offset + length > len(block):
+            raise RuntimeError("truncated event record metadata TLV value")
+        if tag <= previous:
+            raise RuntimeError("event record metadata tags out of order")
+        previous = tag
+        tags[tag] = block[offset : offset + length]
+        offset += length
+    try:
+        internal_metadata = tags[_TAG_APPLICATION_METADATA].decode("utf-8")
+    except KeyError as error:
+        raise RuntimeError("event record has no application metadata") from error
+    return internal_metadata, tags
+
+
+def _encode_event_json_record(
+    internal_metadata: str,
+    json: str,
+    format_version: int | None,
+    *,
+    event_id: str | None = None,
+    outlier: bool = False,
+    rejected: bool = False,
+    soft_failed: bool = False,
+    redacted_by: str | None = None,
+) -> bytes:
+    """Encode the single per-event binary record:
+    `format_version(i32 BE, -1 = NULL) | metadata_len(u32 BE) | metadata TLV |
+    body bytes`. The metadata TLV carries status flags, the redaction which
+    redacted the event, the event id (for the standalone mtxdb-only rekey
+    migration), unknown preserved tags, and the opaque application
+    `internal_metadata` JSON."""
+    metadata = _encode_metadata_tlv(
+        internal_metadata,
+        event_id,
+        outlier=outlier,
+        rejected=rejected,
+        soft_failed=soft_failed,
+        redacted_by=redacted_by,
+    )
+    # format_version is nullable in the schema (older rows); -1 stands in for
+    # NULL rather than adding a presence flag byte.
+    return (
+        struct.pack(
+            ">iI",
+            -1 if format_version is None else format_version,
+            len(metadata),
+        )
+        + metadata
+        + json.encode("utf-8")
+    )
+
+
+def _parse_event_json_record(
+    value: bytes,
+) -> tuple[int, bytes, dict[int, bytes]]:
+    if len(value) < 8:
+        raise RuntimeError("truncated event record")
+    format_version_raw, metadata_len = struct.unpack(">iI", value[0:8])
+    if len(value) < 8 + metadata_len:
+        raise RuntimeError("truncated event record")
+    metadata = value[8 : 8 + metadata_len]
+    body = value[8 + metadata_len :]
+    _, tags = _decode_metadata_tlv(metadata)
+    return format_version_raw, body, tags
+
+
+def _decode_event_json_record(value: bytes) -> tuple[str, str, int | None]:
+    """Decode a record from `event_json_get` into
+    `(internal_metadata, json, format_version)`."""
+    format_version_raw, body, tags = _parse_event_json_record(value)
+    internal_metadata = tags[_TAG_APPLICATION_METADATA].decode("utf-8")
+    json_str = body.decode("utf-8")
     format_version = None if format_version_raw == -1 else format_version_raw
-    return json_str, format_version
-
-
-def _encode_event_json_metadata(internal_metadata: str) -> bytes:
-    """Encode the event_json metadata record: `internal_metadata` verbatim,
-    utf-8, with no framing -- it's its own record now, not packed alongside
-    the body."""
-    return internal_metadata.encode("utf-8")
-
-
-def _decode_event_json_metadata(value: bytes) -> str:
-    return value.decode("utf-8")
+    return internal_metadata, json_str, format_version
 
 
 def put_event_json_batch(
     engine_name: str | None,
-    namespace: str,
     rows: list[tuple[str, str, str, str, int | None]],
     *,
     sync: bool = False,
     transaction: MtxdbTransaction | None = None,
+    statuses: dict[str, tuple[bool, bool, bool]] | None = None,
+    redacted_by: Mapping[str, str] | None = None,
 ) -> None:
     """`rows`: `(event_id, room_id, internal_metadata, json, format_version)`.
+
+    With `statuses`, this stores new events: a fresh record and its locator.
+    `redacted_by` then names the redaction of each event that is already
+    redacted. Without `statuses`, it replaces the body, format version and `internal_metadata` of
+    events that are already stored, and keeps the rest of their records (status
+    codes, its redaction, the auth closure). An event with no record is then skipped.
 
     With a `transaction`, the write is staged in it instead of applied: nothing
     is visible until the transaction commits, and it disappears if the
@@ -197,54 +294,110 @@ def put_event_json_batch(
     fsyncing per event is a whole-device cache flush each time.
     """
     with mirror_timing("event_json_put"):
-        from synapse.synapse_rust.mtxdb_engine import event_json_put
-
-        tuples = [
-            (
-                room_id,
-                event_id,
-                _encode_event_json_metadata(internal_metadata),
-                _encode_event_json_body(json, format_version),
-            )
-            for event_id, room_id, internal_metadata, json, format_version in rows
-        ]
         _et = time.monotonic()
+        if statuses is None:
+            updates = [
+                (
+                    room_id,
+                    event_id,
+                    -1 if format_version is None else format_version,
+                    internal_metadata.encode("utf-8"),
+                    json.encode("utf-8"),
+                )
+                for event_id, room_id, internal_metadata, json, format_version in rows
+            ]
+            if transaction is not None:
+                transaction.event_json_update(updates)
+            else:
+                from synapse.synapse_rust.mtxdb_engine import event_json_update
+
+                retry_on_contention(
+                    lambda: event_json_update(updates), label="event_json"
+                )
+            ffi_timing("ffi_event_json_put", time.monotonic() - _et)
+            if transaction is None and (sync or _FORCE_SYNC_EVENT_JSON):
+                sync_event_dag_now()
+            return
+
+        from synapse.synapse_rust.mtxdb_engine import (
+            event_json_body_put,
+            event_locator_put,
+        )
+
+        tuples = []
+        for event_id, room_id, internal_metadata, json, format_version in rows:
+            outlier, rejected, soft_failed = statuses[event_id]
+            tuples.append(
+                (
+                    room_id,
+                    event_id,
+                    _encode_event_json_record(
+                        internal_metadata,
+                        json,
+                        format_version,
+                        event_id=event_id,
+                        outlier=outlier,
+                        rejected=rejected,
+                        soft_failed=soft_failed,
+                        redacted_by=(redacted_by or {}).get(event_id),
+                    ),
+                )
+            )
+        locators = [(room_id, event_id) for event_id, room_id, *_ in rows]
         if transaction is not None:
-            transaction.event_json_put(namespace, tuples)
+            transaction.event_json_body_put(tuples)
+            transaction.event_locator_put(locators)
             ffi_timing("ffi_event_json_put", time.monotonic() - _et)
             return
-        event_json_put(namespace, tuples)
+        event_json_body_put(tuples)
+        event_locator_put(locators)
         ffi_timing("ffi_event_json_put", time.monotonic() - _et)
 
         if sync or _FORCE_SYNC_EVENT_JSON:
             sync_event_dag_now()
 
 
+def get_event_json_body_batch(
+    rows: list[tuple[str, str]],
+) -> dict[str, tuple[str, str, int | None]]:
+    """Read bodies by `(room_id, event_id)`, never through the locator.
+
+    The offline status migration uses this because a pre-status store's
+    EventDag locators carry only the room and the normal reader rejects them.
+    """
+    if not rows:
+        return {}
+    from synapse.synapse_rust.mtxdb_engine import event_json_body_get
+
+    records = event_json_body_get(rows)
+    result: dict[str, tuple[str, str, int | None]] = {}
+    for (_, event_id), record in zip(rows, records):
+        if record is not None:
+            result[event_id] = _decode_event_json_record(record)
+    return result
+
+
 def get_event_json_batch(
-    engine_name: str | None, namespace: str, event_ids: list[str]
+    engine_name: str | None, event_ids: list[str]
 ) -> dict[str, tuple[str, str, int | None]]:
     """Returns `event_id -> (internal_metadata, json, format_version)` for
     every id found in the embedded engine; a missing id is simply absent
-    from the result (the caller falls back to SQL for it). `internal_metadata`
-    and `json`/`format_version` are stored as two physically separate mtxdb
-    records (see `event_json_put` on the Rust side); both must be present to
-    count as a hit -- a partial write (which `event_json_put` never produces,
-    since both are written in the same `put_many` call) would otherwise
-    silently serve a mismatched pair.
+    from the result (the caller falls back to SQL for it). Each event is one
+    mtxdb record holding `internal_metadata`, `json` and `format_version`
+    together (see `_encode_event_json_record`), so a hit is always a
+    consistent triple.
     """
     with mirror_timing("event_json_get"):
         from synapse.synapse_rust.mtxdb_engine import event_json_get
 
         _et = time.monotonic()
-        found = event_json_get(namespace, event_ids)
+        found = event_json_get(event_ids)
         ffi_timing("ffi_event_json_get", time.monotonic() - _et)
         result: dict[str, tuple[str, str, int | None]] = {}
-        for event_id, metadata_record, body_record in found:
-            if metadata_record is None or body_record is None:
+        for event_id, record in found:
+            if record is None:
                 continue
-            internal_metadata = _decode_event_json_metadata(metadata_record)
-            json_str, format_version = _decode_event_json_body(body_record)
-            result[event_id] = (internal_metadata, json_str, format_version)
+            result[event_id] = _decode_event_json_record(record)
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug(
             "[mtxdb-trace] event-json read requested=%d returned=%d missing=%s",
@@ -255,9 +408,7 @@ def get_event_json_batch(
     return result
 
 
-def delete_event_json_batch(
-    engine_name: str | None, namespace: str, event_ids: list[str]
-) -> None:
+def delete_event_json_batch(engine_name: str | None, event_ids: list[str]) -> None:
     """Removes `event_id`s from the embedded mirror. Must be called wherever
     `event_json` rows are deleted from SQL (purge_events.py) so the mirror
     doesn't retain data the user asked to be purged -- see also
@@ -268,5 +419,5 @@ def delete_event_json_batch(
         return
     from synapse.synapse_rust.mtxdb_engine import event_json_delete
 
-    event_json_delete(namespace, event_ids)
+    event_json_delete(event_ids)
     sync_now(pools=[Pool.EVENT_DAG])

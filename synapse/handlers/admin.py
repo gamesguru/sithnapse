@@ -209,7 +209,8 @@ class AdminHandler:
             else:
                 stream_ordering = room.event_pos.stream
 
-            from_key = RoomStreamToken(topological=0, stream=0)
+            # The smallest possible timestamp, so the token sorts before every event.
+            from_key = RoomStreamToken(topological=0, timestamp=-(2**63), stream=0)
             to_key = RoomStreamToken(stream=stream_ordering)
 
             # Events that we've processed in this room
@@ -234,7 +235,7 @@ class AdminHandler:
             while True:
                 (
                     events,
-                    _,
+                    from_key,
                     _,
                 ) = await self._store.paginate_room_events_by_topological_ordering(
                     room_id=room_id,
@@ -245,13 +246,6 @@ class AdminHandler:
                 )
                 if not events:
                     break
-
-                last_event = events[-1]
-                assert last_event.internal_metadata.stream_ordering
-                from_key = RoomStreamToken(
-                    stream=last_event.internal_metadata.stream_ordering,
-                    topological=last_event.depth,
-                )
 
                 filtered_events = await filter_and_transform_events_for_client(
                     self._storage_controllers,

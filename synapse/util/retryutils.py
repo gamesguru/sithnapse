@@ -66,6 +66,7 @@ async def get_retry_limiter(
     clock: Clock,
     store: DataStore,
     ignore_backoff: bool = False,
+    backoff_on_failure: bool = True,
     **kwargs: Any,
 ) -> "RetryDestinationLimiter":
     """For a given destination check if we have previously failed to
@@ -82,6 +83,9 @@ async def get_retry_limiter(
         store: datastore
         ignore_backoff: true to ignore the historical backoff data and
             try the request anyway. We will still reset the retry_interval on success.
+        backoff_on_failure: false to not start or increase the backoff if the request
+            fails, e.g. as it has an unusually short timeout. Any existing backoff
+            still applies.
 
     Example usage:
 
@@ -120,7 +124,7 @@ async def get_retry_limiter(
     # if we are ignoring the backoff data, we should also not increment the backoff
     # when we get another failure - otherwise a server can very quickly reach the
     # maximum backoff even though it might only have been down briefly
-    backoff_on_failure = not ignore_backoff
+    backoff_on_failure = backoff_on_failure and not ignore_backoff
 
     return RetryDestinationLimiter(
         destination=destination,
@@ -212,6 +216,11 @@ class RetryDestinationLimiter:
         self.backoff_on_failure = backoff_on_failure
         self.backoff_on_all_error_codes = backoff_on_all_error_codes
 
+        # Set while it isn't yet known whether the request succeeded, e.g. as the
+        # response body is still to be parsed. Leaving the context without an
+        # exception then does nothing; an exception still counts as a failure.
+        self.defer_success = False
+
         self.notifier = notifier
         self.replication_client = replication_client
 
@@ -266,6 +275,9 @@ class RetryDestinationLimiter:
         previously_failing = bool(self.failure_ts)
 
         if success:
+            if self.defer_success:
+                return
+
             # We connected successfully.
             if not self.retry_interval:
                 return

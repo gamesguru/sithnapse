@@ -1,0 +1,1 @@
+Store event adjacency only in mtxdb's CSR store, require `embedded_db.engine: mtxdb` at startup, and stage edge writes in the persist transaction. Add `scripts-dev/mtxdb/mtxdb_edges_rebuild.py` to rebuild adjacency offline.

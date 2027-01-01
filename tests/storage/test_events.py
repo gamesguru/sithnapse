@@ -22,6 +22,7 @@
 import json
 import logging
 from collections.abc import Iterable
+from typing import Any
 from unittest import mock
 
 from twisted.internet.testing import MemoryReactor
@@ -42,10 +43,25 @@ from synapse.storage.databases.main import (
     state as state_module,
 )
 from synapse.storage.databases.main.embedded_common import Pool, SyncTier
-from synapse.types import StateMap
+from synapse.storage.databases.main.embedded_event_auth_chains import (
+    ClosureCache,
+    get_auth_event_ids_batch,
+    get_stored_closures,
+    resolve_event_ids_to_short_ids,
+    resolve_short_ids_to_event_ids,
+)
+from synapse.storage.databases.main.embedded_event_edges import (
+    purge_event_edges_room,
+    put_event_edges_batch,
+)
+from synapse.storage.databases.main.embedded_event_status import get_event_statuses
+from synapse.synapse_rust import mtxdb_engine
+from synapse.types import JsonDict, StateMap
 from synapse.util.clock import Clock
 
+from tests.storage.event_status import assert_statuses_match_sql
 from tests.test_utils.event_builders import make_test_event, make_test_pdu_event
+from tests.test_utils.event_injection import inject_event
 from tests.unittest import HomeserverTestCase, skip_unless
 from tests.utils import EMBEDDED_DB_ENGINE
 
@@ -73,23 +89,9 @@ class EventsTestCase(HomeserverTestCase):
         proves the embedded-engine fast path is actually taken, not a
         silent SQL fallback.
 
-        Note: `mtxdb_engine.open_client` is backed by a process-global
-        `OnceCell` on the Rust side (one mtxdb handle per process, matching
-        how Synapse itself only ever opens one), so this call is a no-op
-        if any earlier test in this process already opened a client --
-        this test then exercises whatever database is already open, not
-        necessarily `tmpdir`. That's fine here since event_ids are random
-        per test run, but don't rely on this call for real isolation.
+        The test homeserver already has a fresh mtxdb root, so use that root
+        throughout the test. The base case tearDown closes the client.
         """
-        import shutil
-        import tempfile
-
-        from synapse.synapse_rust import mtxdb_engine
-
-        tmpdir = tempfile.mkdtemp(prefix="test-embedded-event-json-")
-        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
-        mtxdb_engine.open_client(tmpdir)
-
         persist_store = self.hs.get_datastores().persist_events
         assert persist_store is not None
         persist_store._embedded_event_json_enabled = True
@@ -119,6 +121,50 @@ class EventsTestCase(HomeserverTestCase):
         event = self.get_success(self._store.get_event(event_id))
         self.assertEqual(event.event_id, event_id)
         self.assertEqual(event.content.get("body"), "hello embedded mtxdb")
+
+    @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
+    def test_persist_writes_auth_edges_to_mtxdb_only(self) -> None:
+        """Persisting state events writes auth edges to mtxdb, not SQL.
+
+        This is the ownership switch: the SQL `event_auth` table is no longer
+        written when the embedded engine is configured, so a missing mtxdb
+        row would mean a committed state event with no auth chain.
+        """
+        persist_store = self.hs.get_datastores().persist_events
+        assert persist_store is not None
+        self.assertTrue(persist_store._embedded_event_json_enabled)
+        engine = persist_store._embedded_db_engine
+        if engine is None:
+            self.skipTest("embedded engine not configured")
+
+        user = self.register_user("auth_edges_user", "pass")
+        token = self.login("auth_edges_user", "pass")
+        room_id = self.helper.create_room_as(user, tok=token)
+
+        state_ids = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state_ids(room_id)
+        )
+        state_event_id = state_ids[(EventTypes.RoomHistoryVisibility, "")]
+        state_event = self.get_success(self._store.get_event(state_event_id))
+        expected_auth_ids = set(state_event.auth_event_ids())
+        self.assertTrue(expected_auth_ids)
+
+        # The SQL table must not receive the new rows any more.
+        sql_rows = self.get_success(
+            self._store.db_pool.simple_select_list(
+                table="event_auth",
+                keyvalues={"room_id": room_id},
+                retcols=("event_id", "auth_id"),
+                desc="test_persist_writes_auth_edges_to_mtxdb_only",
+            )
+        )
+        self.assertEqual(sql_rows, [])
+
+        # The mtxdb outbound edges carry the same direct auth events.
+        actual_auth_ids = get_auth_event_ids_batch(
+            engine, room_id, [state_event_id]
+        ).get(state_event_id)
+        self.assertEqual(actual_auth_ids, expected_auth_ids)
 
     def _check_de_outlier_state_barrier(self, *, publish_at_commit: bool) -> None:
         """De-outliering an already-persisted outlier must schedule an immediate
@@ -191,6 +237,9 @@ class EventsTestCase(HomeserverTestCase):
         for call in outlier_barrier.call_args_list:
             self.assertNotIn(Pool.STATE, call.kwargs.get("pools", []))
 
+        assert_statuses_match_sql(self, self.hs, room_id)
+        self.assertTrue(get_event_statuses([event.event_id])[event.event_id].outlier)
+
         # Now the live copy arrives and de-outliers it. Its embedded mapping
         # must be visible before this returns.
         event.internal_metadata.outlier = False
@@ -212,6 +261,9 @@ class EventsTestCase(HomeserverTestCase):
             mock.patch.object(events_module, "maybe_sync") as de_outlier_barrier,
         ):
             self.get_success(persistence.persist_event(event, live_context))
+
+        assert_statuses_match_sql(self, self.hs, room_id)
+        self.assertFalse(get_event_statuses([event.event_id])[event.event_id].outlier)
 
         if publish_at_commit:
             # The mapping is visible as soon as it is journaled; durability is
@@ -321,13 +373,6 @@ class EventsTestCase(HomeserverTestCase):
         # Nothing is left for the reactor thread.
         self.assertNotIn(("call_after_sync_now", ([Pool.STATE],)), calls)
         self.assertFalse([call for call in calls if call[0] == "call_after_sync_now"])
-        # In the transaction: the barrier is issued before the post-commit
-        # durability marks that the same block registers. (An earlier
-        # `mark_dirty(EVENT_DAG)` is the edge writes' own coalescing.)
-        self.assertLess(
-            calls.index(barriers[0]),
-            calls.index(("call_after_mark_dirty", (Pool.AUTH_CHAIN,))),
-        )
 
     @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
     def test_auth_event_leaves_durability_to_the_coalescer_at_commit(self) -> None:
@@ -343,7 +388,7 @@ class EventsTestCase(HomeserverTestCase):
             publish_at_commit=True, action="join"
         )
 
-        for pool in (Pool.STATE, Pool.AUTH_CHAIN, Pool.EVENT_DAG):
+        for pool in (Pool.STATE, Pool.EVENT_DAG):
             self.assertIn(
                 ("call_after_mark_dirty", (pool,)),
                 calls,
@@ -357,14 +402,14 @@ class EventsTestCase(HomeserverTestCase):
 
     @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
     def test_auth_event_takes_one_in_txn_barrier_by_default(self) -> None:
-        """`always` covers an auth event with one barrier over all three pools."""
+        """`always` covers an auth event with one barrier over both pools."""
         calls, _ = self._persist_message_recording_event_json_sync(
             publish_at_commit=False, action="join"
         )
 
         self.assertEqual(
             [call for call in calls if call[0] == "sync"],
-            [("sync", (Pool.STATE, Pool.AUTH_CHAIN, Pool.EVENT_DAG))],
+            [("sync", (Pool.STATE, Pool.EVENT_DAG))],
         )
         self.assertFalse([call for call in calls if call[0] == "call_after_sync_now"])
 
@@ -482,7 +527,6 @@ class EventsTestCase(HomeserverTestCase):
         path that learns an id (``get_event``) cannot find it.
         """
         self.assertTrue(self._store._embedded_event_json_enabled)
-        namespace = self._store._embedded_db_namespace
         engine = self._store._embedded_db_engine
         user = self.register_user("orphan_json_user", "pass")
         token = self.login("orphan_json_user", "pass")
@@ -514,7 +558,10 @@ class EventsTestCase(HomeserverTestCase):
                 },
             )
             embedded_event_json.put_event_json_batch(
-                engine, namespace, [(event_id, room_id, "{}", body, 1)], sync=False
+                engine,
+                [(event_id, room_id, "{}", body, 1)],
+                sync=False,
+                statuses={event_id: (False, False, False)},
             )
             raise RuntimeError("simulated persist rollback")
 
@@ -525,7 +572,7 @@ class EventsTestCase(HomeserverTestCase):
         self.assertEqual(str(failure.value), "simulated persist rollback")
 
         # The JSON record survives the rollback in mtxdb ...
-        found = embedded_event_json.get_event_json_batch(engine, namespace, [event_id])
+        found = embedded_event_json.get_event_json_batch(engine, [event_id])
         self.assertEqual(found[event_id][1], body)
 
         # ... but is unreachable: with no committed row there is no id for a
@@ -539,15 +586,14 @@ class EventsTestCase(HomeserverTestCase):
         expects the `RuntimeError` when `fail`."""
         persist_store = self.hs.get_datastores().persist_events
         assert persist_store is not None
-        namespace = persist_store._embedded_db_namespace
         room_id = "!staged:test"
 
         def body(txn: LoggingTransaction, **kwargs: object) -> None:
             embedded_event_json.put_event_json_batch(
                 "mtxdb",
-                namespace,
                 [(event_id, room_id, "{}", json.dumps({"body": event_id}), 1)],
                 transaction=kwargs["mtxdb_txn"],  # type: ignore[arg-type]
+                statuses={event_id: (False, False, False)},
             )
             if fail:
                 raise RuntimeError("simulated persist failure")
@@ -560,7 +606,6 @@ class EventsTestCase(HomeserverTestCase):
                 inhibit_local_membership_updates=False,
                 state_delta_for_room=None,
                 new_forward_extremities=None,
-                new_event_links={},
                 sliding_sync_table_changes=None,
             )
 
@@ -578,12 +623,63 @@ class EventsTestCase(HomeserverTestCase):
             else:
                 self.get_success(deferred)
 
+    @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
+    def test_failed_persist_leaves_no_state_group_mapping(self) -> None:
+        """A persist that fails after writing the event's state group must leave
+        neither the mapping nor a reference to the state group."""
+        persist_store = self.hs.get_datastores().persist_events
+        assert persist_store is not None
+        user_id = self.register_user("rollback", "pass")
+        token = self.login("rollback", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=token)
+
+        attempts: list[tuple[str, int]] = []
+        real_store_mappings = persist_store._store_event_state_mappings_txn
+
+        def store_mappings(*args: Any, **kwargs: Any) -> None:
+            self.assertIsNotNone(kwargs["mtxdb_txn"])
+            ((event, context),) = args[1]
+            assert context.state_group is not None
+            attempts.append((event.event_id, context.state_group))
+            real_store_mappings(*args, **kwargs)
+
+        def fail_edges(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("simulated persist failure")
+
+        def count(state_group: int) -> int:
+            return mtxdb_engine.get_state_group_refcounts([state_group])[0]
+
+        with (
+            mock.patch.object(
+                embedded_common, "publishes_at_commit", return_value=True
+            ),
+            mock.patch.object(
+                persist_store, "_store_event_state_mappings_txn", store_mappings
+            ),
+        ):
+            if embedded_common.begin_embedded_transaction() is None:
+                self.skipTest("needs the shared WAL")
+            self.helper.send(room_id, "before", tok=token)
+            _, state_group = attempts[-1]
+            before = count(state_group)
+
+            with mock.patch.object(
+                persist_store, "_persist_event_edges_txn", fail_edges
+            ):
+                self.helper.send(room_id, "fails", tok=token, expect_code=500)
+            failed_id, failed_group = attempts[-1]
+            self.assertEqual(failed_group, state_group)
+            self.assertEqual(mtxdb_engine.get_event_state_groups([failed_id]), [None])
+            self.assertEqual(count(state_group), before)
+
+            sent = self.helper.send(room_id, "works", tok=token)["event_id"]
+            self.assertEqual(mtxdb_engine.get_event_state_groups([sent]), [state_group])
+            self.assertEqual(count(state_group), before + 1)
+
     def _json_present(self, event_id: str) -> bool:
         persist_store = self.hs.get_datastores().persist_events
         assert persist_store is not None
-        found = embedded_event_json.get_event_json_batch(
-            "mtxdb", persist_store._embedded_db_namespace, [event_id]
-        )
+        found = embedded_event_json.get_event_json_batch("mtxdb", [event_id])
         return event_id in found
 
     @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
@@ -618,6 +714,173 @@ class EventsTestCase(HomeserverTestCase):
         self._stage_json_in_persist(committed, fail=False)
         self.assertFalse(self._json_present(failed))
         self.assertTrue(self._json_present(committed))
+
+    def test_message_merging_two_branches_resolves_state_events_only(self) -> None:
+        """A message with two prev events gets the resolution of the state at each.
+
+        The auth difference is worked out from the state events in those state sets.
+        Neither the merging message nor the messages it follows take part in it.
+        """
+        user_id = self.register_user("merger", "pass")
+        token = self.login("merger", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=token, room_version="10")
+        store = self.hs.get_datastores().main
+
+        def inject(
+            prevs: list[str], type: str, content: JsonDict, **kwargs: Any
+        ) -> str:
+            event = self.get_success(
+                inject_event(
+                    self.hs,
+                    prev_event_ids=prevs,
+                    room_id=room_id,
+                    sender=user_id,
+                    type=type,
+                    content=content,
+                    **kwargs,
+                )
+            )
+            # Give the next event a later timestamp.
+            self.reactor.advance(1)
+            return event.event_id
+
+        def message(prevs: list[str], body: str) -> str:
+            return inject(prevs, "m.room.message", {"msgtype": "m.text", "body": body})
+
+        fork = message(
+            list(self.get_success(store.get_latest_event_ids_in_room(room_id))), "fork"
+        )
+
+        # One branch changes the power levels and then the topic. The other changes
+        # the topic later, but under the old power levels, so its topic loses. The
+        # branches are first resolved when the second one arrives, and the result
+        # is cached, so watch from here rather than only around the merge.
+        with mock.patch.object(
+            store,
+            "get_auth_chain_difference_extended",
+            wraps=store.get_auth_chain_difference_extended,
+        ) as difference:
+            power = inject(
+                [fork],
+                "m.room.power_levels",
+                {"users": {user_id: 100}, "events_default": 10},
+                state_key="",
+            )
+            topic_1 = inject([power], "m.room.topic", {"topic": "1"}, state_key="")
+            tip_1 = message([topic_1], "tip 1")
+            topic_2 = inject([fork], "m.room.topic", {"topic": "2"}, state_key="")
+            tip_2 = message([topic_2], "tip 2")
+            merge = message([tip_1, tip_2], "merge")
+
+        difference.assert_called()
+        compared = {
+            event_id
+            for call in difference.call_args_list
+            for state_set in call.args[1]
+            for event_id in state_set
+        }
+        # `topic_2` was still being persisted when the branches were resolved, so the
+        # resolver used the auth events it cites in its place.
+        self.assertLessEqual({power, topic_1}, compared)
+        self.assertFalse(compared & {fork, tip_1, tip_2, merge})
+
+        # Read back through the stored event to state group mapping.
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_state_ids_for_event(merge)
+        )
+        self.assertEqual(state[("m.room.power_levels", "")], power)
+        self.assertEqual(state[("m.room.topic", "")], topic_1)
+
+    def _stored_auth_chains(
+        self, room_id: str, event_ids: list[str]
+    ) -> dict[str, set[str | None]]:
+        """The auth closure in each event's record, as event IDs."""
+        short_ids = resolve_event_ids_to_short_ids("mtxdb", room_id, event_ids)
+        by_short_id = {i: e for i, e in zip(short_ids, event_ids) if i is not None}
+        return {
+            by_short_id[short_id]: set(
+                resolve_short_ids_to_event_ids("mtxdb", room_id, closure)
+            )
+            for short_id, closure in get_stored_closures(
+                "mtxdb", room_id, by_short_id
+            ).items()
+        }
+
+    @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
+    def test_state_events_are_stored_with_their_auth_closure(self) -> None:
+        user_id = self.register_user("closures", "pass")
+        token = self.login("closures", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=token)
+        self.helper.send_state(room_id, "m.room.topic", {"topic": "a"}, tok=token)
+        message_id = self.helper.send(room_id, "hello", tok=token)["event_id"]
+        store = self._store
+
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state_ids(room_id)
+        )
+        state_ids = list(state.values())
+        auth = get_auth_event_ids_batch("mtxdb", room_id, [*state_ids, message_id])
+
+        def chain(event_id: str) -> set[str]:
+            found: set[str] = set()
+            pending = [event_id]
+            while pending:
+                for auth_id in auth[pending.pop()] - found:
+                    if auth_id not in auth:
+                        auth.update(
+                            get_auth_event_ids_batch("mtxdb", room_id, [auth_id])
+                        )
+                    found.add(auth_id)
+                    pending.append(auth_id)
+            return found
+
+        expected = {event_id: chain(event_id) for event_id in state_ids}
+        topic_id = state[("m.room.topic", "")]
+        self.assertGreater(len(expected[topic_id]), 2)
+        # The message has no closure of its own.
+        self.assertEqual(
+            self._stored_auth_chains(room_id, [*state_ids, message_id]), expected
+        )
+
+        # Rewriting the body leaves the closure where it was.
+        def censor(txn: LoggingTransaction) -> None:
+            store._censor_event_txn(txn, topic_id, '{"state_key":""}')
+
+        self.get_success(store.db_pool.runInteraction("censor", censor))
+        found = embedded_event_json.get_event_json_batch("mtxdb", [topic_id])
+        self.assertEqual(found[topic_id][1], '{"state_key":""}')
+        self.assertEqual(
+            self._stored_auth_chains(room_id, [topic_id]),
+            {topic_id: expected[topic_id]},
+        )
+
+        # Rebuild the edges in another order, so that short IDs change hands.
+        everything = sorted(auth)
+        before = resolve_event_ids_to_short_ids("mtxdb", room_id, everything)
+        order = [e for _, e in sorted(zip(before, everything), reverse=True)]
+        purge_event_edges_room(room_id)
+        put_event_edges_batch([(room_id, e, None, sorted(auth[e])) for e in order])
+        after = resolve_event_ids_to_short_ids("mtxdb", room_id, everything)
+        self.assertNotEqual(before, after)
+        self.assertEqual(self._stored_auth_chains(room_id, state_ids), {})
+
+        # A lookup works from the new edges, and stores the closure again.
+        self.assertEqual(
+            self.get_success(store.get_auth_chain_ids(room_id, [topic_id])),
+            expected[topic_id],
+        )
+        self.assertEqual(
+            self._stored_auth_chains(room_id, state_ids),
+            {topic_id: expected[topic_id]},
+        )
+        # Which another process, with nothing cached, reads back.
+        [short_id] = resolve_event_ids_to_short_ids("mtxdb", room_id, [topic_id])
+        assert short_id is not None
+        closure = ClosureCache().get_closure("mtxdb", room_id, short_id)
+        self.assertEqual(
+            set(resolve_short_ids_to_event_ids("mtxdb", room_id, closure)),
+            expected[topic_id],
+        )
 
     def test_get_senders_for_event_ids(self) -> None:
         """Tests the `get_senders_for_event_ids` storage function."""
@@ -676,6 +939,62 @@ class EventsTestCase(HomeserverTestCase):
             self._store.get_senders_for_event_ids(list(event_ids_to_senders.keys()))
         )
         self.assert_dict(event_ids_to_senders, response)
+
+
+class BackwardExtremityTestCase(HomeserverTestCase):
+    servlets = [
+        admin.register_servlets,
+        room.register_servlets,
+        login.register_servlets,
+    ]
+
+    def prepare(
+        self, reactor: MemoryReactor, clock: Clock, homeserver: HomeServer
+    ) -> None:
+        self._store = self.hs.get_datastores().main
+        persist_events_store = self.hs.get_datastores().persist_events
+        assert persist_events_store is not None
+        self._persist_events_store = persist_events_store
+
+    def test_persisting_event_without_prevs_clears_its_backward_extremity(
+        self,
+    ) -> None:
+        """An event with no `prev_events` (a room's create event) that is
+        persisted on its own must be removed from `event_backward_extremities`.
+
+        A child can be persisted before the create event arrives, which records
+        the create event as a gap. Persisting the create event alone yields no
+        new potential extremities, and used to return before the cleanup ran.
+        """
+        user_id = self.register_user("creator", "pass")
+        token = self.login("creator", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=token)
+        create_event = self.get_success(self._store.get_create_event_for_room(room_id))
+        self.assertEqual(create_event.prev_event_ids(), [])
+
+        self.get_success(
+            self._store.db_pool.simple_insert(
+                "event_backward_extremities",
+                {"room_id": room_id, "event_id": create_event.event_id},
+            )
+        )
+
+        self.get_success(
+            self._store.db_pool.runInteraction(
+                "update_backward_extremities",
+                self._persist_events_store._update_backward_extremeties,
+                [create_event],
+            )
+        )
+
+        remaining = self.get_success(
+            self._store.db_pool.simple_select_onecol(
+                "event_backward_extremities",
+                {"room_id": room_id},
+                "event_id",
+            )
+        )
+        self.assertNotIn(create_event.event_id, remaining)
 
 
 class ExtremPruneTestCase(HomeserverTestCase):

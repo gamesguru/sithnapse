@@ -150,6 +150,11 @@ class EventContext(UnpersistedEventContextBase):
     # None here too once no mirror write is pending.
     pending_embedded_hamt_mirror_roots: dict[int, dict[str, Any] | bytes] | None = None
 
+    # The state before this event, when this process built it in memory before
+    # another process has written the state group's mtxdb root. Kept off the
+    # wire: this is only for lookups on the instance that created the context.
+    state_map_before_event: StateMap[str] | None = None
+
     @staticmethod
     def with_state(
         storage: "StorageControllers",
@@ -160,6 +165,7 @@ class EventContext(UnpersistedEventContextBase):
         state_group_deltas: dict[tuple[int, int], StateMap[str]],
         pending_embedded_hamt_mirror_roots: dict[int, dict[str, Any] | bytes]
         | None = None,
+        state_map_before_event: StateMap[str] | None = None,
     ) -> "EventContext":
         return EventContext(
             storage=storage,
@@ -169,6 +175,7 @@ class EventContext(UnpersistedEventContextBase):
             state_group_deltas=state_group_deltas,
             partial_state=partial_state,
             pending_embedded_hamt_mirror_roots=pending_embedded_hamt_mirror_roots,
+            state_map_before_event=state_map_before_event,
         )
 
     @staticmethod
@@ -351,6 +358,10 @@ class EventContext(UnpersistedEventContextBase):
 
         if self.state_group_before_event is None:
             return {}
+        if self.state_map_before_event is not None:
+            if state_filter is None:
+                return dict(self.state_map_before_event)
+            return state_filter.filter_state(self.state_map_before_event)
         return await self._storage.state.get_state_ids_for_group(
             self.state_group_before_event, state_filter
         )
@@ -483,6 +494,7 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
                 partial_state=unpersisted_context.partial_state,
                 state_group_deltas=state_group_deltas,
                 pending_embedded_hamt_mirror_roots=_pending_roots or None,
+                state_map_before_event=unpersisted_context.state_map_before_event,
             )
             events_and_persisted_context.append((event, context))
         return events_and_persisted_context
@@ -603,6 +615,7 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
             state_group_deltas=state_group_deltas,
             partial_state=self.partial_state,
             pending_embedded_hamt_mirror_roots=pending_embedded_hamt_mirror_roots,
+            state_map_before_event=self.state_map_before_event,
         )
 
     def _build_state_group_deltas(self) -> dict[tuple[int, int], StateMap]:

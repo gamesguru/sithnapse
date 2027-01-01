@@ -10,7 +10,6 @@ The engine is opened in a subprocess: mtxdb's binding owns process-global pools.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -53,7 +52,6 @@ class MtxdbGroupCommitTestCase(unittest.TestCase):
                 [sys.executable, "-c", _SCRIPT, store],
                 capture_output=True,
                 text=True,
-                env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
                 timeout=120,
             )
         self.assertEqual(result.returncode, 0, result.stderr[-600:])
@@ -63,8 +61,9 @@ class MtxdbGroupCommitTestCase(unittest.TestCase):
     def test_durable_wait_commits_and_is_counted(self) -> None:
         out = self._run_engine()
 
-        # One target per pool (state, event, edges); zero means no journal.
-        self.assertEqual(len(out["targets"]), 3)
+        # One target per writable physical pool (state, event); zero means no
+        # journal. Edges share the state pool since the layout merge.
+        self.assertEqual(len(out["targets"]), 2)
         self.assertTrue(any(out["targets"]), out["targets"])
 
         blocking = out["after_blocking_wait"]

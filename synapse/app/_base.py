@@ -83,6 +83,8 @@ from synapse.module_api.callbacks.spamchecker_callbacks import load_legacy_spam_
 from synapse.module_api.callbacks.third_party_event_rules_callbacks import (
     load_legacy_third_party_event_rules,
 )
+from synapse.storage.databases.main.embedded_common import engine_closed_for_fork
+from synapse.synapse_rust import close_mtxdb_log
 from synapse.types import ISynapseReactor, StrCollection
 from synapse.util import SYNAPSE_VERSION
 from synapse.util.caches.lrucache import setup_expire_lru_cache_entries
@@ -230,7 +232,8 @@ def start_reactor(
         if print_pidfile:
             print(pid_file)
 
-        daemonize_process(pid_file, logger)
+        with engine_closed_for_fork():
+            daemonize_process(pid_file, logger)
 
     run()
 
@@ -238,10 +241,12 @@ def start_reactor(
 def quit_with_error(error_string: str) -> NoReturn:
     message_lines = error_string.split("\n")
     line_length = min(max(len(line) for line in message_lines), 80) + 2
-    sys.stderr.write("*" * line_length + "\n")
-    for line in message_lines:
-        sys.stderr.write(" %s\n" % (line.rstrip(),))
-    sys.stderr.write("*" * line_length + "\n")
+    # Once logging is set up `sys.stderr` goes to the log; show the operator too.
+    for stream in {sys.stderr, sys.__stderr__ or sys.stderr}:
+        stream.write("*" * line_length + "\n")
+        for line in message_lines:
+            stream.write(" %s\n" % (line.rstrip(),))
+        stream.write("*" * line_length + "\n")
     sys.exit(1)
 
 
@@ -273,6 +278,17 @@ def redirect_stdio_to_logs() -> None:
     print("Redirected stdout/stderr to logs")
 
 
+def _exit_after_failed_start() -> NoReturn:
+    """Write out the logs, then exit without running the exit functions."""
+    try:
+        close_mtxdb_log()
+        logging.shutdown()
+        if sys.__stderr__ is not None:
+            sys.__stderr__.flush()
+    finally:
+        os._exit(1)
+
+
 def register_start(
     hs: "HomeServer", cb: Callable[P, Awaitable], *args: P.args, **kwargs: P.kwargs
 ) -> None:
@@ -288,6 +304,10 @@ def register_start(
     async def wrapper() -> None:
         try:
             await cb(*args, **kwargs)
+        except SystemExit:
+            # From `quit_with_error`. The reactor would swallow it and leave a
+            # process running that never serves anything (see below).
+            _exit_after_failed_start()
         except Exception:
             # previously, we used Failure().printTraceback() here, in the hope that
             # would give better tracebacks than traceback.print_exc(). However, that
@@ -309,7 +329,7 @@ def register_start(
             # it's no use calling sys.exit here, since that just raises a SystemExit
             # exception which is then caught by the reactor, and everything carries
             # on as normal.
-            os._exit(1)
+            _exit_after_failed_start()
 
     clock = hs.get_clock()
     clock.call_when_running(lambda: defer.ensureDeferred(wrapper()))
@@ -674,19 +694,47 @@ async def start(hs: "HomeServer", *, freeze: bool = True) -> None:
     server_name = hs.hostname
     reactor = hs.get_reactor()
 
-    # Fatal precondition for the (not-yet-shipped) release that removes the
-    # SQL event_edges insert -- a no-op today, see
-    # embedded_event_edges.EVENT_EDGES_SQL_INSERT_REMOVED and
-    # res/docs/2026-09-28-event-edges-sql-removal-plan.md's "Blocker 1".
-    from synapse.storage.databases.main.embedded_event_edges import (
-        EventEdgesMigrationIncompleteError,
-        check_event_edges_migration_complete,
+    # Event adjacency now lives only in mtxdb's CSR store: the SQL
+    # `event_edges` path (and its fallback reads) was removed, and ordinary
+    # room creation reads the forward index. Without a store those reads fail
+    # with "mtxdb not opened" at the first event, long after startup. Refuse to
+    # start instead, with the fix in the message.
+    if not hs.config.database.embedded_db_engine:
+        quit_with_error(
+            "embedded_db.engine must be set to 'mtxdb': event adjacency "
+            "lives only in mtxdb's CSR store, and new event bodies and "
+            "event-to-state-group mappings go to the embedded store. SQL "
+            "fallbacks for legacy event JSON and state-group rows remain, "
+            "but event adjacency has no SQL path. Set embedded_db.engine: "
+            "mtxdb and embedded_db.path to a persistent directory."
+        )
+
+    from synapse.storage.databases.main.embedded_event_auth_chains import (
+        AuthChainBackendMismatchError,
+        check_backend as check_auth_chain_backend,
+    )
+    from synapse.storage.databases.main.embedded_event_status import (
+        EventFormatMigrationRequiredError,
+        check_backfill as check_event_status_backfill,
     )
 
     try:
-        await check_event_edges_migration_complete(hs)
-    except EventEdgesMigrationIncompleteError as e:
+        await check_auth_chain_backend(hs)
+    except AuthChainBackendMismatchError as e:
         quit_with_error(str(e))
+
+    try:
+        await check_event_status_backfill(hs)
+    except EventFormatMigrationRequiredError as e:
+        quit_with_error(str(e))
+
+    # A purge deletes from SQL first and then from mtxdb. Finish any which were cut
+    # short before accepting traffic. Only the mtxdb writer can delete; every other
+    # instance has the store open read-only.
+    if hs.get_datastores().state._embedded_db_is_writer:
+        # Failing here is intentional: serving traffic with a purge half done can
+        # expose purged data or race events being stored again.
+        await hs.get_datastores().main.finish_purges()
 
     # We want to use a separate thread pool for the resolver so that large
     # numbers of DNS requests don't starve out other users of the threadpool.

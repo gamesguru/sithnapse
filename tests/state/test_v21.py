@@ -98,7 +98,12 @@ class StateResV21TestCase(unittest.HomeserverTestCase):
             EventTypes.Create,
             "",
             sender=ALICE,
-            content={"creator": ALICE},
+            content={
+                "creator": ALICE,
+                # Without this the create event denotes a v1 room, where Alice
+                # has no implicit creator power.
+                "room_version": RoomVersions.V12.identifier,
+            },
             auth_events=[],
         )
         # 2. Alice joins it.
@@ -263,7 +268,12 @@ class StateResV21TestCase(unittest.HomeserverTestCase):
             EventTypes.Create,
             "",
             sender=ALICE,
-            content={"creator": ALICE},
+            content={
+                "creator": ALICE,
+                # Without this the create event denotes a v1 room, where Alice
+                # has no implicit creator power.
+                "room_version": RoomVersions.V12.identifier,
+            },
             auth_events=[],
         )
         # 2. Alice joins it.
@@ -431,7 +441,7 @@ class StateResV21TestCase(unittest.HomeserverTestCase):
                 resolve_events_with_store(
                     FakeClock(),
                     room_id,
-                    RoomVersions.HydraV11,
+                    RoomVersions.V12,
                     state_maps,
                     event_map=event_map,
                     state_res_store=store,
@@ -503,5 +513,5 @@ class StateResV21TestCase(unittest.HomeserverTestCase):
             pdu["room_id"] = room_id
         return event_from_pdu_json(
             pdu,
-            RoomVersions.HydraV11,
+            RoomVersions.V12,
         )

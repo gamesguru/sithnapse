@@ -11,7 +11,6 @@ subprocess rather than in the trial process.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -37,7 +36,6 @@ class MtxdbLatencyStatsTestCase(unittest.TestCase):
                 [sys.executable, "-c", _SCRIPT, store],
                 capture_output=True,
                 text=True,
-                env=dict(os.environ, SYNAPSE_MTXDB_WAL="1"),
                 timeout=120,
             )
         self.assertEqual(result.returncode, 0, result.stderr[-500:])
@@ -57,5 +55,6 @@ class MtxdbLatencyStatsTestCase(unittest.TestCase):
                     self.assertEqual(len(latency["buckets"]), 6)
                     self.assertEqual(sum(latency["buckets"]), latency["calls"])
 
-        # The edges pool was never touched.
-        self.assertEqual(stats["auth_chain"]["put_many_latency"]["calls"], 0)
+        # Edges share the state pool, so the physical-pool report has no
+        # separate edges counters and cannot double-count State under an alias.
+        self.assertNotIn("auth_chain", stats)

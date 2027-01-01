@@ -22,6 +22,7 @@
 import collections
 import itertools
 import logging
+import time
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -50,6 +51,7 @@ from synapse.api.errors import (
     FederationError,
     FederationPullAttemptBackoffError,
     HttpResponseException,
+    NotFoundError,
     PartialStateConflictError,
     RequestSendFailed,
     SynapseError,
@@ -61,13 +63,14 @@ from synapse.event_auth import (
     check_state_independent_auth_rules,
     validate_event_for_room_version,
 )
-from synapse.events import EventBase
+from synapse.events import EventBase, relation_from_event
 from synapse.events.py_protocol import MSC4242Event, supports_msc4242_state_dag
 from synapse.events.snapshot import (
     EventContext,
     EventPersistencePair,
     UnpersistedEventContextBase,
 )
+from synapse.events.utils import clone_event
 from synapse.federation.federation_client import InvalidResponseError, PulledPduInfo
 from synapse.logging.context import nested_logging_context
 from synapse.logging.opentracing import (
@@ -92,7 +95,12 @@ from synapse.types import (
     get_domain_from_id,
 )
 from synapse.types.state import StateFilter
-from synapse.util.async_helpers import Linearizer, concurrently_execute
+from synapse.util.async_helpers import (
+    Linearizer,
+    concurrently_execute,
+    yieldable_gather_results,
+)
+from synapse.util.caches.expiringcache import ExpiringCache
 from synapse.util.duration import Duration
 from synapse.util.iterutils import batch_iter, partition, sorted_topologically
 from synapse.util.retryutils import NotRetryingDestination
@@ -104,10 +112,107 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The most events a backfilled run may have and still be batched. Persistence
+# commits in chunks of 100 events, so a larger run is not all-or-nothing, and
+# falling back to the serial path after a partial commit would re-process events
+# that were already stored.
+BACKFILL_BATCH_MAX_EVENTS = 100
+
+
+# How long a recent remote lookup result is remembered.
+_FAILED_LOOKUP_TTL_MS = 60 * 1000
+
+# Events we fetch ourselves (to fill a gap, for example) are only sent to push
+# rules if they are at most this old. Filling an old gap can otherwise turn
+# weeks of history into a burst of notifications. This changes nothing else: the
+# events are still soft-fail checked, update room state and reach `/sync`.
+PULLED_EVENT_PUSH_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+
+# How many servers we ask, including the one which sent us the event, before giving
+# up on finding the state before a backfilled event.
+STATE_FALLBACK_MAX_SERVERS = 5
+
+# The most `/state_ids` requests to make to servers other than the sender for one
+# event, however many missing prev events it has.
+STATE_FALLBACK_MAX_REQUESTS = 8
+
+# After this many searches in a room which found nothing, stop asking other servers
+# for a while (`_FAILED_LOOKUP_TTL_MS`). Otherwise a long run of events whose state
+# nobody has would mean asking them all again for every few events.
+STATE_FALLBACK_MAX_FAILURES_PER_ROOM = 3
+
+# Backfill can hold up a client's `/messages` request, so do not wait long for a
+# server which might not have the answer anyway.
+STATE_FALLBACK_TIMEOUT_MS = 10 * 1000
+
+# Do not ask another server once we have spent this long looking for the state before
+# one event.
+STATE_FALLBACK_MAX_DURATION_MS = 30 * 1000
+
+
+# State which decides who may do or see what, or how the room must be handled. We never
+# treat the state of a room as known if one of these is missing from it.
+STATE_WHICH_CONTROLS_ROOM = frozenset(
+    {
+        EventTypes.Create,
+        EventTypes.Member,
+        EventTypes.PowerLevels,
+        EventTypes.JoinRules,
+        EventTypes.ThirdPartyInvite,
+        EventTypes.RoomHistoryVisibility,
+        EventTypes.GuestAccess,
+        EventTypes.ServerACL,
+        EventTypes.RoomEncryption,
+        EventTypes.Tombstone,
+        EventTypes.Retention,
+        EventTypes.RoomPolicy,
+    }
+)
+
+
+class NoStateBeforeEventError(FederationError):
+    """Raised when no server could give us any state before an event.
+
+    This says nothing about whether the event is valid.
+    """
+
+
+class IncompleteStateError(Exception):
+    """Raised when the state before an event could not be fully fetched.
+
+    Accepting the event against the state we did manage to fetch would
+    authorise it against the wrong state, so callers must not degrade to a
+    partial state map when this is raised.
+    """
+
+
+# What can go wrong when asking a server for the state at an event.
+_STATE_LOOKUP_ERRORS = (
+    HttpResponseException,
+    IncompleteStateError,
+    InvalidResponseError,
+    NotRetryingDestination,
+    RequestSendFailed,
+    SynapseError,
+    # From a malformed response.
+    KeyError,
+    TypeError,
+    ValueError,
+)
+
+
 soft_failed_event_counter = Counter(
     "synapse_federation_soft_failed_events_total",
     "Events received over federation that we marked as soft_failed",
     labelnames=[SERVER_NAME_LABEL],
+)
+
+# `outcome` is `recovered` if another server had the state, else `exhausted`.
+state_fallback_counter = Counter(
+    "synapse_federation_backfill_state_fallback_total",
+    "Backfilled events for which we asked other servers for the state before the event",
+    labelnames=["outcome", SERVER_NAME_LABEL],
 )
 
 # Added to debug performance and track progress on optimizations
@@ -191,6 +296,73 @@ class FederationEventHandler:
         self.room_queues: dict[str, list[tuple[EventBase, str]]] = {}
 
         self._room_pdu_linearizer = Linearizer(name="fed_room_pdu", clock=self._clock)
+
+        # Remember, for a short time, the remote lookups that recently failed, so a
+        # burst of events that all need the same unobtainable data does not repeat
+        # the same doomed federation requests once per event.
+        #
+        # (destination, room_id, event_id) of events the remote did not return or
+        # that failed verification.
+        self._unfetchable_events: ExpiringCache[tuple[str, str, str], bool] = (
+            ExpiringCache(
+                cache_name="federation_unfetchable_events",
+                server_name=self.server_name,
+                hs=hs,
+                clock=self._clock,
+                max_len=10000,
+                expiry_ms=_FAILED_LOOKUP_TTL_MS,
+            )
+        )
+        # (destination, room_id, prev_event_id) -> the (state ids, auth chain ids)
+        # a /state_ids call returned. The state after an event never changes, so
+        # reusing the answer is always correct; only the (potentially huge) lists
+        # of IDs are kept, and what we already have is re-checked on every use.
+        self._state_ids_responses: ExpiringCache[
+            tuple[str, str, str], tuple[tuple[str, ...], tuple[str, ...]]
+        ] = ExpiringCache(
+            cache_name="federation_state_ids_responses",
+            server_name=self.server_name,
+            hs=hs,
+            clock=self._clock,
+            max_len=200000,
+            expiry_ms=_FAILED_LOOKUP_TTL_MS,
+            size_callback=lambda v: len(v[0]) + len(v[1]) + 1,
+        )
+        # (destination, room_id, missing prev_event_id) -> the error, where the
+        # destination answered 404 for the state after that event.
+        self._incomplete_state_lookups: ExpiringCache[tuple[str, str, str], str] = (
+            ExpiringCache(
+                cache_name="federation_incomplete_state_lookups",
+                server_name=self.server_name,
+                hs=hs,
+                clock=self._clock,
+                max_len=200000,
+                expiry_ms=_FAILED_LOOKUP_TTL_MS,
+                size_callback=lambda v: len(v) + 1,
+            )
+        )
+        # (room_id, missing prev_event_id) for which every fallback server failed.
+        # Unlike `_incomplete_state_lookups` this includes transient failures: it
+        # only stops us asking them all again for each server we backfill from.
+        self._failed_state_fallbacks: ExpiringCache[tuple[str, str], bool] = (
+            ExpiringCache(
+                cache_name="federation_failed_state_fallbacks",
+                server_name=self.server_name,
+                hs=hs,
+                clock=self._clock,
+                max_len=10000,
+                expiry_ms=_FAILED_LOOKUP_TTL_MS,
+            )
+        )
+        # room_id -> how many recent searches of the fallback servers found nothing.
+        self._failed_state_fallbacks_in_room: ExpiringCache[str, int] = ExpiringCache(
+            cache_name="federation_failed_state_fallbacks_in_room",
+            server_name=self.server_name,
+            hs=hs,
+            clock=self._clock,
+            max_len=10000,
+            expiry_ms=_FAILED_LOOKUP_TTL_MS,
+        )
 
     async def on_receive_pdu(self, origin: str, pdu: EventBase) -> None:
         """Process a PDU received via a federation /send/ transaction
@@ -344,31 +516,67 @@ class FederationEventHandler:
                     logger.info("Found all missing prev_events")
 
             if missing_prevs:
-                # since this event was pushed to us, it is possible for it to
-                # become the only forward-extremity in the room, and we would then
-                # trust its state to be the state for the whole room. This is very
-                # bad. Further, if the event was pushed to us, there is no excuse
-                # for us not to have all the prev_events. (XXX: apart from
-                # min_depth?)
-                #
-                # We therefore reject any such events.
-                logger.warning(
-                    "Rejecting: failed to fetch %d prev events: %s",
-                    len(missing_prevs),
-                    shortstr(missing_prevs),
-                )
-                raise FederationError(
-                    "ERROR",
-                    403,
-                    (
-                        "Your server isn't divulging details about prev_events "
-                        "referenced in this event."
-                    ),
-                    affected=pdu.event_id,
-                )
+                # A forwarded event can legitimately reference a prev_event we
+                # cannot fetch (the remote has lost it, or is withholding it).
+                # For a non-state event we can still keep it: authorise it
+                # against the known prev_events and leave the missing one as a
+                # backward extremity (a forward gap) to be filled by backfill.
+                # State events are rejected because authorising them against a
+                # state that is missing a branch could reset the room state.
+                known_prevs = prevs - missing_prevs
+                if not pdu.is_state() and known_prevs:
+                    logger.warning(
+                        "Accepting %s with %d unfetchable prev_events %s as a "
+                        "forward gap (known prev_events: %s)",
+                        event_id,
+                        len(missing_prevs),
+                        shortstr(missing_prevs),
+                        shortstr(known_prevs),
+                    )
+                    # We are going to build the context from the known prevs
+                    # plus whatever state the remote can still give us.
+                else:
+                    # since this event was pushed to us, it is possible for it to
+                    # become the only forward-extremity in the room, and we would then
+                    # trust its state to be the state for the whole room. This is very
+                    # bad. Further, if the event was pushed to us, there is no excuse
+                    # for us not to have all the prev_events. (XXX: apart from
+                    # min_depth?)
+                    #
+                    # We therefore reject any such events.
+                    logger.warning(
+                        "Rejecting: failed to fetch %d prev events: %s",
+                        len(missing_prevs),
+                        shortstr(missing_prevs),
+                    )
+                    raise FederationError(
+                        "ERROR",
+                        403,
+                        (
+                            "Your server isn't divulging details about prev_events "
+                            "referenced in this event."
+                        ),
+                        affected=pdu.event_id,
+                    )
 
         try:
-            context = await self._state_handler.compute_event_context(pdu)
+            if missing_prevs:
+                # Only reachable for the non-state forward-gap case above.
+                # Ignore a recent failed pull for the missing prev: by
+                # definition it could not be fetched, and we are explicitly
+                # accepting the event against the prevs we do have. Tolerate
+                # the failed state lookup at that unfetchable prev, while still
+                # requiring any state the remote does return to be complete:
+                # withholding state events needed for auth must not pass.
+                context = await self._compute_event_context_with_maybe_missing_prevs(
+                    origin,
+                    pdu,
+                    ignore_pull_backoff=True,
+                    require_complete_state=True,
+                    tolerate_unfetchable_prevs=True,
+                )
+            else:
+                context = await self._state_handler.compute_event_context(pdu)
             await self._process_received_pdu(origin, pdu, context)
         except PartialStateConflictError:
             # The room was un-partial stated while we were processing the PDU.
@@ -377,7 +585,16 @@ class FederationEventHandler:
                 "Room %s was un-partial stated while processing the PDU, trying again.",
                 room_id,
             )
-            context = await self._state_handler.compute_event_context(pdu)
+            if missing_prevs:
+                context = await self._compute_event_context_with_maybe_missing_prevs(
+                    origin,
+                    pdu,
+                    ignore_pull_backoff=True,
+                    require_complete_state=True,
+                    tolerate_unfetchable_prevs=True,
+                )
+            else:
+                context = await self._state_handler.compute_event_context(pdu)
             await self._process_received_pdu(origin, pdu, context)
 
     async def try_on_receive_pdu_batch(
@@ -386,11 +603,10 @@ class FederationEventHandler:
         """Persist a simple contiguous run of inbound PDUs in one batch.
 
         The inbound federation staging queue normally hands us one PDU at a time.
-        That is necessary for state events, forks, and missing prev-events, but it
-        turns a burst of ordinary timeline events into one replication request per
-        event. A run of non-state events with one predecessor each has identical
-        state before and after every event, so its contexts can safely share the
-        first event's state group and be persisted together.
+        That is necessary for state events and arbitrary forks, but it turns a
+        burst of ordinary timeline events into one replication request per event.
+        A linear run of non-state events can share the first event's state group
+        when any additional predecessors are confirmed unavailable remotely.
 
         Return ``False`` when the run is not exactly that shape. The caller must
         then use ``on_receive_pdu`` for its normal conservative handling.
@@ -408,7 +624,7 @@ class FederationEventHandler:
             event.room_id != room_id
             or event.is_state()
             or event_origin != origin
-            or set(event.prev_event_ids()) != {previous.event_id}
+            or previous.event_id not in event.prev_event_ids()
             for (_, previous), (event_origin, event) in zip(pdus, pdus[1:])
         ):
             return False
@@ -435,14 +651,117 @@ class FederationEventHandler:
             except SynapseError:
                 return False
 
-        # The first event must have all of its real predecessors already present.
-        # Subsequent predecessors are the preceding events in this batch.
+        # The first event needs a known predecessor to anchor its state. Each
+        # later event must extend the previous event in this run.
         first_prevs = set(first_event.prev_event_ids())
-        if first_prevs - await self._store.have_events_in_timeline(first_prevs):
+        seen_first_prevs = await self._store.have_events_in_timeline(first_prevs)
+        first_missing_prevs = first_prevs - seen_first_prevs
+        if len(first_missing_prevs) > 1 or not seen_first_prevs:
             return False
 
+        # An unavailable parent per event is common when a remote forwards
+        # events with open gaps. Probe these independently before sharing state
+        # across the run; if any parent or its state can be recovered, use the
+        # normal per-event path instead.
+        gap_parents: list[tuple[EventBase, str]] = [
+            (first_event, prev) for prev in first_missing_prevs
+        ]
+        preceding_ids = {first_event.event_id}
+        for _, event in pdus[1:]:
+            unknown_prevs = set(event.prev_event_ids()) - preceding_ids
+            if len(unknown_prevs) > 1:
+                return False
+            gap_parents.extend((event, prev) for prev in unknown_prevs)
+            preceding_ids.add(event.event_id)
+
+        if gap_parents:
+            gap_parent_ids = {prev for _, prev in gap_parents}
+            if await self._store.have_events_in_timeline(gap_parent_ids):
+                return False
+
+            min_depth = await self._store.get_min_depth(room_id)
+            latest = set(await self._store.get_latest_event_ids_in_room(room_id))
+            latest.update(seen_first_prevs)
+
+            async def parent_is_unavailable(
+                event: EventBase, missing_prev: str
+            ) -> bool:
+                if min_depth is not None and event.depth > min_depth:
+                    try:
+                        recovered = await self._federation_client.get_missing_events(
+                            origin,
+                            room_id,
+                            earliest_events_ids=list(latest),
+                            latest_events=[event],
+                            limit=10,
+                            min_depth=min_depth,
+                            timeout=60000,
+                        )
+                    except Exception:
+                        recovered = []
+                    # The answer is a capped breadth-first walk, so it only
+                    # proves the parent is reachable if it contains that parent.
+                    if any(e.event_id == missing_prev for e in recovered):
+                        return False
+
+                try:
+                    if (
+                        await self._federation_client.get_pdu(
+                            [origin], missing_prev, event.room_version, timeout=10000
+                        )
+                        is not None
+                    ):
+                        return False
+                except Exception:
+                    pass
+
+                try:
+                    await self._federation_client.get_room_state_ids(
+                        origin, room_id, event_id=missing_prev
+                    )
+                except HttpResponseException as e:
+                    # The remote cannot serve state for this parent. A 4xx is a
+                    # genuine gap; 5xx is transient and could recover.
+                    return 400 <= e.code < 500
+                except FederationError:
+                    # The remote cannot serve state for this parent, so it is a
+                    # genuine gap.
+                    return True
+                except (RequestSendFailed, NotRetryingDestination, TimeoutError):
+                    # The lookup failed transiently: we cannot prove the parent
+                    # is unavailable or that batching may share this state.
+                    # Decline the fast path so the per-event path retries it.
+                    return False
+                except Exception:
+                    return False
+                return False
+
+            if not all(
+                await yieldable_gather_results(
+                    lambda pair: parent_is_unavailable(*pair), gap_parents
+                )
+            ):
+                return False
+
         async def build_contexts() -> list[EventPersistencePair]:
-            first_context = await self._state_handler.compute_event_context(first_event)
+            if first_missing_prevs:
+                # Every gap parent was just confirmed unavailable above, so
+                # this is the same forward gap `on_receive_pdu` accepts:
+                # tolerate the state lookup at a parent we know is gone, but
+                # still fail if the remote returns state events it withholds.
+                first_context = (
+                    await self._compute_event_context_with_maybe_missing_prevs(
+                        origin,
+                        first_event,
+                        ignore_pull_backoff=True,
+                        require_complete_state=True,
+                        tolerate_unfetchable_prevs=True,
+                    )
+                )
+            else:
+                first_context = await self._state_handler.compute_event_context(
+                    first_event
+                )
             if first_context.rejected or first_context.state_group is None:
                 # A rejected event has no meaningful state group to share.
                 raise ValueError("cannot batch a rejected or outlier event")
@@ -1012,6 +1331,12 @@ class FederationEventHandler:
         if not prevs - seen:
             return
 
+        # The prev_events of the pushed event that we already have. If there
+        # are none, the event is only connected to us through the remote's
+        # answer, so an empty/truncated answer must reject it rather than be
+        # worked around (see the direct-fetch fallback below).
+        known_prevs = prevs & seen
+
         latest_frozen = await self._store.get_latest_event_ids_in_room(room_id)
 
         # We add the prev events that we have seen to the latest
@@ -1072,25 +1397,169 @@ class FederationEventHandler:
         #
         # All that said: Let's try increasing the timeout to 60s and see what happens.
 
-        try:
-            missing_events = await self._federation_client.get_missing_events(
-                origin,
-                room_id,
-                earliest_events_ids=list(latest),
-                latest_events=[pdu],
-                limit=10,
-                min_depth=min_depth,
-                timeout=60000,
-            )
-        except (RequestSendFailed, HttpResponseException, NotRetryingDestination) as e:
-            # We failed to get the missing events, but since we need to handle
-            # the case of `get_missing_events` not returning the necessary
-            # events anyway, it is safe to simply log the error and continue.
-            logger.warning("Failed to get prev_events: %s", e)
-            return
+        # The first request is about the pushed event itself; the remote walks
+        # back from it. If that answer was capped we continue from the oldest
+        # events it contained.
+        frontier = {pdu.event_id}
+        walked_from: set[str] = set(frontier)
+        fetched_ids: set[str] = set()
+        limit = 10
+        first_request = True
+        for _ in range(10):
+            if not frontier:
+                break
 
-        logger.info("Got %d prev_events", len(missing_events))
-        await self._process_pulled_events(origin, missing_events, backfilled=False)
+            try:
+                missing_events = await self._federation_client.get_missing_events(
+                    origin,
+                    room_id,
+                    earliest_events_ids=list(latest),
+                    latest_events=([pdu.event_id] if first_request else list(frontier)),
+                    limit=limit,
+                    min_depth=min_depth,
+                    timeout=60000,
+                )
+                first_request = False
+            except (
+                RequestSendFailed,
+                HttpResponseException,
+                NotRetryingDestination,
+            ) as e:
+                # We failed to get the missing events, but since we need to handle
+                # the case of `get_missing_events` not returning the necessary
+                # events anyway, it is safe to simply log the error and continue.
+                logger.warning("Failed to get prev_events: %s", e)
+                break
+
+            # A capped answer may have been cut short, so walking further back
+            # with its oldest predecessors is warranted. A shorter answer is the
+            # remote's complete response for this frontier; asking again would
+            # walk past where it intended to stop (and some servers treat the
+            # request as a distinct query whose exact arguments matter).
+            answer_was_capped = len(missing_events) == limit
+
+            # The remote may include events it already sent us. Skip repeats so
+            # that a truncated answer can't loop forever.
+            missing_events = [
+                e for e in missing_events if e.event_id not in fetched_ids
+            ]
+            logger.info("Got %d prev_events", len(missing_events))
+            if not missing_events:
+                break
+
+            await self._process_pulled_events(origin, missing_events, backfilled=False)
+            fetched_ids.update(e.event_id for e in missing_events)
+
+            # If any of this batch could not be persisted, the chain is broken at
+            # this point (for example the batch's oldest event still has a parent
+            # the remote cannot serve). Walking further back cannot fix that and
+            # only spends time on events which will be rejected for the same
+            # reason, so leave the rest to backfill.
+            persisted_events = await self._store.have_events_in_timeline(
+                [e.event_id for e in missing_events]
+            )
+            if len(persisted_events) < len(missing_events):
+                logger.info(
+                    "Stopping /get_missing_events walk for %s: only %d of %d "
+                    "events in the batch could be persisted",
+                    event_id,
+                    len(persisted_events),
+                    len(missing_events),
+                )
+                break
+
+            if not answer_was_capped:
+                break
+
+            # A capped run of state events does not need to be walked further.
+            # We already resolved the state at the oldest event's missing
+            # parent, and that snapshot summarises every state event before it.
+            # Continuing would replay the room's whole state history through
+            # /get_missing_events (and /state for each batch) before the event
+            # which triggered this walk can be persisted.
+            if all(event.is_state() for event in missing_events):
+                break
+
+            # The answer is capped, so the oldest events in this batch may still
+            # have predecessors we need. Keep asking with those as the latest
+            # events until we reach events we already have (or the remote stops
+            # making progress).
+            candidate_prevs: set[str] = set()
+            for event in missing_events:
+                candidate_prevs.update(
+                    p for p in event.prev_event_ids() if p not in latest
+                )
+            candidate_prevs -= fetched_ids
+            have = await self._store.have_events_in_timeline(candidate_prevs)
+            unseen_prevs = candidate_prevs - have
+            # /get_missing_events never returns its `latest_events`, so asking
+            # with the unseen parents themselves could not return them. Seed the
+            # next request with the children that name them instead. The
+            # children are not added to `latest`, so the remote may re-send them
+            # but must walk on to the parents; skip ones we already walked from.
+            frontier = {
+                event.event_id
+                for event in missing_events
+                if event.event_id not in walked_from
+                and not unseen_prevs.isdisjoint(event.prev_event_ids())
+            }
+            walked_from.update(frontier)
+
+        # Some servers answer /get_missing_events with a truncated batch even
+        # though they can serve the remaining prev_events via /event. When the
+        # pushed event is also anchored to a prev_event we already have, fetch
+        # those directly rather than rejecting the event. This mirrors what
+        # /backfill would do.
+        #
+        # An event whose only connections are remote-supplied gets no such
+        # benefit: if the remote answers with nothing, it is deliberately
+        # withholding the event's history, and chasing the individual event
+        # behind its back would accept a PDU it meant us to drop (and can
+        # stall on peers that do not implement /event at all).
+        seen = await self._store.have_events_in_timeline(prevs)
+        still_missing = prevs - seen - fetched_ids
+        if still_missing and known_prevs:
+            logger.info(
+                "Fetching %d prev_events directly from %s: %s",
+                len(still_missing),
+                origin,
+                shortstr(still_missing),
+            )
+            room_version = await self._store.get_room_version(room_id)
+            fetched_pdus = []
+            for prev_event_id in still_missing:
+                try:
+                    pulled = await self._federation_client.get_pdu(
+                        [origin], prev_event_id, room_version, timeout=10000
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to fetch prev_event %s directly from %s: %s",
+                        prev_event_id,
+                        origin,
+                        e,
+                    )
+                    continue
+                if pulled is None:
+                    continue
+                if (
+                    pulled.pdu.event_id != prev_event_id
+                    or pulled.pdu.room_id != room_id
+                ):
+                    logger.warning(
+                        "Ignoring %s from %s: asked for %s in %s",
+                        pulled.pdu.event_id,
+                        origin,
+                        prev_event_id,
+                        room_id,
+                    )
+                    continue
+                fetched_pdus.append(pulled.pdu)
+
+            if fetched_pdus:
+                await self._process_pulled_events(
+                    origin, fetched_pdus, backfilled=False
+                )
 
     @trace
     async def _process_pulled_events(
@@ -1188,6 +1657,17 @@ class FederationEventHandler:
             # the next event we're going to process.
             sorted_events = sorted(new_events, key=lambda x: x.depth)
 
+            if len(sorted_events) > 1 and (
+                await self._try_process_backfilled_events_as_batch(
+                    origin, sorted_events
+                )
+                if backfilled
+                else await self._try_process_pulled_events_as_batch(
+                    origin, sorted_events
+                )
+            ):
+                return
+
             # Backfilled events are persisted without recalculating the current state,
             # which is right for the room DAG but not always for the state DAG. Backfill
             # can teach us about state events we have never seen, which then belong on
@@ -1240,8 +1720,17 @@ class FederationEventHandler:
             )
         )
 
+        if backfilled:
+            # Those after such an event need the state there, so they go with it.
+            event_ids_to_retry = set(event_ids_with_failed_pull_attempts)
+            for event in sorted(new_events, key=lambda x: x.depth):
+                if not event_ids_to_retry.isdisjoint(event.prev_event_ids()):
+                    event_ids_to_retry.add(event.event_id)
+        else:
+            event_ids_to_retry = event_ids_with_failed_pull_attempts
+
         events_with_failed_pull_attempts, fresh_events = partition(
-            new_events, lambda e: e.event_id in event_ids_with_failed_pull_attempts
+            new_events, lambda e: e.event_id in event_ids_to_retry
         )
         set_tag(
             SynapseTags.FUNC_ARG_PREFIX + "events_with_failed_pull_attempts",
@@ -1260,19 +1749,310 @@ class FederationEventHandler:
             str(len(fresh_events)),
         )
 
-        # Process previously failed backfill events in the background to not waste
-        # time on something that is likely to fail again.
-        if len(events_with_failed_pull_attempts) > 0:
-            self.hs.run_as_background_process(
-                "_process_new_pulled_events_with_failed_pull_attempts",
-                _process_new_pulled_events,
-                events_with_failed_pull_attempts,
+        try:
+            # We can optimistically try to process and wait for the event to be fully
+            # persisted if we've never tried before.
+            if len(fresh_events) > 0:
+                await _process_new_pulled_events(fresh_events)
+        finally:
+            # Process previously failed backfill events in the background to not waste
+            # time on something that is likely to fail again. This is last because the
+            # fresh events may be the history which they were missing.
+            if len(events_with_failed_pull_attempts) > 0:
+                self.hs.run_as_background_process(
+                    "_process_new_pulled_events_with_failed_pull_attempts",
+                    _process_new_pulled_events,
+                    events_with_failed_pull_attempts,
+                )
+
+    async def _try_process_pulled_events_as_batch(
+        self, origin: str, events: list[EventBase]
+    ) -> bool:
+        """Persist a linear run of pulled live events in one go.
+
+        A capped `/get_missing_events` answer is a contiguous run of ancestors.
+        Each event in the run usually has one predecessor inside the run and one
+        predecessor which is a gap the remote cannot serve. Processing them one
+        at a time asks the remote for that gap's state for every event, even
+        though the run is non-state and therefore has exactly one state before
+        and after all of it. Computing the first event's context once and
+        sharing it removes those repeated round trips.
+
+        Returns `False` (without persisting anything) unless the run is exactly
+        that shape, so the caller can fall back to the normal per-event path.
+        """
+        first = events[0]
+        room_id = first.room_id
+
+        if first.is_state():
+            return False
+
+        # The serial path sanity-checks every pulled event; do the same for the
+        # whole run, including the first PDU, and let the serial path handle
+        # (and record) any failure.
+        for event in events:
+            try:
+                self._sanity_check_event(event)
+            except SynapseError:
+                return False
+
+        for previous, event in zip(events, events[1:]):
+            if (
+                event.room_id != room_id
+                or event.is_state()
+                or event.internal_metadata.is_outlier()
+                or previous.event_id not in event.prev_event_ids()
+                # One predecessor in the run, at most one gap parent.
+                or len(event.prev_event_ids()) > 2
+            ):
+                return False
+
+        # A later event may only reference other events whose state is already
+        # represented by the first event's context: earlier members of this run
+        # (all non-state) and the first event's own predecessors. Other known
+        # predecessors have state that would have to be resolved separately.
+        # An unresolved predecessor is allowed only when the remote confirms it
+        # cannot serve its state (i.e. it really is the gap this run bridges).
+        preceding_ids = {first.event_id}
+        preceding_ids.update(event.event_id for event in events[1:-1])
+        accounted_prevs = set(first.prev_event_ids()) | preceding_ids
+        extra_prevs = {
+            prev
+            for previous, event in zip(events, events[1:])
+            for prev in event.prev_event_ids()
+            if prev != previous.event_id
+        }
+        unaccounted_prevs = extra_prevs - accounted_prevs
+        if unaccounted_prevs:
+            if await self._store.have_events_in_timeline(unaccounted_prevs):
+                return False
+
+            async def gap_parent_is_unavailable(prev: str) -> bool:
+                try:
+                    await self._federation_client.get_room_state_ids(
+                        origin, room_id, event_id=prev
+                    )
+                except HttpResponseException as e:
+                    # A 4xx means the remote refuses to serve this parent, so
+                    # it really is the gap this run bridges. 5xx is transient.
+                    return 400 <= e.code < 500
+                except (RequestSendFailed, NotRetryingDestination, TimeoutError):
+                    # Transient failure: let the per-event path retry it.
+                    return False
+                except FederationError:
+                    # The remote cannot serve state for this parent, so it is a
+                    # gap rather than a state-bearing branch.
+                    return True
+                except Exception:
+                    return False
+                else:
+                    # The parent has state of its own, which is not part of the
+                    # first event's context.
+                    return False
+
+            if not all(
+                await yieldable_gather_results(
+                    gap_parent_is_unavailable, unaccounted_prevs
+                )
+            ):
+                return False
+
+        try:
+            first_context = await self._compute_event_context_with_maybe_missing_prevs(
+                origin,
+                first,
+                ignore_pull_backoff=True,
+                require_complete_state=False,
+                tolerate_unfetchable_prevs=True,
+            )
+        except Exception:
+            return False
+
+        if first_context.rejected or first_context.state_group is None:
+            return False
+
+        # Non-state events do not change the room state, so the state after the
+        # first event is the state before every later event in the run.
+        event_and_contexts: list[EventPersistencePair] = [(first, first_context)]
+        event_and_contexts.extend(
+            (
+                event,
+                EventContext.with_state(
+                    storage=self._storage_controllers,
+                    state_group=first_context.state_group,
+                    state_group_before_event=first_context.state_group,
+                    state_delta_due_to_event={},
+                    partial_state=first_context.partial_state,
+                    state_group_deltas={},
+                ),
+            )
+            for event in events[1:]
+        )
+
+        try:
+            for event, context in event_and_contexts:
+                await self._check_event_auth(origin, event, context)
+                if context.rejected:
+                    return False
+                await self._check_for_soft_fail(event, context=context, origin=origin)
+        except Exception:
+            return False
+
+        min_depth = await self._store.get_min_depth(room_id)
+        push_action_events = [
+            (event, context)
+            for event, context in event_and_contexts
+            if not context.rejected
+            and (min_depth is None or min_depth <= event.depth)
+            and not self._is_too_old_to_push(event)
+        ]
+        if push_action_events:
+            await self._bulk_push_rule_evaluator.action_for_events_by_user(
+                push_action_events
             )
 
-        # We can optimistically try to process and wait for the event to be fully
-        # persisted if we've never tried before.
-        if len(fresh_events) > 0:
-            await _process_new_pulled_events(fresh_events)
+        try:
+            await self.persist_events_and_notify(room_id, event_and_contexts)
+        except Exception:
+            # Clear staged push actions for the events that were not committed.
+            # Events from chunks that did commit have already consumed theirs.
+            event_ids = [event.event_id for event, _ in event_and_contexts]
+            try:
+                committed = await self._store.have_events_in_timeline(event_ids)
+            except Exception:
+                committed = set()
+            for event_id in event_ids:
+                if event_id not in committed:
+                    await self._store.remove_push_actions_from_staging(event_id)
+            raise
+
+        for event, _ in event_and_contexts:
+            try:
+                await self._handle_encrypted_event(event)
+            except Exception:
+                logger.exception(
+                    "Failed to handle encrypted event %s after batch persistence",
+                    event.event_id,
+                )
+
+        return True
+
+    async def _try_process_backfilled_events_as_batch(
+        self, origin: str, events: list[EventBase]
+    ) -> bool:
+        """Persist a linear run of backfilled events with one shared context.
+
+        Processing a backfilled run one event at a time computes the state before
+        every event (`_compute_event_context_with_maybe_missing_prevs`) although
+        the run is non-state: the state after each event is the state before the
+        next, so the whole run shares one state group. This computes the first
+        event's context the usual way and reuses it, then persists the run with
+        a single `persist_events_and_notify`.
+
+        This reproduces the serial backfill path exactly, never anything weaker:
+        no soft-fail check, no push actions, `backfilled=True` persistence, and no
+        post-persist handling.
+
+        Returns `False`, having persisted nothing, unless the run is a linear
+        chain of non-state events without any other parents, so the caller can fall
+        back to the per-event path.
+        """
+        first = events[0]
+        room_id = first.room_id
+
+        if (
+            len(events) > BACKFILL_BATCH_MAX_EVENTS
+            or first.is_state()
+            or first.room_version.msc4242_state_dags
+        ):
+            return False
+
+        for event in events:
+            try:
+                self._sanity_check_event(event)
+            except SynapseError:
+                # The serial path records the failed pull attempt.
+                return False
+            # A redaction can affect the state content produced by the
+            # per-event context computation. Keep it on the serial path until
+            # the batch context carries that delta explicitly.
+            if event.type == EventTypes.Redaction:
+                return False
+
+        for previous, event in zip(events, events[1:]):
+            if (
+                event.room_id != room_id
+                or event.is_state()
+                or event.internal_metadata.is_outlier()
+                or previous.event_id not in event.prev_event_ids()
+            ):
+                return False
+
+        # The state at any other parent would have to be resolved into the event's
+        # context, whether or not we have that parent. Only the serial path does
+        # that, or finds that there is no state to be had.
+        accounted = {event.event_id for event in events}
+        accounted.update(first.prev_event_ids())
+        if any(
+            prev not in accounted
+            for event in events[1:]
+            for prev in event.prev_event_ids()
+        ):
+            return False
+
+        try:
+            first_context = await self._compute_event_context_with_maybe_missing_prevs(
+                origin,
+                first,
+                require_complete_state=False,
+                ask_other_servers=True,
+            )
+        except Exception:
+            return False
+
+        if (
+            first_context.rejected
+            or first_context.state_group is None
+            or first_context.partial_state
+        ):
+            return False
+
+        event_and_contexts: list[EventPersistencePair] = [(first, first_context)]
+        event_and_contexts.extend(
+            (
+                event,
+                EventContext.with_state(
+                    storage=self._storage_controllers,
+                    state_group=first_context.state_group,
+                    state_group_before_event=first_context.state_group,
+                    state_delta_due_to_event={},
+                    partial_state=False,
+                    state_group_deltas={},
+                ),
+            )
+            for event in events[1:]
+        )
+
+        try:
+            for event, context in event_and_contexts:
+                await self._check_event_auth(origin, event, context)
+                if context.rejected:
+                    return False
+        except Exception:
+            return False
+
+        try:
+            await self.persist_events_and_notify(
+                room_id, event_and_contexts, backfilled=True
+            )
+        except (FederationError, PartialStateConflictError):
+            # Let the serial path isolate the failing event and record its pull
+            # attempt, or recompute the context if the room was un-partial
+            # stated since the first event's context was built. The batch
+            # contains at most one backfill response, and persistence is
+            # transactional, so retrying the serial path is safe.
+            return False
+        return True
 
     @trace
     @tag_args
@@ -1333,19 +2113,32 @@ class FederationEventHandler:
         try:
             try:
                 context = await self._compute_event_context_with_maybe_missing_prevs(
-                    origin, event
+                    origin,
+                    event,
+                    require_complete_state=False,
+                    # As for a pushed event: a state event which was authorised
+                    # without the state of a branch could reset the room's state.
+                    tolerate_unfetchable_prevs=not event.is_state(),
+                    ask_other_servers=backfilled,
                 )
                 await self._process_received_pdu(
                     origin,
                     event,
                     context,
                     backfilled=backfilled,
+                    pulled=True,
                 )
             except PartialStateConflictError:
                 # The room was un-partial stated while we were processing the event.
                 # Try once more, with full state this time.
                 context = await self._compute_event_context_with_maybe_missing_prevs(
-                    origin, event
+                    origin,
+                    event,
+                    require_complete_state=False,
+                    # As for a pushed event: a state event which was authorised
+                    # without the state of a branch could reset the room's state.
+                    tolerate_unfetchable_prevs=not event.is_state(),
+                    ask_other_servers=backfilled,
                 )
 
                 # We ought to have full state now, barring some unlikely race where we left and
@@ -1361,6 +2154,7 @@ class FederationEventHandler:
                     event,
                     context,
                     backfilled=backfilled,
+                    pulled=True,
                 )
         except FederationPullAttemptBackoffError as exc:
             # Log a warning about why we failed to process the event (the error message
@@ -1379,6 +2173,17 @@ class FederationEventHandler:
                 event.room_id, event_id, str(e)
             )
 
+            if backfilled and isinstance(e, NoStateBeforeEventError):
+                try:
+                    await self._store_backfilled_event_without_state(origin, event)
+                except Exception:
+                    # The failed attempt is recorded, so we will try again.
+                    logger.warning(
+                        "Unable to keep event %s as an outlier",
+                        event_id,
+                        exc_info=True,
+                    )
+
             if e.code == 403:
                 logger.warning("Pulled event %s failed history check.", event_id)
             else:
@@ -1386,7 +2191,14 @@ class FederationEventHandler:
 
     @trace
     async def _compute_event_context_with_maybe_missing_prevs(
-        self, dest: str, event: EventBase
+        self,
+        dest: str,
+        event: EventBase,
+        *,
+        ignore_pull_backoff: bool = False,
+        require_complete_state: bool = True,
+        tolerate_unfetchable_prevs: bool = False,
+        ask_other_servers: bool = False,
     ) -> EventContext:
         """Build an EventContext structure for a non-outlier event whose prev_events may
         be missing.
@@ -1415,6 +2227,25 @@ class FederationEventHandler:
             dest: the remote server to ask for state at the missing prevs. Typically,
                 this will be the server we got `event` from.
             event: an event to check for missing prevs.
+            require_complete_state: If True, fail when the remote's state at a
+                missing prev_event cannot be fully fetched. This is the safe
+                default for a *pushed* event: accepting it against a state the
+                remote withheld could let it pass auth the real state would
+                reject. Pulled events (``/get_missing_events`` and backfill)
+                pass False: state events which can't be fetched or verified are
+                left out of the state.
+            tolerate_unfetchable_prevs: If True, a failed state lookup at a
+                missing prev_event (for example because the prev_event itself
+                is an unavailable forward gap) is tolerated by resolving
+                against the states we do have. Never set this for a state event.
+                This is separate from
+                ``require_complete_state``: a state response that lists state
+                events the remote then withholds still fails when complete
+                state is required.
+            ask_other_servers: If True, require the whole state at every missing
+                prev_event, or before the event itself, and ask other servers in the
+                room for what `dest` does not have. Only for backfill: this can be
+                slow, and the event can be fetched again later if nobody has it.
 
         Returns:
             The event context.
@@ -1423,6 +2254,8 @@ class FederationEventHandler:
             FederationPullAttemptBackoffError if we are are deliberately not attempting
                 to pull one of the given event's `prev_event`s over federation because
                 we've already done so recently and are backing off.
+            NoStateBeforeEventError if there is no state to be had at any of the
+                `prev_event`s or, with `ask_other_servers`, not at all of them.
             FederationError if we fail to get the state from the remote server after any
                 missing `prev_event`s.
         """
@@ -1437,7 +2270,9 @@ class FederationEventHandler:
         # try it again so soon. Since we have to fetch all of the prev_events, we can
         # bail early here if we find any to ignore.
         prevs_with_pull_backoff = (
-            await self._store.get_event_ids_to_not_pull_from_backoff(
+            {}
+            if ignore_pull_backoff
+            else await self._store.get_event_ids_to_not_pull_from_backoff(
                 room_id, missing_prevs
             )
         )
@@ -1485,6 +2320,8 @@ class FederationEventHandler:
 
             # state_maps is a list of mappings from (type, state_key) to event_id
             state_maps: list[StateMap[str]] = []
+            # Where we do not know the state yet.
+            unknown_prevs: set[str] = set()
 
             # Ask the remote server for the states we don't
             # know about
@@ -1497,14 +2334,78 @@ class FederationEventHandler:
                 )
 
                 with nested_logging_context(missing_prev):
+                    require_complete = require_complete_state and not partial_state
+                    lookup_key = (dest, room_id, missing_prev)
+                    # The remote recently told us, with a 404, that it has no
+                    # state there. Every event sharing this parent would get
+                    # the same answer, so do not ask again.
+                    known_missing = self._incomplete_state_lookups.get(lookup_key)
+                    if known_missing is not None:
+                        if not (tolerate_unfetchable_prevs or ask_other_servers):
+                            raise IncompleteStateError(known_missing)
+                        logger.info(
+                            "Skipping state lookup for missing prev_event %s from "
+                            "%s, which recently had no state there: %s",
+                            missing_prev,
+                            dest,
+                            known_missing,
+                        )
+                        unknown_prevs.add(missing_prev)
+                        continue
+
                     # note that if any of the missing prevs share missing state or
                     # auth events, the requests to fetch those events are deduped
                     # by the get_pdu_cache in federation_client.
-                    remote_state_map = (
-                        await self._get_state_ids_after_missing_prev_event(
-                            dest, room_id, missing_prev
+                    try:
+                        remote_state_map = (
+                            await self._get_state_ids_after_missing_prev_event(
+                                dest,
+                                room_id,
+                                missing_prev,
+                                require_complete_state=(
+                                    require_complete or ask_other_servers
+                                ),
+                                allow_wrongly_signed=ask_other_servers,
+                            )
                         )
-                    )
+                        if ask_other_servers:
+                            self._check_state_has_create_event(remote_state_map)
+                    except IncompleteStateError as e:
+                        # Not remembered: the missing state events may arrive,
+                        # and this is not a sign that there is no state there.
+                        if not ask_other_servers:
+                            raise
+                        logger.info(
+                            "Not using the state at %s from %s: %s",
+                            missing_prev,
+                            dest,
+                            e,
+                        )
+                        unknown_prevs.add(missing_prev)
+                        continue
+                    except Exception as e:
+                        # A forward gap whose parent we cannot fetch is
+                        # tolerated for non-state events: resolve against the
+                        # prev events we do have. Only a definitive 404 is
+                        # cached; transient failures must be retried rather
+                        # than treated as proof that state is absent.
+                        if isinstance(e, HttpResponseException) and e.code == 404:
+                            self._incomplete_state_lookups[lookup_key] = str(e)
+                        if not (tolerate_unfetchable_prevs or ask_other_servers):
+                            # The state at the parents we do know is not enough to
+                            # authorise the event or to say what the state is.
+                            raise
+                        logger.warning(
+                            "_compute_event_context_with_maybe_missing_prevs(event_id=%s): "
+                            "failed to fetch state for missing prev_event %s from %s: %s. "
+                            "Continuing with the state we already have.",
+                            event_id,
+                            missing_prev,
+                            dest,
+                            e,
+                        )
+                        unknown_prevs.add(missing_prev)
+                        continue
 
                     state_maps.append(remote_state_map)
 
@@ -1519,6 +2420,50 @@ class FederationEventHandler:
             # we don't need this any more, let's delete it.
             del ours
 
+            if ask_other_servers and unknown_prevs:
+                # `dest` can't give us the whole state at each of the parents, but it
+                # does have this event, so it may still know the state before it.
+                try:
+                    state_before_event = (
+                        await self._get_state_ids_after_missing_prev_event(
+                            dest,
+                            room_id,
+                            event_id,
+                            require_complete_state=True,
+                            allow_wrongly_signed=True,
+                            before_event=True,
+                        )
+                    )
+                    self._check_state_has_create_event(state_before_event)
+                    state_maps.append(state_before_event)
+                    # That includes the state at all of the parents.
+                    unknown_prevs.clear()
+                except _STATE_LOOKUP_ERRORS as e:
+                    logger.info(
+                        "Unable to get the state before %s itself from %s: %s",
+                        event_id,
+                        dest,
+                        e,
+                    )
+
+            if ask_other_servers and unknown_prevs:
+                found = await self._get_state_from_other_servers(
+                    dest, event, unknown_prevs
+                )
+                state_maps.extend(found.values())
+                unknown_prevs -= found.keys()
+                if unknown_prevs:
+                    # The parents we do know are not enough. The others could have
+                    # changed the state, by a ban for example, and everything we
+                    # store after this event would build on a guess.
+                    raise NoStateBeforeEventError(
+                        "ERROR",
+                        403,
+                        "Unable to get the state at "
+                        f"{shortstr(sorted(unknown_prevs))}, before the event",
+                        affected=event_id,
+                    )
+
             room_version = await self._store.get_room_version_id(room_id)
             state_map = await self._state_resolution_handler.resolve_events_with_store(
                 room_id,
@@ -1530,6 +2475,26 @@ class FederationEventHandler:
                 ),
             )
 
+            if not state_map:
+                # We could not establish any state before the event (for
+                # example every missing prev_event's state lookup failed). Do
+                # not pretend the empty map is the state before the event:
+                # authorising against it is exactly the state-reset risk this
+                # method exists to avoid.
+                raise NoStateBeforeEventError(
+                    "ERROR",
+                    403,
+                    "Unable to compute the state before the event",
+                    affected=event_id,
+                )
+
+        except NoStateBeforeEventError as e:
+            logger.warning(
+                "_compute_event_context_with_maybe_missing_prevs(event_id=%s): %s",
+                event_id,
+                e,
+            )
+            raise
         except Exception as e:
             logger.warning(
                 "_compute_event_context_with_maybe_missing_prevs(event_id=%s): Error attempting to resolve state from "
@@ -1548,6 +2513,223 @@ class FederationEventHandler:
             event, state_ids_before_event=state_map, partial_state=partial_state
         )
 
+    @staticmethod
+    def _check_state_has_create_event(state_map: StateMap[str]) -> None:
+        """Raise IncompleteStateError if this cannot be the whole state of a room."""
+        if (EventTypes.Create, "") not in state_map:
+            raise IncompleteStateError("no create event in the state")
+
+    async def _get_state_fallback_servers(
+        self, dest: str, event: EventBase
+    ) -> list[str]:
+        """Servers to ask for the state before a backfilled event if `dest` has none.
+
+        In order: our notaries, the servers which created the room, the server which
+        sent the event, then whoever has been in the room longest. These are only
+        guesses at who still has old state. Only servers in the room are included.
+        """
+        room_id = event.room_id
+        hosts: Collection[str]
+        if await self._store.is_partial_state_room(room_id):
+            # Do not wait for the full state here.
+            hosts = await self._state_storage_controller.get_current_hosts_in_room_or_partial_state_approximation(
+                room_id
+            )
+        else:
+            hosts = await self._store.get_current_hosts_in_room_ordered(room_id)
+
+        preferred = [s.server_name for s in self.hs.config.key.key_servers]
+        try:
+            create_event = await self._store.get_create_event_for_room(room_id)
+        except NotFoundError:
+            pass
+        else:
+            creators = [create_event.sender]
+            if create_event.room_version.msc4289_creator_power_enabled:
+                creators.extend(create_event.content.get("additional_creators") or ())
+            preferred.extend(get_domain_from_id(c) for c in creators)
+        preferred.append(get_domain_from_id(event.sender))
+
+        in_room = set(hosts)
+        servers = dict.fromkeys([*(s for s in preferred if s in in_room), *hosts])
+        return [s for s in servers if s != dest and not self._is_mine_server_name(s)][
+            : STATE_FALLBACK_MAX_SERVERS - 1
+        ]
+
+    @trace
+    async def _get_state_from_other_servers(
+        self,
+        dest: str,
+        event: EventBase,
+        missing_prevs: StrCollection,
+    ) -> dict[str, StateMap[str]]:
+        """Ask servers other than `dest` for the state after `event`'s missing prevs.
+
+        The state after each prev event is one server's whole answer. Answers which
+        are incomplete are discarded rather than merged.
+
+        Returns:
+            The state after each prev event for which a server had it, by event ID.
+            May be empty.
+        """
+        room_id = event.room_id
+        prevs = sorted(
+            p for p in missing_prevs if (room_id, p) not in self._failed_state_fallbacks
+        )
+        failures_in_room = self._failed_state_fallbacks_in_room.get(room_id, 0)
+        # The caller needs all of them.
+        if (
+            len(prevs) < len(missing_prevs)
+            or failures_in_room >= STATE_FALLBACK_MAX_FAILURES_PER_ROOM
+        ):
+            return {}
+
+        servers = await self._get_state_fallback_servers(dest, event)
+        state_maps: dict[str, StateMap[str]] = {}
+        failures: list[str] = []
+        requests = 0
+        deadline = self._clock.time_msec() + STATE_FALLBACK_MAX_DURATION_MS
+
+        for prev in prevs:
+            for server in list(servers):
+                lookup_key = (server, room_id, prev)
+                if lookup_key in self._incomplete_state_lookups:
+                    failures.append(f"{server}: recently had no state at {prev}")
+                    continue
+                if (
+                    requests >= STATE_FALLBACK_MAX_REQUESTS
+                    or self._clock.time_msec() >= deadline
+                ):
+                    break
+                requests += 1
+
+                try:
+                    state_map = await self._get_state_ids_after_missing_prev_event(
+                        server,
+                        room_id,
+                        prev,
+                        require_complete_state=True,
+                        allow_wrongly_signed=True,
+                        timeout=STATE_FALLBACK_TIMEOUT_MS,
+                        deadline=deadline,
+                    )
+                    self._check_state_has_create_event(state_map)
+                except (NotRetryingDestination, RequestSendFailed) as e:
+                    # It is down, so do not ask it about the other prevs.
+                    servers.remove(server)
+                    failures.append(f"{server}: {e}")
+                    if self._clock.time_msec() >= deadline:
+                        # A deadline-limited request says nothing about whether
+                        # this server has the missing state.
+                        break
+                except _STATE_LOOKUP_ERRORS as e:
+                    if isinstance(e, HttpResponseException) and e.code == 404:
+                        self._incomplete_state_lookups[lookup_key] = str(e)
+                    failures.append(f"{server}: {e!r}")
+                    if (
+                        isinstance(e, IncompleteStateError)
+                        and self._clock.time_msec() >= deadline
+                    ):
+                        # We ran out of time to fetch the rest of its state, so
+                        # we can't say that it doesn't have it.
+                        break
+                else:
+                    logger.info(
+                        "Got the state at %s, before backfilled event %s, from %s",
+                        prev,
+                        event.event_id,
+                        server,
+                    )
+                    state_maps[prev] = state_map
+                    break
+            else:
+                self._failed_state_fallbacks[(room_id, prev)] = True
+
+        state_fallback_counter.labels(
+            outcome="recovered" if len(state_maps) == len(prevs) else "exhausted",
+            **{SERVER_NAME_LABEL: self.server_name},
+        ).inc()
+        if len(state_maps) < len(prevs):
+            if all(
+                (room_id, prev) in self._failed_state_fallbacks
+                for prev in prevs
+                if prev not in state_maps
+            ):
+                self._failed_state_fallbacks_in_room[room_id] = failures_in_room + 1
+            logger.warning(
+                "No server has the state before backfilled event %s in %s. "
+                "%s had no usable answer; also tried: %s",
+                event.event_id,
+                room_id,
+                dest,
+                "; ".join(failures) or "no other servers in the room",
+            )
+        return state_maps
+
+    async def _store_backfilled_event_without_state(
+        self, origin: str, event: EventBase
+    ) -> None:
+        """Keep a backfilled event as an outlier, as we cannot find the state before it.
+
+        Clients do not see it, and it is still a gap to backfill: if we find the state
+        on a later attempt then it becomes a normal event.
+        """
+        if event.is_state():
+            # Events could be authorised by this one, though it may turn out to be
+            # rejected once we have the state.
+            return
+
+        if event.type == EventTypes.Redaction or relation_from_event(event):
+            # These act on another event as soon as they are stored, even as an
+            # outlier. That event may be visible, so wait until we have the state.
+            return
+
+        # A backfilled outlier keeps its negative stream ordering when it becomes a
+        # normal event, so it never comes down `/sync`. That is right for history, but
+        # not for an event which we could yet receive as a new one.
+        extremities = await self._store.get_latest_event_ids_in_room(event.room_id)
+        _, min_depth = await self._store.get_min_depth_of(list(extremities))
+        if event.depth >= min_depth:
+            return
+
+        if await self._store.have_seen_event(event.room_id, event.event_id):
+            return
+
+        # The caller may still use its copy as a non-outlier.
+        event = clone_event(event)
+        event.internal_metadata.outlier = True
+        context = EventContext.for_outlier(self._storage_controllers)
+
+        try:
+            validate_event_for_room_version(event)
+            auth_events = await self._load_or_fetch_auth_events_for_event(
+                origin, event, context
+            )
+            await check_state_independent_auth_rules(self._store, event)
+            check_state_dependent_auth_rules(event, auth_events)
+        except (AuthError, EventSizeError) as e:
+            logger.warning("Not keeping event %s as an outlier: %s", event.event_id, e)
+            return
+
+        await self.persist_events_and_notify(
+            event.room_id, [(event, context)], backfilled=True
+        )
+
+    def _timeout_before_deadline(
+        self, timeout: int | None, deadline: int | None
+    ) -> int | None:
+        """Shorten a request's timeout so that it ends by `deadline`.
+
+        Raises:
+            IncompleteStateError: if the deadline has passed.
+        """
+        if deadline is None:
+            return timeout
+        remaining = deadline - self._clock.time_msec()
+        if remaining <= 0:
+            raise IncompleteStateError("ran out of time to fetch the state")
+        return remaining if timeout is None else min(timeout, remaining)
+
     @trace
     @tag_args
     async def _get_state_ids_after_missing_prev_event(
@@ -1555,6 +2737,11 @@ class FederationEventHandler:
         destination: str,
         room_id: str,
         event_id: str,
+        require_complete_state: bool = False,
+        timeout: int | None = None,
+        deadline: int | None = None,
+        before_event: bool = False,
+        allow_wrongly_signed: bool = False,
     ) -> StateMap[str]:
         """Requests all of the room state at a given event from a remote homeserver.
 
@@ -1562,6 +2749,20 @@ class FederationEventHandler:
             destination: The remote homeserver to query for the state.
             room_id: The id of the room we're interested in.
             event_id: The id of the event we want the state at.
+            require_complete_state: Raise IncompleteStateError if we cannot get all
+                of the state events the remote lists.
+            timeout: How long to wait for each request, in ms. None for the defaults.
+                If set, we also do not fall back to fetching the whole state one event
+                at a time, as that could take far longer than the timeout.
+            deadline: When to stop making requests, in ms since the epoch. Also
+                shortens `timeout` for the last of them.
+            before_event: Return the state *before* the event instead, and do not
+                fetch the event itself.
+            allow_wrongly_signed: Do not count the state as incomplete because of
+                events which the remote sent us with a wrong signature, if they are
+                not in `STATE_WHICH_CONTROLS_ROOM`. They are left out. Otherwise one
+                such event would hide all of the history before it. This does not
+                trust the remote any further: it could have not listed the event.
 
         Returns:
             The event ids of the state *after* the given event.
@@ -1578,12 +2779,27 @@ class FederationEventHandler:
         # auth_events) from this call.
         #
         # Tracked by https://github.com/matrix-org/synapse/issues/13618
-        (
-            state_event_ids,
-            auth_event_ids,
-        ) = await self._federation_client.get_room_state_ids(
-            destination, room_id, event_id=event_id
-        )
+        state_ids_key = (destination, room_id, event_id)
+        cached_response = self._state_ids_responses.get(state_ids_key)
+        if cached_response is None:
+            (
+                state_ids_list,
+                auth_ids_list,
+            ) = await self._federation_client.get_room_state_ids(
+                destination,
+                room_id,
+                event_id=event_id,
+                timeout=self._timeout_before_deadline(timeout, deadline),
+            )
+            cached_response = (tuple(state_ids_list), tuple(auth_ids_list))
+            self._state_ids_responses[state_ids_key] = cached_response
+        else:
+            logger.debug(
+                "Reusing recent /state_ids response for %s from %s",
+                event_id,
+                destination,
+            )
+        state_event_ids, auth_event_ids = cached_response
 
         logger.debug(
             "state_ids returned %i state events, %i auth events",
@@ -1593,7 +2809,8 @@ class FederationEventHandler:
 
         # Start by checking events we already have in the DB
         desired_events = set(state_event_ids)
-        desired_events.add(event_id)
+        if not before_event:
+            desired_events.add(event_id)
         logger.debug("Fetching %i events from cache/store", len(desired_events))
         have_events = await self._store.have_seen_events(room_id, desired_events)
 
@@ -1619,6 +2836,13 @@ class FederationEventHandler:
         logger.debug("We are also missing %i auth events", len(missing_auth_event_ids))
 
         missing_event_ids = missing_desired_event_ids | missing_auth_event_ids
+
+        # Do not re-request events the remote recently failed to give us.
+        missing_event_ids = {
+            e
+            for e in missing_event_ids
+            if (destination, room_id, e) not in self._unfetchable_events
+        }
 
         set_tag(
             SynapseTags.RESULT_PREFIX + "missing_auth_event_ids",
@@ -1648,12 +2872,49 @@ class FederationEventHandler:
         #   request
         if (len(missing_event_ids) * 10) >= len(auth_event_ids) + len(state_event_ids):
             logger.debug("Requesting complete state from remote")
-            await self._get_state_and_persist(destination, room_id, event_id)
+            try:
+                await self._get_state_and_persist(
+                    destination,
+                    room_id,
+                    event_id,
+                    timeout=timeout,
+                    deadline=deadline,
+                    fetch_event=not before_event,
+                )
+            except (
+                HttpResponseException,
+                RequestSendFailed,
+                NotRetryingDestination,
+            ) as e:
+                if timeout is not None:
+                    raise
+                # Some servers only implement /state_ids (or the aggregate
+                # /state call fails transiently). Fall back to fetching the
+                # state/auth events listed in the /state_ids response.
+                logger.warning(
+                    "Failed to fetch complete state at %s from %s (%s); "
+                    "falling back to fetching the missing state/auth events individually",
+                    event_id,
+                    destination,
+                    e,
+                )
+                await self._get_events_and_persist(
+                    destination=destination,
+                    room_id=room_id,
+                    event_ids=missing_event_ids,
+                )
         else:
             logger.debug("Fetching %i events from remote", len(missing_event_ids))
             await self._get_events_and_persist(
-                destination=destination, room_id=room_id, event_ids=missing_event_ids
+                destination=destination,
+                room_id=room_id,
+                event_ids=missing_event_ids,
+                timeout=timeout,
+                deadline=deadline,
             )
+
+        # Why this is not the complete state, if it isn't.
+        incomplete: str | None = None
 
         # We now need to fill out the state map, which involves fetching the
         # type and state key for each event ID in the state.
@@ -1676,11 +2937,20 @@ class FederationEventHandler:
                     metadata.room_id,
                     room_id,
                 )
+                incomplete = (
+                    f"Remote server {destination} advertised event "
+                    f"{state_event_id} from room {metadata.room_id} as state "
+                    f"in room {room_id}"
+                )
                 continue
 
             if metadata.state_key is None:
                 logger.warning(
                     "Remote server gave us non-state event in state: %s", state_event_id
+                )
+                incomplete = (
+                    f"Remote server {destination} advertised non-state event "
+                    f"{state_event_id} as state in room {room_id}"
                 )
                 continue
 
@@ -1693,8 +2963,17 @@ class FederationEventHandler:
             allow_rejected=True,
             redact_behaviour=EventRedactBehaviour.as_is,
         )
-        if not remote_event:
-            raise Exception("Unable to get missing prev_event %s" % (event_id,))
+        if not remote_event and not before_event:
+            # Some servers serve the state at an event (via /state_ids) without
+            # being willing to serve the event itself. That is enough to know the
+            # state before it; only the event's own inclusion in the state map is
+            # lost.
+            logger.warning(
+                "Unable to fetch missing prev_event %s from %s; using the state it "
+                "reported anyway",
+                event_id,
+                destination,
+            )
 
         # missing state at that event is a warning, not a blocker
         # XXX: this doesn't sound right? it means that we'll end up with incomplete
@@ -1703,6 +2982,21 @@ class FederationEventHandler:
         # `event_id` could be missing from `event_metadata` because it's not necessarily
         # a state event. We've already checked that we've fetched it above.
         failed_to_fetch.discard(event_id)
+        if allow_wrongly_signed:
+            for state_event_id in list(failed_to_fetch):
+                event_type = self._federation_client.get_type_of_wrongly_signed_state(
+                    room_id, state_event_id
+                )
+                if event_type and event_type not in STATE_WHICH_CONTROLS_ROOM:
+                    logger.warning(
+                        "Leaving %s (%s) out of the state at %s from %s: its "
+                        "signature is wrong",
+                        state_event_id,
+                        event_type,
+                        event_id,
+                        destination,
+                    )
+                    failed_to_fetch.discard(state_event_id)
         if failed_to_fetch:
             logger.warning(
                 "Failed to fetch missing state events for %s %s",
@@ -1717,24 +3011,52 @@ class FederationEventHandler:
                 SynapseTags.RESULT_PREFIX + "failed_to_fetch.length",
                 str(len(failed_to_fetch)),
             )
+            # Neither the failure nor the partial map is cached: the missing
+            # events may be persisted locally before the next lookup.
+            incomplete = (
+                f"Failed to fetch state events {sorted(failed_to_fetch)} needed to "
+                f"authorise an event at {event_id}"
+            )
 
-        if remote_event.is_state() and remote_event.rejected_reason is None:
+        if (
+            not before_event
+            and remote_event is not None
+            and remote_event.is_state()
+            and remote_event.rejected_reason is None
+        ):
             state_map[(remote_event.type, remote_event.state_key)] = (
                 remote_event.event_id
             )
+
+        if incomplete and require_complete_state:
+            # The caller is about to authorise a new event against this state.
+            # Authorising against an incomplete state can accept an event the real
+            # state would reject (for example a member event that was later banned),
+            # so fail instead of degrading.
+            raise IncompleteStateError(incomplete)
 
         return state_map
 
     @trace
     @tag_args
     async def _get_state_and_persist(
-        self, destination: str, room_id: str, event_id: str
+        self,
+        destination: str,
+        room_id: str,
+        event_id: str,
+        timeout: int | None = None,
+        deadline: int | None = None,
+        fetch_event: bool = True,
     ) -> None:
         """Get the complete room state at a given event, and persist any new events
         as outliers"""
         room_version = await self._store.get_room_version(room_id)
         auth_events, state_events = await self._federation_client.get_room_state(
-            destination, room_id, event_id=event_id, room_version=room_version
+            destination,
+            room_id,
+            event_id=event_id,
+            room_version=room_version,
+            timeout=self._timeout_before_deadline(timeout, deadline),
         )
         logger.info("/state returned %i events", len(auth_events) + len(state_events))
 
@@ -1743,9 +3065,13 @@ class FederationEventHandler:
         )
 
         # we also need the event itself.
-        if not await self._store.have_seen_event(room_id, event_id):
+        if fetch_event and not await self._store.have_seen_event(room_id, event_id):
             await self._get_events_and_persist(
-                destination=destination, room_id=room_id, event_ids=(event_id,)
+                destination=destination,
+                room_id=room_id,
+                event_ids=(event_id,),
+                timeout=timeout,
+                deadline=deadline,
             )
 
     @trace
@@ -1755,6 +3081,7 @@ class FederationEventHandler:
         event: EventBase,
         context: EventContext,
         backfilled: bool = False,
+        pulled: bool = False,
     ) -> None:
         """Called when we have a new non-outlier event.
 
@@ -1780,6 +3107,8 @@ class FederationEventHandler:
             backfilled: True if this is part of a historical batch of events (inhibits
                 notification to clients, and validation of device keys.)
 
+            pulled: True if we fetched the event rather than being sent it.
+
         PartialStateConflictError: if the room was un-partial stated in between
             computing the state at the event and persisting it. The caller should
             recompute `context` and retry exactly once when this happens.
@@ -1800,7 +3129,9 @@ class FederationEventHandler:
             # "soft-fail" the event.
             await self._check_for_soft_fail(event, context=context, origin=origin)
 
-        await self._run_push_actions_and_persist_event(event, context, backfilled)
+        await self._run_push_actions_and_persist_event(
+            event, context, backfilled, pulled
+        )
 
         if backfilled or context.rejected:
             return
@@ -1945,7 +3276,12 @@ class FederationEventHandler:
     @trace
     @tag_args
     async def _get_events_and_persist(
-        self, destination: str, room_id: str, event_ids: StrCollection
+        self,
+        destination: str,
+        room_id: str,
+        event_ids: StrCollection,
+        timeout: int | None = None,
+        deadline: int | None = None,
     ) -> None:
         """Fetch the given events from a server, and persist them as outliers.
 
@@ -1954,19 +3290,38 @@ class FederationEventHandler:
         any missing events from the auth chain.
 
         Logs a warning if we can't find the given event.
+
+        If `deadline` (in ms since the epoch) passes, any events which we have not
+        asked for yet are skipped.
         """
+
+        def past_deadline() -> bool:
+            return deadline is not None and self._clock.time_msec() >= deadline
 
         room_version = await self._store.get_room_version(room_id)
 
         events: list[EventBase] = []
 
         async def get_event(event_id: str) -> None:
+            if past_deadline():
+                return
+
+            cache_key = (destination, room_id, event_id)
+            if cache_key in self._unfetchable_events:
+                logger.info(
+                    "Skipping recently unfetchable state/auth event %s from %s",
+                    event_id,
+                    destination,
+                )
+                return
+
             with nested_logging_context(event_id):
                 try:
                     pulled_pdu_info = await self._federation_client.get_pdu(
                         [destination],
                         event_id,
                         room_version,
+                        timeout=self._timeout_before_deadline(timeout, deadline),
                     )
                     if pulled_pdu_info is None:
                         logger.warning(
@@ -1974,10 +3329,15 @@ class FederationEventHandler:
                             destination,
                             event_id,
                         )
+                        # If we cut the request short, it may yet be fetchable.
+                        if not past_deadline():
+                            self._unfetchable_events[cache_key] = True
                         return
                     events.append(pulled_pdu_info.pdu)
 
                 except Exception as e:
+                    if not past_deadline():
+                        self._unfetchable_events[cache_key] = True
                     logger.warning(
                         "Error fetching missing state/auth event %s: %s %s",
                         event_id,
@@ -2789,8 +4149,17 @@ class FederationEventHandler:
         auth_types = auth_types_for_event(room_version_obj, event)
 
         # Calculate the "current state".
+        #
+        # `[gg-soft-fail-timing]` stays at INFO (not DEBUG): this is the path a
+        # new event takes immediately before its persist RPC, and the workers +
+        # interval stall sits in it. One line per soft-fail check, tagged with
+        # the event id so it can be lined up against the receiver log.
+        soft_fail_started = time.monotonic()
         seen_event_ids = await self._store.have_events_in_timeline(prev_event_ids)
+        have_events_ms = (time.monotonic() - soft_fail_started) * 1000
         has_missing_prevs = bool(prev_event_ids - seen_event_ids)
+        state_groups_ms = 0.0
+        resolve_ms = 0.0
         if has_missing_prevs:
             # We don't have all the prev_events of this event, which means we have a
             # gap in the graph, and the new event is going to become a new backwards
@@ -2806,12 +4175,15 @@ class FederationEventHandler:
             # given state at the event. This should correctly handle cases
             # like bans, especially with state res v2.
 
+            state_groups_started = time.monotonic()
             state_sets_d = await self._state_storage_controller.get_state_groups_ids(
                 event.room_id, extrem_ids
             )
+            state_groups_ms = (time.monotonic() - state_groups_started) * 1000
             state_sets: list[StateMap[str]] = list(state_sets_d.values())
             state_ids = await context.get_prev_state_ids()
             state_sets.append(state_ids)
+            resolve_started = time.monotonic()
             current_state_ids = (
                 await self._state_resolution_handler.resolve_events_with_store(
                     event.room_id,
@@ -2823,12 +4195,23 @@ class FederationEventHandler:
                     ),
                 )
             )
+            resolve_ms = (time.monotonic() - resolve_started) * 1000
         else:
             current_state_ids = (
                 await self._state_storage_controller.get_current_state_ids(
                     event.room_id, StateFilter.from_types(auth_types)
                 )
             )
+
+        logger.info(
+            "[gg-soft-fail-timing] event=%s missing_prevs=%s have_events_ms=%.1f"
+            " state_groups_ms=%.1f resolve_ms=%.1f",
+            event.event_id,
+            has_missing_prevs,
+            have_events_ms,
+            state_groups_ms,
+            resolve_ms,
+        )
 
         logger.debug(
             "Doing soft-fail check for %s: state %s",
@@ -3033,9 +4416,18 @@ class FederationEventHandler:
 
         await self._auth_and_persist_outliers(room_id, remote_auth_events)
 
+    def _is_too_old_to_push(self, event: EventBase) -> bool:
+        """Whether an event we fetched ourselves is too old to notify about."""
+        age_ms = self._clock.time_msec() - event.origin_server_ts
+        return age_ms > PULLED_EVENT_PUSH_MAX_AGE_MS
+
     @trace
     async def _run_push_actions_and_persist_event(
-        self, event: EventBase, context: EventContext, backfilled: bool = False
+        self,
+        event: EventBase,
+        context: EventContext,
+        backfilled: bool = False,
+        pulled: bool = False,
     ) -> None:
         """Run the push actions for a received event, and persist it.
 
@@ -3043,6 +4435,7 @@ class FederationEventHandler:
             event: The event itself.
             context: The event context.
             backfilled: True if the event was backfilled.
+            pulled: True if we fetched the event rather than being sent it.
 
         PartialStateConflictError: if attempting to persist a partial state event in
             a room that has been un-partial stated.
@@ -3066,11 +4459,23 @@ class FederationEventHandler:
                     event.depth,
                     min_depth,
                 )
+            elif pulled and self._is_too_old_to_push(event):
+                logger.info(
+                    "Skipping push actions for old fetched event %s",
+                    event.event_id,
+                )
             else:
+                push_started = time.monotonic()
                 await self._bulk_push_rule_evaluator.action_for_events_by_user(
                     [(event, context)]
                 )
+                logger.info(
+                    "[gg-persist-timing] event=%s stage=push_rules push_ms=%.1f",
+                    event.event_id,
+                    (time.monotonic() - push_started) * 1000,
+                )
 
+        send_started = time.monotonic()
         try:
             await self.persist_events_and_notify(
                 event.room_id, [(event, context)], backfilled=backfilled
@@ -3078,6 +4483,12 @@ class FederationEventHandler:
         except Exception:
             await self._store.remove_push_actions_from_staging(event.event_id)
             raise
+        finally:
+            logger.info(
+                "[gg-persist-timing] event=%s stage=persist_send send_ms=%.1f",
+                event.event_id,
+                (time.monotonic() - send_started) * 1000,
+            )
 
     async def persist_events_and_notify(
         self,

@@ -1,5 +1,14 @@
 # Event status for mtxdb persist reads
 
+> **Partially superseded (2026-10-27).** The edge backend cutover has landed:
+> exactly one of SQL or mtxdb is authoritative per config, selected by
+> `embedded_db`, with no dual-write, outbox, source-version gate, or runtime SQL
+> fallback. The auth-edge backend is migrated with `synapse_auth_edges_migrate`;
+> event-status metadata is migrated with `synapse_event_status_migrate`. Startup
+> refuses a marker/config mismatch. The per-event status records described here
+> are still not implemented; references below to dual-writing during migration
+> are historical.
+
 Status: design note. The v1 edge-format reset is committed; per-event status
 records, rebuild, and Rust persist reads are not implemented. See
 `perf-track-b-family4-edges-map.md` and

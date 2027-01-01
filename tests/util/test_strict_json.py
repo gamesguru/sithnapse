@@ -13,7 +13,11 @@
 #
 
 from synapse.http.matrixfederationclient import StrictJsonParser
-from synapse.util.json import strict_json_decoder
+from synapse.util.json import (
+    contains_duplicate_keys,
+    duplicate_marking_json_decoder,
+    strict_json_decoder,
+)
 
 from tests import unittest
 
@@ -59,3 +63,25 @@ class StrictJsonParserTestCase(unittest.TestCase):
         parser.write(b"[1, 2]")
         with self.assertRaises(ValueError):
             parser.finish()
+
+
+class DuplicateMarkingDecoderTestCase(unittest.TestCase):
+    def test_finds_duplicates_at_any_depth(self) -> None:
+        for raw in (
+            '{"a": 1, "a": 1}',
+            '{"a": {"b": 1, "b": 2}}',
+            '{"a": [[{"b": 1, "b": 1}]]}',
+        ):
+            value = duplicate_marking_json_decoder.decode(raw)
+            self.assertTrue(contains_duplicate_keys(value), raw)
+
+    def test_only_affects_the_enclosing_values(self) -> None:
+        value = duplicate_marking_json_decoder.decode(
+            '[{"a": {"b": 1, "b": 1}}, {"a": {"b": 1}, "b": 1}]'
+        )
+        self.assertTrue(contains_duplicate_keys(value[0]))
+        self.assertFalse(contains_duplicate_keys(value[1]))
+
+    def test_still_rejects_nan(self) -> None:
+        with self.assertRaises(ValueError):
+            duplicate_marking_json_decoder.decode('{"a": NaN}')

@@ -30,7 +30,7 @@ class BackfilledStateDagRustStateResTests(
 
     @unittest.override_config({"experimental_features": {"msc4242_enabled": True}})
     def test_backfilled_state_events_are_resolved_by_rust_state_dag_mode(self) -> None:
-        real = rust_res.resolve_v2_via_lattice_fold
+        real = rust_res.resolve_v2_via_iterative_sort
         calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         results: list[Any] = []
 
@@ -39,7 +39,7 @@ class BackfilledStateDagRustStateResTests(
             results.append(real(*args, **kwargs))
             return results[-1]
 
-        with mock.patch.object(rust_res, "resolve_v2_via_lattice_fold", spy):
+        with mock.patch.object(rust_res, "resolve_v2_via_iterative_sort", spy):
             # The scenario asserts the current state itself.
             self.test_backfilled_state_events_update_current_state()
 
