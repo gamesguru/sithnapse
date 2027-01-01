@@ -25,13 +25,14 @@ from twisted.web.resource import Resource
 
 import synapse.rest.admin
 from synapse.api.errors import Codes
-from synapse.rest.client import login
+from synapse.rest.client import login, room
 from synapse.server import HomeServer
 from synapse.types import JsonDict
 from synapse.util.clock import Clock
 
 from tests import unittest
 from tests.test_utils import SMALL_PNG
+from tests.utils import USE_POSTGRES_FOR_TESTS
 
 
 class UserMediaStatisticsTestCase(unittest.HomeserverTestCase):
@@ -521,3 +522,37 @@ class UserMediaStatisticsTestCase(unittest.HomeserverTestCase):
         returned_order = [row["user_id"] for row in channel.json_body["users"]]
         self.assertListEqual(expected_user_list, returned_order)
         self._check_fields(channel.json_body["users"])
+
+
+class LargestRoomsStatisticsTestCase(unittest.HomeserverTestCase):
+    if not USE_POSTGRES_FOR_TESTS:
+        skip = "Requires Postgres"
+
+    servlets = [
+        synapse.rest.admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+    ]
+
+    def test_rooms_are_listed_when_some_tables_are_empty(self) -> None:
+        """Postgres has no statistics for tables whose data is now in mtxdb."""
+        self.register_user("admin", "pass", admin=True)
+        token = self.login("admin", "pass")
+        room_ids = {
+            self.helper.create_room_as("admin", tok=token),
+            self.helper.create_room_as("admin", tok=token),
+        }
+        self.get_success(
+            self.hs.get_datastores().main.db_pool.runInteraction(
+                "analyze", lambda txn: txn.execute("ANALYZE")
+            )
+        )
+
+        channel = self.make_request(
+            "GET",
+            "/_synapse/admin/v1/statistics/database/rooms",
+            access_token=token,
+        )
+
+        self.assertEqual(200, channel.code, msg=channel.json_body)
+        self.assertEqual({r["room_id"] for r in channel.json_body["rooms"]}, room_ids)

@@ -47,6 +47,8 @@ class StatsController:
         Only works against PostgreSQL.
 
         Note: this uses the postgres statistics so is a very rough estimate.
+        Data stored in mtxdb (event bodies, event edges and room state) is not
+        included.
         """
 
         # Note: We look at both tables on the main and state databases.
@@ -92,7 +94,11 @@ class StatsController:
 
                 txn.execute(column_sql, (table,))
                 row = txn.fetchone()
-                assert row is not None
+                if row is None or row[0] is None:
+                    # Postgres has no statistics for an empty table (such as
+                    # those whose data now lives in mtxdb), and no common
+                    # values if every room appears only once.
+                    continue
                 vals, freqs = row
 
                 for room_id, freq in zip(vals, freqs):

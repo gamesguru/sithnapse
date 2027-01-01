@@ -1,0 +1,1 @@
+Fix the admin API for the largest rooms in the database failing when event bodies are stored in mtxdb.
