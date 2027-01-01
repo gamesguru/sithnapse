@@ -32,6 +32,7 @@ from synapse.logging.context import LoggingContext
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
+from synapse.storage.databases.main.embedded_event_json import put_event_json_batch
 from synapse.storage.databases.main.events_worker import (
     EVENT_QUEUE_THREADS,
     EventsWorkerStore,
@@ -412,17 +413,18 @@ class DatabaseOutageTestCase(unittest.HomeserverTestCase):
                     },
                 )
             )
-            self.get_success(
-                self.store.db_pool.simple_upsert(
-                    "event_json",
-                    {"event_id": event_id},
-                    {
-                        "room_id": self.room_id,
-                        "json": json.dumps(event.get_dict()),
-                        "internal_metadata": "{}",
-                        "format_version": EventFormatVersions.ROOM_V4_PLUS,
-                    },
-                )
+            put_event_json_batch(
+                "mtxdb",
+                [
+                    (
+                        event_id,
+                        self.room_id,
+                        "{}",
+                        json.dumps(event.get_dict()),
+                        EventFormatVersions.ROOM_V4_PLUS,
+                    )
+                ],
+                statuses={event_id: (False, False, False)},
             )
             self.event_ids.append(event_id)
 

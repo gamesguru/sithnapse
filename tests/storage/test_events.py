@@ -80,6 +80,25 @@ class EventsTestCase(HomeserverTestCase):
     ) -> None:
         self._store = self.hs.get_datastores().main
 
+    def test_event_json_read_uses_only_the_configured_backend(self) -> None:
+        txn = mock.MagicMock()
+        with mock.patch(
+            "synapse.storage.databases.main.events_worker.get_event_json_batch",
+            return_value={},
+        ) as read_embedded:
+            with mock.patch.object(self._store, "_embedded_event_json_enabled", True):
+                self.assertEqual(
+                    self._store._fetch_event_json_for_ids_txn(txn, ["$x"]), {}
+                )
+                txn.execute.assert_not_called()
+
+            read_embedded.reset_mock()
+            txn.database_engine = self._store.database_engine
+            with mock.patch.object(self._store, "_embedded_event_json_enabled", False):
+                self._store._fetch_event_json_for_ids_txn(txn, ["$x"])
+                read_embedded.assert_not_called()
+                txn.execute.assert_called_once()
+
     @skip_unless(bool(EMBEDDED_DB_ENGINE), "requires embedded DB engine")
     def test_get_event_via_embedded_mtxdb_engine(self) -> None:
         """`_store_event_txn` mirrors event_json into mtxdb when
