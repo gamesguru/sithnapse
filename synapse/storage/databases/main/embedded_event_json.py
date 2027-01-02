@@ -39,13 +39,9 @@ table (see events.py). The rows Synapse used to keep there are written here,
 staged in the persist's mtxdb transaction and committed before the SQL COMMIT
 so that a committed event row never points at JSON that is not yet visible.
 
-Reads look here first. A miss falls back to a normal SQL `event_json` fetch,
-but that fallback only finds rows written before the engine was enabled: for a
-new event a miss means the id is absent, not that SQL will supply it. The read
-path deliberately does not copy a SQL row back into mtxdb, because doing so
-could race a concurrent censor/expiry and undo it (there is no version/CAS
-scheme to prevent that). A row that predates the engine therefore keeps
-coming from SQL until an explicit, serialised backfill moves it.
+Reads look only here: a miss means the event has no stored body. The server
+refuses to start while the SQL `event_json` table has rows (see
+`embedded_legacy_sql.py`).
 
 SQL still holds the event's index and metadata rows (`events`, `state_groups`,
 edges and so on), and several code paths still query the SQL `event_json` table
@@ -284,8 +280,7 @@ def put_event_json_batch(
     embedded-exclusive mode there is no SQL copy (`_persist_events_txn` skips
     the SQL `event_json` insert when `_embedded_event_json_enabled`), so a crash
     before the next flush can lose the writes made since the last one, and SQL
-    cannot supply them. The SQL fallback in the read path only covers rows that
-    predate the engine.
+    cannot supply them.
 
     Pass `sync=True` only at standalone barrier call sites (e.g. a purge
     that must be durable before returning). Censoring/expiry loops that
@@ -382,7 +377,7 @@ def get_event_json_batch(
 ) -> dict[str, tuple[str, str, int | None]]:
     """Returns `event_id -> (internal_metadata, json, format_version)` for
     every id found in the embedded engine; a missing id is simply absent
-    from the result (the caller falls back to SQL for it). Each event is one
+    from the result. Each event is one
     mtxdb record holding `internal_metadata`, `json` and `format_version`
     together (see `_encode_event_json_record`), so a hit is always a
     consistent triple.

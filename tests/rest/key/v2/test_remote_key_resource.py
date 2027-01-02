@@ -30,6 +30,7 @@ from signedjson.types import SigningKey
 from twisted.internet.testing import MemoryReactor
 from twisted.web.resource import NoResource, Resource
 
+from synapse.config.key import TrustedKeyServer
 from synapse.crypto.keyring import PerspectivesKeyFetcher
 from synapse.http.site import SynapseRequest
 from synapse.rest.key.v2 import KeyResource
@@ -42,7 +43,6 @@ from synapse.util.stringutils import random_string
 
 from tests import unittest
 from tests.server import FakeChannel
-from tests.utils import default_config
 
 
 class BaseRemoteKeyResourceTestCase(unittest.HomeserverTestCase):
@@ -168,34 +168,23 @@ class EndToEndPerspectivesTests(BaseRemoteKeyResourceTestCase):
         return config
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
-        # make a second homeserver, configured to use the first one as a key notary
+        # Use the existing store for the key client, without opening a second
+        # homeserver and its conflicting process-global embedded store.
         self.http_client2 = Mock()
-        config = default_config(server_name="keyclient")
-        # Both homeservers live in this process and share the one global
-        # embedded client. Point hs2 at hs1's store instead of opening a second,
-        # different root (which `open_client` refuses).
-        hs1_embedded_path = self.hs.config.database.embedded_db_path
-        embedded_config = config.get("embedded_db")
-        if isinstance(embedded_config, dict) and hs1_embedded_path:
-            embedded_config = dict(embedded_config)
-            embedded_config["path"] = hs1_embedded_path
-            config["embedded_db"] = embedded_config
-        config["trusted_key_servers"] = [
-            {
-                "server_name": self.hs.hostname,
-                "verify_keys": {
-                    "ed25519:%s"
-                    % (
-                        self.hs_signing_key.version,
-                    ): signedjson.key.encode_verify_key_base64(
-                        signedjson.key.get_verify_key(self.hs_signing_key)
+        self.hs2 = Mock(spec=HomeServer, wraps=self.hs)
+        self.hs2.hostname = "keyclient"
+        self.hs2.get_federation_http_client.return_value = self.http_client2
+        self.hs2.config = Mock()
+        self.hs2.config.key.key_servers = [
+            TrustedKeyServer(
+                self.hs.hostname,
+                {
+                    f"ed25519:{self.hs_signing_key.version}": signedjson.key.get_verify_key(
+                        self.hs_signing_key
                     )
                 },
-            }
+            )
         ]
-        self.hs2 = self.setup_test_homeserver(
-            federation_http_client=self.http_client2, config=config
-        )
 
         # wire up outbound POST /key/v2/query requests from hs2 so that they
         # will be forwarded to hs1

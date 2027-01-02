@@ -19,8 +19,10 @@
 #
 
 import re
+import tempfile
 from http import HTTPStatus
-from typing import Awaitable, Callable, NoReturn
+from typing import Awaitable, Callable, NoReturn, Optional
+from unittest import mock
 
 from twisted.internet.defer import Deferred
 from twisted.web.resource import Resource
@@ -35,12 +37,13 @@ from synapse.http.server import (
 )
 from synapse.http.site import SynapseRequest, SynapseSite
 from synapse.logging.context import make_deferred_yieldable
+from synapse.synapse_rust import mtxdb_engine
 from synapse.types import JsonDict
 from synapse.util.cancellation import cancellable
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
-from tests import unittest
+from tests import server as server_test_utils, unittest
 from tests.http.server._base import disconnect_and_assert
 from tests.server import (
     FakeChannel,
@@ -56,20 +59,57 @@ class RepeatedHomeserverSetupTests(unittest.TestCase):
 
     Each homeserver gets its own mtxdb root, but the engine client is
     process-global, so a homeserver left open by one test must not make the
-    next one's open fail.
+    next one's open fail, and two homeservers in one test must not end up
+    sharing a store by accident.
     """
 
-    def test_two_homeservers_in_one_test(self) -> None:
-        # Distinct names: homeservers sharing a name share metric labels, and the
-        # second shutdown would then fail removing a label that is already gone.
+    def test_second_store_in_one_test_is_refused(self) -> None:
         first = setup_test_homeserver(
             cleanup_func=self.addCleanup, server_name="first.test"
         )
-        second = setup_test_homeserver(
-            cleanup_func=self.addCleanup, server_name="second.test"
+        with self.assertRaisesRegex(RuntimeError, "already has a homeserver"):
+            setup_test_homeserver(
+                cleanup_func=self.addCleanup, server_name="second.test"
+            )
+
+        # A different root must fail before trying the original root: opening
+        # the original alone could silently reopen a client closed by setup.
+        with tempfile.TemporaryDirectory() as other_root:
+            with self.assertRaisesRegex(RuntimeError, "already open"):
+                mtxdb_engine.open_client(other_root)
+        root = first.config.database.embedded_db_path
+        assert root is not None
+        mtxdb_engine.open_client(root)
+
+    def test_second_homeserver_with_same_store_is_refused(self) -> None:
+        first = setup_test_homeserver(
+            cleanup_func=self.addCleanup, server_name="first.test"
         )
-        self.assertIsNot(first, second)
-        self.assertIsNotNone(second.get_datastores().state)
+        with self.assertRaisesRegex(RuntimeError, "already has a homeserver"):
+            setup_test_homeserver(cleanup_func=self.addCleanup, config=first.config)
+
+    def test_failed_close_keeps_the_live_root_guard(self) -> None:
+        cleanups: list[Callable[[], Optional["Deferred[None]"]]] = []
+
+        def register_cleanup(
+            cleanup: Callable[[], Optional["Deferred[None]"]],
+        ) -> None:
+            cleanups.append(cleanup)
+            self.addCleanup(cleanup)
+
+        first = setup_test_homeserver(cleanup_func=register_cleanup)
+        close = next(c for c in cleanups if c.__name__ == "_close_embedded_client")
+        with mock.patch.object(
+            mtxdb_engine, "close_client", side_effect=RuntimeError("close failed")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "close failed"):
+                close()
+        self.assertEqual(
+            server_test_utils._live_embedded_root,
+            first.config.database.embedded_db_path,
+        )
+        with self.assertRaisesRegex(RuntimeError, "already has a homeserver"):
+            setup_test_homeserver(cleanup_func=self.addCleanup)
 
 
 class JsonResourceTests(unittest.TestCase):

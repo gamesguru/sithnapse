@@ -3250,57 +3250,43 @@ class PersistEventsStore:
             for event, _ in events_and_contexts
         ]
 
-        if not self._embedded_event_json_enabled:
-            self.db_pool.simple_insert_many_txn(
-                txn,
-                table="event_json",
-                keys=(
-                    "event_id",
-                    "room_id",
-                    "internal_metadata",
-                    "json",
-                    "format_version",
-                ),
-                values=event_json_rows,
-            )
-        else:
-            # Exclusive by configured engine -- event_json writes go directly
-            # to mtxdb without duplicating the highest-disk-usage table in SQL.
-            put_event_json_batch(
-                self._embedded_db_engine,
-                [
-                    (event_id, room_id, internal_metadata, json, format_version)
-                    for event_id, room_id, internal_metadata, json, format_version in event_json_rows
-                ],
-                # Not synced here: `_persist_events_txn` issues one barrier at
-                # the end of the transaction that covers this write together
-                # with the state and auth-chain writes that come after it, so
-                # the persist pays a single fsync instead of one per stage.
-                sync=False,
-                transaction=mtxdb_txn,
-                statuses={
-                    event.event_id: (
-                        event.internal_metadata.is_outlier(),
-                        bool(context.rejected),
-                        event.internal_metadata.is_soft_failed(),
-                    )
-                    for event, context in events_and_contexts
-                },
-                redacted_by=redacted_by,
-            )
-            if publishes_at_commit():
-                # Exclusive event JSON must be visible before its SQL row, never
-                # from `call_after`: a worker that finds the committed row but
-                # not its JSON has no SQL copy to fall back to, a hard
-                # event-not-found. With a transaction the JSON is staged here
-                # and `_persist_events_txn` commits it before the SQL COMMIT,
-                # and not at all if this attempt fails. Without one (no shared
-                # WAL) it was journaled above, and a rolled-back attempt can
-                # leave an orphan: unreachable, since reads only look up ids
-                # discovered from committed SQL rows (`_fetch_event_rows` ->
-                # `_fetch_event_json_for_ids_txn`). Durability lands through
-                # the coalescer (`mark_dirty`).
-                txn.call_after(mark_dirty, Pool.EVENT_DAG)
+        # Exclusive by configured engine -- event_json writes go directly
+        # to mtxdb without duplicating the highest-disk-usage table in SQL.
+        put_event_json_batch(
+            self._embedded_db_engine,
+            [
+                (event_id, room_id, internal_metadata, json, format_version)
+                for event_id, room_id, internal_metadata, json, format_version in event_json_rows
+            ],
+            # Not synced here: `_persist_events_txn` issues one barrier at
+            # the end of the transaction that covers this write together
+            # with the state and auth-chain writes that come after it, so
+            # the persist pays a single fsync instead of one per stage.
+            sync=False,
+            transaction=mtxdb_txn,
+            statuses={
+                event.event_id: (
+                    event.internal_metadata.is_outlier(),
+                    bool(context.rejected),
+                    event.internal_metadata.is_soft_failed(),
+                )
+                for event, context in events_and_contexts
+            },
+            redacted_by=redacted_by,
+        )
+        if publishes_at_commit():
+            # Exclusive event JSON must be visible before its SQL row, never
+            # from `call_after`: a worker that finds the committed row but
+            # not its JSON has no SQL copy to fall back to, a hard
+            # event-not-found. With a transaction the JSON is staged here
+            # and `_persist_events_txn` commits it before the SQL COMMIT,
+            # and not at all if this attempt fails. Without one (no shared
+            # WAL) it was journaled above, and a rolled-back attempt can
+            # leave an orphan: unreachable, since reads only look up ids
+            # discovered from committed SQL rows (`_fetch_event_rows` ->
+            # `_fetch_event_json_for_ids_txn`). Durability lands through
+            # the coalescer (`mark_dirty`).
+            txn.call_after(mark_dirty, Pool.EVENT_DAG)
 
         self.db_pool.simple_insert_many_txn(
             txn,
@@ -4185,49 +4171,28 @@ class PersistEventsStore:
             if state_group_id is not None
         }
 
-        if getattr(self, "_embedded_event_json_enabled", False):
-            # Exclusive by configured engine, not a dual-write -- see
-            # embedded_event_to_state_group.py. A retried transaction can
-            # persist an event again; that counts its reference only once.
-            put_event_to_state_group_batch(
-                self._embedded_db_engine,
-                list(non_null_state_groups.items()),
-                transaction=mtxdb_txn,
-            )
-            if state_group_trace.enabled:
-                state_group_trace.trace_events(
-                    (
-                        event.event_id,
-                        event.room_id,
-                        event.depth,
-                        list(event.prev_event_ids()),
-                        non_null_state_groups[event.event_id],
-                    )
-                    for event, _ in events_and_contexts
-                    if event.event_id in non_null_state_groups
+        # Exclusive by configured engine, not a dual-write -- see
+        # embedded_event_to_state_group.py. A retried transaction can
+        # persist an event again; that counts its reference only once.
+        put_event_to_state_group_batch(
+            self._embedded_db_engine,
+            list(non_null_state_groups.items()),
+            transaction=mtxdb_txn,
+        )
+        if state_group_trace.enabled:
+            state_group_trace.trace_events(
+                (
+                    event.event_id,
+                    event.room_id,
+                    event.depth,
+                    list(event.prev_event_ids()),
+                    non_null_state_groups[event.event_id],
                 )
-            # `_persist_events_txn` publishes STATE immediately for live events
-            # with mappings, and otherwise marks it dirty for coalescing.
-        else:
-            self.db_pool.simple_upsert_many_txn(
-                txn,
-                table="event_to_state_groups",
-                key_names=["event_id"],
-                key_values=[[event_id] for event_id in non_null_state_groups],
-                value_names=["state_group"],
-                value_values=[
-                    [state_group_id]
-                    for state_group_id in non_null_state_groups.values()
-                ],
+                for event, _ in events_and_contexts
+                if event.event_id in non_null_state_groups
             )
-
-        if not getattr(self, "_embedded_event_json_enabled", False):
-            for event_id, state_group_id in state_groups.items():
-                txn.call_after(
-                    self.store._get_state_group_for_event_sql.prefill,
-                    (event_id,),
-                    state_group_id,
-                )
+        # `_persist_events_txn` publishes STATE immediately for live events
+        # with mappings, and otherwise marks it dirty for coalescing.
 
     def _update_min_depth_for_room_txn(
         self, txn: LoggingTransaction, room_id: str, depth: int

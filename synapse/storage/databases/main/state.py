@@ -713,27 +713,6 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
             desc="_get_state_group_for_event",
         )
 
-    async def _embedded_sql_state_groups_remain(self) -> bool:
-        """Whether any not-yet-migrated `event_to_state_groups` SQL rows remain.
-
-        With the embedded engine on, nothing writes this table and the
-        migration deletes rows as it copies them, so once it has been seen
-        empty it stays empty and the SQL fallbacks can be skipped.
-        """
-        if getattr(self, "_embedded_sql_state_groups_empty", False):
-            return False
-
-        def txn_fn(txn: LoggingTransaction) -> bool:
-            txn.execute("SELECT 1 FROM event_to_state_groups LIMIT 1")
-            return txn.fetchone() is not None
-
-        if await self.db_pool.runInteraction(
-            "embedded_sql_state_groups_remain", txn_fn
-        ):
-            return True
-        self._embedded_sql_state_groups_empty = True
-        return False
-
     async def _get_state_group_for_events(
         self, event_ids: Collection[str], raise_on_missing: bool = True
     ) -> Mapping[str, int]:
@@ -794,39 +773,6 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
             )
             res = dict(rows)
 
-        if getattr(self, "_embedded_event_json_enabled", False):
-            # Until the SQL -> mtxdb migration has copied a row over (and
-            # deleted it), mtxdb genuinely has no mapping for it, so fall back
-            # to SQL for any miss while rows remain there.
-            sql_missing = set(event_ids).difference(res)
-            if sql_missing and await self._embedded_sql_state_groups_remain():
-                res = dict(res)
-                rows = cast(
-                    list[tuple[str, int]],
-                    await self.db_pool.simple_select_many_batch(
-                        table="event_to_state_groups",
-                        column="event_id",
-                        iterable=sql_missing,
-                        keyvalues={},
-                        retcols=("event_id", "state_group"),
-                        desc="_get_state_group_for_events_sql_fallback",
-                    ),
-                )
-                res.update(rows)
-                # A migration batch can commit (copy to mtxdb, delete from
-                # SQL) between the mtxdb read above and this SQL read, so the
-                # row is in neither result. Its mtxdb copy is committed before
-                # the SQL delete, so a second mtxdb read can't miss it.
-                still_missing = set(event_ids).difference(res)
-                if still_missing:
-                    res.update(
-                        get_state_group_for_events_batch(
-                            self._embedded_db_engine,
-                            list(still_missing),
-                            purpose="read_batch_after_sql_fallback",
-                        )
-                    )
-
         missing = set(event_ids).difference(res)
         if missing and raise_on_missing:
             # A scalar read can already have populated the per-event cache
@@ -877,28 +823,6 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
                 self._embedded_db_engine,
                 state_groups,
             )
-            # Rows not yet migrated from SQL aren't in the refcount, but still
-            # reference their state group.
-            remaining = set(state_groups) - referenced
-            if remaining and await self._embedded_sql_state_groups_remain():
-                rows = await self.db_pool.simple_select_many_batch(
-                    table="event_to_state_groups",
-                    column="state_group",
-                    iterable=remaining,
-                    keyvalues={},
-                    retcols=("DISTINCT state_group",),
-                    desc="get_referenced_state_groups_sql_fallback",
-                )
-                referenced = referenced | {row[0] for row in rows}
-                # A migration batch committing between the mtxdb lookup and the
-                # SQL read leaves the group in neither; its refcount is
-                # committed before the SQL rows go, so re-check mtxdb.
-                remaining = set(state_groups) - referenced
-                if remaining:
-                    referenced = referenced | get_referenced_state_groups_batch(
-                        self._embedded_db_engine,
-                        list(remaining),
-                    )
             return referenced
 
         rows = cast(
@@ -934,11 +858,6 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
         self, txn: LoggingTransaction, event_id: str, state_group: int
     ) -> None:
         if getattr(self, "_embedded_event_json_enabled", False):
-            # Drop any not-yet-migrated SQL row first, for the same reason as in
-            # `_update_state_for_partial_state_event_txn`.
-            self.db_pool.simple_delete_txn(
-                txn, table="event_to_state_groups", keyvalues={"event_id": event_id}
-            )
             repoint_event_state_group(
                 self._embedded_db_engine,
                 event_id,
@@ -1004,18 +923,6 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
             # double-count the old group's reference forever, since a
             # partial-state event's placeholder group is never otherwise
             # decremented).
-            #
-            # Drop any not-yet-migrated SQL row first. A migration batch holds
-            # a row lock on it (`FOR UPDATE` on Postgres) while it copies the
-            # row to mtxdb, so this waits for that batch to commit, or makes it
-            # skip the row: it can't overwrite the rewrite with the stale
-            # placeholder group. It must precede the mtxdb rewrite, which then
-            # sees the migrated mapping if the batch won.
-            self.db_pool.simple_delete_txn(
-                txn,
-                table="event_to_state_groups",
-                keyvalues={"event_id": event.event_id},
-            )
             repoint_event_state_group(
                 self._embedded_db_engine,
                 event.event_id,

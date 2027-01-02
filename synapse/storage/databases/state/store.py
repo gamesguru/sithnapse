@@ -562,8 +562,8 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         # checking out a SQL connection and opening a transaction merely to
         # discover roots that mtxdb can resolve in one read-committed batch.
         # Any chunk that misses falls through to the transactional path below,
-        # which retains SQL fallback, stale-index refresh and corruption
-        # handling semantics -- at the cost of re-reading what the fast path
+        # which retains stale-index refresh and corruption handling
+        # semantics -- at the cost of re-reading what the fast path
         # already fetched, which is rare and cheap.
         # A read-only worker can have a stale in-process mtxdb collection
         # index while the SQL transaction stream is already current. Keep the
@@ -1182,7 +1182,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             still_missing = [
                 node_hash for node_hash in missing if node_hash not in found
             ]
-            if still_missing:
+            if still_missing and self._embedded_db_engine != "mtxdb":
                 _state_counter("state_node_child_sql_fallback", len(still_missing))
                 rows = self.db_pool.simple_select_many_txn(
                     txn,
@@ -1622,6 +1622,12 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 current_state_ids = self._get_legacy_state_for_groups_txn(
                     txn, [state_group], StateFilter.all()
                 )[state_group]
+                if self._embedded_db_engine and not current_state_ids:
+                    # SQL has nothing for this group, which does not mean that
+                    # its state is empty: the root may have been lost, or not
+                    # written yet. Leave it missing, so that reading it fails
+                    # instead of returning no state.
+                    continue
                 # Both SQL and (if configured) the embedded engine are
                 # written synchronously here -- see _persist_state_hamt_txn.
                 self._persist_state_hamt_txn(
@@ -2207,6 +2213,14 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         # groups to non delta versions.
         for sg in remaining_state_groups:
             logger.info("[purge] de-delta-ing remaining state group %s", sg)
+            if self._embedded_db_engine == "mtxdb":
+                # The group's root in mtxdb already holds its full state, so
+                # only the edge needs to go.
+                self.db_pool.simple_delete_txn(
+                    txn, table="state_group_edges", keyvalues={"state_group": sg}
+                )
+                continue
+
             curr_state_by_group = self._get_state_groups_from_groups_txn(txn, [sg])
             curr_state = curr_state_by_group[sg]
 

@@ -298,6 +298,16 @@ class FfiCountingScopeTestCase(TestCase):
 class ShutdownCheckpointTestCase(TestCase):
     """A clean stop leaves a durable checkpoint beside the final sync."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        # `close()` asks the process-global engine about these, so a store left
+        # by another test could change the outcome. Tests that need a failure
+        # patch them again locally.
+        for name in ("background_commit_error", "flush_adjacency_tails"):
+            patcher = mock.patch.object(embedded_common, name, return_value=None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def _patched_engine(self, engine: mock.Mock, *, sync_disabled: bool = False):  # type: ignore[no-untyped-def]
         return (
             mock.patch.object(embedded_common, "_engine_configured", True),
@@ -574,6 +584,9 @@ class CoalescerConcurrentWriteTestCase(TestCase):
             checkpointed.set()
 
         with (
+            mock.patch.object(
+                embedded_common, "background_commit_error", return_value=None
+            ),
             mock.patch.object(embedded_common, "flush_adjacency_tails", block_barrier),
             mock.patch.object(
                 embedded_common._BARRIER_CONDITION, "wait", signalling_wait

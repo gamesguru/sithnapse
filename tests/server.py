@@ -2069,6 +2069,11 @@ class TestHomeServer(HomeServer):
     DATASTORE_CLASS = DataStore
 
 
+# The embedded store of the non-worker homeserver that the running test set up, or
+# None between tests. See `setup_test_homeserver`.
+_live_embedded_root: str | None = None
+
+
 def setup_test_homeserver(
     *,
     cleanup_func: Callable[[Callable[[], Optional["Deferred[None]"]]], None],
@@ -2086,11 +2091,12 @@ def setup_test_homeserver(
 
     If no datastore is supplied, one is created and given to the homeserver.
 
-    Only one non-worker homeserver may own its embedded mtxdb store at a time:
-    the engine client is process-global, so setting up another non-worker
-    homeserver closes the previous one's client (the previous homeserver's
-    store-backed calls then fail). Worker homeservers share the main
-    homeserver's client and may be created freely.
+    Only one embedded mtxdb store can be open per process, and calls into it do
+    not say which homeserver they are for. Setting up a second non-worker
+    homeserver while the first is still in use therefore raises, including
+    when both use the same path: their SQL databases can allocate overlapping
+    state-group IDs. Worker homeservers share the main homeserver's store and
+    may be created freely.
 
     Args:
         cleanup_func: The function used to register a cleanup routine for
@@ -2122,6 +2128,14 @@ def setup_test_homeserver(
     server_name = config.server.server_name
     if not isinstance(server_name, str):
         raise ConfigError("Must be a string", ("server_name",))
+
+    global _live_embedded_root
+    embedded_root = config.database.embedded_db_path
+    if not config.worker.worker_app and _live_embedded_root is not None:
+        raise RuntimeError(
+            f"this test already has a homeserver using the embedded store at "
+            f"{_live_embedded_root}; a second one cannot use {embedded_root}"
+        )
 
     if "clock" not in extra_homeserver_attributes:
         # Ignore `multiple-internal-clocks` linter error here since we are creating a `Clock`
@@ -2426,7 +2440,9 @@ def setup_test_homeserver(
     from synapse.synapse_rust import mtxdb_engine
 
     def _close_embedded_client() -> None:
+        global _live_embedded_root
         mtxdb_engine.close_client(durable=False)
+        _live_embedded_root = None
         # The homeserver is shut down and its client closed by now, so this
         # root is no longer in use. Releasing it here (rather than leaving it
         # for the process-wide atexit sweep) bounds a long-lived trial worker's
@@ -2438,6 +2454,7 @@ def setup_test_homeserver(
     # the store read-only and every later write failing.
     if not config.worker.worker_app:
         mtxdb_engine.close_client(durable=False)
+        _live_embedded_root = embedded_root
         cleanup_func(_close_embedded_client)
 
     with patch("synapse.storage.database.make_pool", side_effect=make_fake_db_pool):

@@ -1672,24 +1672,7 @@ class EventsWorkerStore(SQLBaseStore):
         self, txn: LoggingTransaction, event_ids: list[str]
     ) -> dict[str, tuple[str, str, int | None]]:
         """Returns `event_id -> (internal_metadata, json, format_version)`
-        for `event_ids`, preferring the embedded engine (a local point
-        lookup, no SQL) and falling back to `event_json` in SQL for any id
-        it doesn't have. In embedded-exclusive mode the SQL `event_json`
-        table is never populated (see `_persist_events_txn`), so that
-        fallback finds nothing: a miss there means the id is absent from the
-        embedded engine, not that SQL will supply it.
-
-        Deliberately does NOT write the SQL-fallback result back into mtxdb:
-        `event_json` is mutable (censoring, expiry -- see
-        `_censor_event_txn`), and this read runs outside of and concurrently
-        with any writer's transaction. A reader that fetched a pre-censor
-        row here could still land its mtxdb write after a concurrent
-        censor/expiry has already updated mtxdb to the pruned value,
-        silently resurrecting content the writer just redacted -- there's
-        no version/CAS scheme to make a read-path write safe against that
-        race. Missing ids (e.g. from before the mirror existed) simply keep
-        falling back to SQL rather than self-healing; a real backfill needs
-        an explicit background job that can't race a live censor/expiry.
+        for `event_ids`, using mtxdb when configured and SQL otherwise.
         """
         if not event_ids:
             return {}
@@ -1697,8 +1680,7 @@ class EventsWorkerStore(SQLBaseStore):
         found: dict[str, tuple[str, str, int | None]] = {}
         still_missing = event_ids
         if self._embedded_event_json_enabled:
-            found = get_event_json_batch(self._embedded_db_engine, event_ids)
-            still_missing = [e for e in event_ids if e not in found]
+            return get_event_json_batch(self._embedded_db_engine, event_ids)
 
         if still_missing:
             clause, args = make_in_list_sql_clause(
@@ -1714,7 +1696,7 @@ class EventsWorkerStore(SQLBaseStore):
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                "[mtxdb-trace] event-json fetch requested=%d final=%d sql_fallback=%s missing=%s",
+                "[mtxdb-trace] event-json SQL fetch requested=%d final=%d requested_ids=%s missing=%s",
                 len(event_ids),
                 len(found),
                 still_missing,

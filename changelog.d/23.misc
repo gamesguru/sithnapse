@@ -1,0 +1,1 @@
+Read event room state only from mtxdb and drop the remaining SQL-only event persistence paths.

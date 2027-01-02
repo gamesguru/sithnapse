@@ -90,6 +90,9 @@ they are taking.
 
 This does not include the size of any associated media associated with the room.
 
+Only data in PostgreSQL is counted. Event bodies, event edges and room state are
+stored in mtxdb and are not included.
+
 Returns an error on SQLite.
 
 *Note:* This uses the planner statistics from PostgreSQL to do the estimates,

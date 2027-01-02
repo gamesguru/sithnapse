@@ -696,9 +696,9 @@ class HomeserverTestCase(TestCase):
         # The embedded engine's client is process-global, but each test
         # homeserver is configured with its own root: keys are unsalted, so a
         # shared store would make state-group ids (which restart at 1 in every
-        # fresh SQL database) collide. Open_client therefore no-ops while a
-        # root is already open, so close it here or the next homeserver would
-        # silently keep using this one's directory instead of its own.
+        # fresh SQL database) collide. `open_client` refuses a different root
+        # while one is open, so close it here or the next homeserver could not
+        # open its own.
         mtxdb_engine.close_client(durable=False)
 
     def _release_embedded_db_root(self) -> None:

@@ -639,7 +639,7 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
         if not missing_groups:
             return results
 
-        # Existing groups without a root are expected only while the v95
+        # Existing SQL-only groups without a root are expected only while the v95
         # backfill is pending. Once it has completed, a missing root is data
         # corruption.
         txn.execute(
@@ -647,7 +647,8 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
             ("state_hamt_backfill_roots",),
         )
         backfill_pending = txn.fetchone() is not None
-        if not backfill_pending:
+        use_embedded = getattr(self, "_embedded_db_engine", None) == "mtxdb"
+        if not backfill_pending or use_embedded:
             existing_rows = self.db_pool.simple_select_many_txn(
                 txn,
                 table="state_groups",
@@ -657,10 +658,7 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
                 retcols=("id",),
             )
             existing_in_sql = {group for (group,) in existing_rows}
-            if (
-                existing_in_sql
-                and getattr(self, "_embedded_db_engine", None) == "mtxdb"
-            ):
+            if existing_in_sql and use_embedded:
                 # In a multi-worker deployment, this worker's in-process
                 # mtxdb index may simply be stale rather than the group
                 # being genuinely corrupt: another worker can have written
@@ -692,6 +690,9 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
                 raise RuntimeError(
                     f"State group(s) exist in SQL but have no HAMT root: {existing_in_sql}"
                 )
+
+        if use_embedded:
+            return results
 
         logger.debug(
             "Falling back to legacy state-group reads for %s (state_groups_state is "
@@ -898,11 +899,7 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
             state_filter.concrete_types() if not state_filter.has_wildcards() else None
         )
 
-        # The embedded engine (mtxdb) mirrors both nodes and root records
-        # (`_store_state_hamt_root_embedded_txn`/`batch_get_state_hamt_roots`),
-        # falling back to `state_hamt_roots`/`state_groups` SQL only for a
-        # group it doesn't have. Always use the bulk path (it degrades to a
-        # single-root fetch fine for len(groups) == 1).
+        # Use the configured backend for both nodes and root records.
         use_embedded = bool(getattr(self, "_embedded_db_engine", None))
 
         bulk_results: dict[int, list[tuple[str, str, str]] | None] | None = None

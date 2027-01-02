@@ -15,8 +15,9 @@ cd "$(dirname "$0")/../.."
 MTXDB_PATH="$(mktemp -d)"
 SQLITE_EXPORT_CONFIG="$(mktemp .ci/sqlite-export-config.XXXXXX.yaml)"
 POSTGRES_EXPORT_CONFIG="$(mktemp .ci/postgres-export-config.XXXXXX.yaml)"
+SQLITE_EXPORT_DB="$(mktemp .ci/sqlite-export.XXXXXX.db)"
 cleanup() {
-  rm -f "$SQLITE_EXPORT_CONFIG" "$POSTGRES_EXPORT_CONFIG"
+  rm -f "$SQLITE_EXPORT_CONFIG" "$POSTGRES_EXPORT_CONFIG" "$SQLITE_EXPORT_DB"
   rm -rf "$MTXDB_PATH"
 }
 trap cleanup EXIT
@@ -69,6 +70,23 @@ uv run python scripts-dev/mtxdb/mtxdb_edges_rebuild.py \
 # is older than that gate, so migrate it before the first export.
 uv run synapse_event_status_migrate --config "$SQLITE_EXPORT_CONFIG"
 
+# The steps above copied these tables into mtxdb but left the rows in SQL, and
+# admin_cmd refuses to start while any remain. Empty them in a copy of the
+# database, because synapse_port_db below still needs the rows in the original.
+LEGACY_SQL_TABLES="event_json event_to_state_groups state_groups_state state_hamt_roots state_hamt_nodes"
+uv run python - .ci/test_db.db "$SQLITE_EXPORT_DB" $LEGACY_SQL_TABLES <<'EOF'
+import sqlite3
+import sys
+
+source = sqlite3.connect(sys.argv[1])
+export = sqlite3.connect(sys.argv[2])
+source.backup(export)
+for table in sys.argv[3:]:
+    export.execute(f"DELETE FROM {table}")
+export.commit()
+EOF
+sed -i "s|\.ci/test_db\.db|$SQLITE_EXPORT_DB|" "$SQLITE_EXPORT_CONFIG"
+
 # Run the export-data command on the sqlite test database
 uv run python -m synapse.app.admin_cmd -c "$SQLITE_EXPORT_CONFIG" export-data @anon-20191002_181700-832:localhost:8800 \
 --output-directory /tmp/export_data
@@ -100,6 +118,11 @@ uv run update_synapse_database --database-config "$POSTGRES_EXPORT_CONFIG" --run
 uv run synapse_event_status_migrate --config "$POSTGRES_EXPORT_CONFIG"
 uv run python scripts-dev/mtxdb/mtxdb_edges_rebuild.py \
   --config "$POSTGRES_EXPORT_CONFIG" --rekey-complete
+
+# The port copied the old tables too. Empty them, as for SQLite above.
+for table in $LEGACY_SQL_TABLES; do
+  psql -v ON_ERROR_STOP=1 synapse -c "DELETE FROM $table"
+done
 
 # Run the export-data command on postgres database
 uv run python -m synapse.app.admin_cmd -c "$POSTGRES_EXPORT_CONFIG" export-data @anon-20191002_181700-832:localhost:8800 \

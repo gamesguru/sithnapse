@@ -935,6 +935,9 @@ class Harness:
             ],
         }
         self.env = dict(os.environ)
+        # These override the config file, so A and B would share one store.
+        self.env.pop("SYNAPSE_EMBEDDED_DB_PATH", None)
+        self.env.pop("SYNAPSE_MTXDB_PATH", None)
         self.base_a = f"http://127.0.0.1:{MASTER_PORT}"
         self.base_w = f"http://127.0.0.1:{WORKER_PORT}"
         self.base_b = f"http://127.0.0.1:{PEER_CLIENT_PORT}"

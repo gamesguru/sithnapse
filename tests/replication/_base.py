@@ -394,19 +394,20 @@ class BaseMultiWorkerStreamTestCase(unittest.HomeserverTestCase):
 
     @staticmethod
     def _enable_embedded_edges(hs: HomeServer) -> None:
-        """Route a test homeserver's event adjacency through the open client.
+        """Route a test homeserver through the open client.
 
         Config-level `embedded_db` is absent on worker-shaped test configs, so
-        the stores were constructed with the edges backend disabled. The CSR
-        reader is unconditional, so the writer gate must be opened too or
-        persisted events would have no adjacency to read. Saving the auth
-        closures along with the edges also needs the engine's name.
+        the stores were constructed with the embedded backends disabled. The
+        CSR reader and embedded writes are unconditional, so the writer gate,
+        event-JSON backend, and engine name must all be enabled too or events
+        are written to mtxdb but read back from the empty SQL fallback.
         """
         datastores = hs.get_datastores()
         for store in (datastores.main, datastores.persist_events):
             if store is not None:
                 store._embedded_event_edges_enabled = True
                 store._embedded_event_edges_writable = True
+                store._embedded_event_json_enabled = True
                 store._embedded_db_engine = "mtxdb"
 
     def make_worker_hs(
