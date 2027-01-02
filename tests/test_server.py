@@ -21,7 +21,7 @@
 import re
 import tempfile
 from http import HTTPStatus
-from typing import Awaitable, Callable, NoReturn
+from typing import Awaitable, Callable, NoReturn, Optional
 from unittest import mock
 
 from twisted.internet.defer import Deferred
@@ -89,9 +89,11 @@ class RepeatedHomeserverSetupTests(unittest.TestCase):
             setup_test_homeserver(cleanup_func=self.addCleanup, config=first.config)
 
     def test_failed_close_keeps_the_live_root_guard(self) -> None:
-        cleanups: list[Callable[[], Deferred[None] | None]] = []
+        cleanups: list[Callable[[], Optional["Deferred[None]"]]] = []
 
-        def register_cleanup(cleanup: Callable[[], Deferred[None] | None]) -> None:
+        def register_cleanup(
+            cleanup: Callable[[], Optional["Deferred[None]"]],
+        ) -> None:
             cleanups.append(cleanup)
             self.addCleanup(cleanup)
 
