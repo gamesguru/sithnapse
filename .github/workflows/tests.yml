@@ -758,6 +758,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          prefix-key: sytest-${{ matrix.job.sytest-tag }}-v1
 
       - name: Install clang (for mtxdb-sys bindgen)
         run: |
@@ -790,7 +792,10 @@ jobs:
           if-no-files-found: warn
       - name: Summarise results.tap
         if: ${{ always() }}
-        run: /sytest/scripts/tap_to_gha.pl /logs/results.tap
+        run: |
+          if [ -f /logs/results.tap ] && [ -x /sytest/scripts/tap_to_gha.pl ]; then
+            /sytest/scripts/tap_to_gha.pl /logs/results.tap
+          fi
       - name: Upload SyTest logs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
