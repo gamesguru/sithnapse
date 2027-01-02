@@ -183,7 +183,12 @@ class LegacySqlDataCheckTestCase(HomeserverTestCase):
 
         # The backfill must not record the group's state as empty.
         self.state.db_pool.updates._all_done = False
-        self.wait_for_background_updates()
+        while not self.get_success(
+            self.state.db_pool.updates.has_completed_background_updates()
+        ):
+            self.get_success(
+                self.state.db_pool.updates.do_next_background_update(False)
+            )
         self.assertEqual(mtxdb_engine.get_state_hamt_roots_bulk([999999]), [None])
 
     def test_server_may_start_after_a_purge(self) -> None:
