@@ -12,7 +12,7 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from twisted.internet.testing import MemoryReactor
 
@@ -23,6 +23,7 @@ from synapse.storage.databases.main.embedded_legacy_sql import (
     LegacySqlDataError,
     check_no_legacy_sql_data,
 )
+from synapse.synapse_rust import mtxdb_engine
 from synapse.util.clock import Clock
 
 from tests.unittest import HomeserverTestCase
@@ -128,6 +129,34 @@ class LegacySqlDataCheckTestCase(HomeserverTestCase):
         ):
             self.get_success(check_no_legacy_sql_data(self.hs))
 
+    def test_worker_may_start_while_backfill_is_pending(self) -> None:
+        self._create_room()
+        self._queue_backfill()
+        with patch.object(self.state, "_embedded_db_is_writer", False):
+            self.get_success(check_no_legacy_sql_data(self.hs))
+
+    def test_root_is_looked_up_again_with_an_up_to_date_view(self) -> None:
+        """A worker whose view of mtxdb is behind must not be refused."""
+        self._create_room()
+        self._queue_backfill()
+        module = "synapse.storage.databases.main.embedded_legacy_sql"
+        real = mtxdb_engine.get_state_hamt_roots_bulk
+        refreshed: list[int] = []
+
+        def roots(groups: list[int]) -> list[tuple[bytes, bytes, str] | None]:
+            return real(groups) if refreshed else [None] * len(groups)
+
+        engine = Mock(get_state_hamt_roots_bulk=roots)
+        with (
+            patch(f"{module}.get_embedded_engine", return_value=engine),
+            patch(
+                f"{module}.refresh_state_hamt_collections_for_groups",
+                side_effect=refreshed.extend,
+            ),
+        ):
+            self.get_success(check_no_legacy_sql_data(self.hs))
+        self.assertTrue(refreshed)
+
     def test_pending_backfill_is_refused_if_a_root_is_missing(self) -> None:
         room_id = self._create_room()
         self.get_success(
@@ -135,8 +164,27 @@ class LegacySqlDataCheckTestCase(HomeserverTestCase):
                 "state_groups", {"id": 999999, "room_id": room_id, "event_id": "$old"}
             )
         )
+        mtxdb_engine.set_event_state_groups([("$old", 999999)])
         self._queue_backfill()
         self._assert_refused("999999")
+        # Workers refuse too.
+        with patch.object(self.state, "_embedded_db_is_writer", False):
+            self._assert_refused("999999")
+
+    def test_pending_backfill_allows_an_unreferenced_rootless_group(self) -> None:
+        room_id = self._create_room()
+        self.get_success(
+            self.state.db_pool.simple_insert(
+                "state_groups", {"id": 999999, "room_id": room_id, "event_id": "$old"}
+            )
+        )
+        self._queue_backfill()
+        self.get_success(check_no_legacy_sql_data(self.hs))
+
+        # The backfill must not record the group's state as empty.
+        self.state.db_pool.updates._all_done = False
+        self.wait_for_background_updates()
+        self.assertEqual(mtxdb_engine.get_state_hamt_roots_bulk([999999]), [None])
 
     def test_server_may_start_after_a_purge(self) -> None:
         """Deleting a state group which others build on must not write their

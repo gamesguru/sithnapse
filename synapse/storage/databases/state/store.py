@@ -1622,6 +1622,12 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 current_state_ids = self._get_legacy_state_for_groups_txn(
                     txn, [state_group], StateFilter.all()
                 )[state_group]
+                if self._embedded_db_engine and not current_state_ids:
+                    # SQL has nothing for this group, which does not mean that
+                    # its state is empty: the root may have been lost, or not
+                    # written yet. Leave it missing, so that reading it fails
+                    # instead of returning no state.
+                    continue
                 # Both SQL and (if configured) the embedded engine are
                 # written synchronously here -- see _persist_state_hamt_txn.
                 self._persist_state_hamt_txn(
