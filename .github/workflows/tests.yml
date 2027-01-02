@@ -774,6 +774,7 @@ jobs:
         working-directory: /src
 
       - name: Run SyTest
+        id: sytest
         run: .github/workflows/sytest-wrapper.sh frozen
         working-directory: /src
       - name: Dump PostgreSQL statistics
@@ -792,9 +793,14 @@ jobs:
           if-no-files-found: warn
       - name: Summarise results.tap
         if: ${{ always() }}
+        env:
+          SYTEST_OUTCOME: ${{ steps.sytest.outcome }}
         run: |
           if [ -f /logs/results.tap ] && [ -x /sytest/scripts/tap_to_gha.pl ]; then
             /sytest/scripts/tap_to_gha.pl /logs/results.tap
+          elif [ "$SYTEST_OUTCOME" = success ]; then
+            echo '::error::SyTest succeeded without its results or summarizer'
+            exit 1
           fi
       - name: Upload SyTest logs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
